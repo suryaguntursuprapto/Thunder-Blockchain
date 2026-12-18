@@ -56,7 +56,10 @@ impl ValidatorSet {
             return Err(StakeError::AlreadyRegistered);
         }
 
-        self.total_stake += stake;
+        self.total_stake = self
+            .total_stake
+            .checked_add(stake)
+            .ok_or(StakeError::StakeOverflow)?;
         self.validators
             .insert(address, Validator::new(address, public_key, stake, 5, pool_duration));
         Ok(())
@@ -68,8 +71,13 @@ impl ValidatorSet {
             .validators
             .get_mut(address)
             .ok_or(StakeError::NotRegistered)?;
-        v.stake += amount;
-        self.total_stake += amount;
+        let new_stake = v.stake.checked_add(amount).ok_or(StakeError::StakeOverflow)?;
+        let new_total = self
+            .total_stake
+            .checked_add(amount)
+            .ok_or(StakeError::StakeOverflow)?;
+        v.stake = new_stake;
+        self.total_stake = new_total;
         Ok(())
     }
 
@@ -79,7 +87,7 @@ impl ValidatorSet {
             .validators
             .remove(address)
             .ok_or(StakeError::NotRegistered)?;
-        self.total_stake -= v.stake;
+        self.total_stake = self.total_stake.saturating_sub(v.stake);
         Ok(v.stake)
     }
 
@@ -191,6 +199,9 @@ pub enum StakeError {
 
     #[error("validator not registered")]
     NotRegistered,
+
+    #[error("stake total would overflow")]
+    StakeOverflow,
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────

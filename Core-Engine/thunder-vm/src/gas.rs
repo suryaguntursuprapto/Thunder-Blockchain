@@ -44,7 +44,7 @@ pub fn gas_cost(opcode: OpCode) -> u64 {
 
         // Data & Cryptography.
         OpCode::PushBytes => 3,
-        OpCode::Hash | OpCode::Keccak256 => 30,
+        OpCode::Hash | OpCode::Keccak256 | OpCode::MapKey => 30,
         OpCode::VerifySig => 3_000,
 
         // Events.

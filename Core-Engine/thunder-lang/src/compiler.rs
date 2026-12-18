@@ -138,13 +138,11 @@ impl Compiler {
                     self.emit(Instruction::new(OpCode::SStore));
                 }
                 AssignTarget::StateMapEntry(field, key) => {
-                    // Storage key = state_slot * 1000000 + hash(key)
+                    // Storage key = map_storage_key(state_slot, key)
                     let slot = self.resolve_state_slot(field)?;
                     self.emit(Instruction::with_operand(OpCode::Push, slot));
-                    self.emit(Instruction::with_operand(OpCode::Push, 1_000_000));
-                    self.emit(Instruction::new(OpCode::Mul));
                     self.compile_expression(key)?;
-                    self.emit(Instruction::new(OpCode::Add)); // compound key on stack
+                    self.emit(Instruction::new(OpCode::MapKey)); // storage key on stack
                     self.compile_expression(value)?;
                     self.emit(Instruction::new(OpCode::SStore));
                 }
@@ -297,10 +295,8 @@ impl Compiler {
             Expression::StateMapAccess(field, key) => {
                 let slot = self.resolve_state_slot(field)?;
                 self.emit(Instruction::with_operand(OpCode::Push, slot));
-                self.emit(Instruction::with_operand(OpCode::Push, 1_000_000));
-                self.emit(Instruction::new(OpCode::Mul));
                 self.compile_expression(key)?;
-                self.emit(Instruction::new(OpCode::Add));
+                self.emit(Instruction::new(OpCode::MapKey));
                 self.emit(Instruction::new(OpCode::SLoad));
             }
             Expression::BinaryOp { left, op, right } => {

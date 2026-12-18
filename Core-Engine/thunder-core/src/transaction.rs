@@ -267,6 +267,21 @@ impl Transaction {
         }
     }
 
+    /// Gas charged before any execution (signature checks, storage of the
+    /// payload). A transaction whose gas_limit is below this is invalid.
+    pub fn intrinsic_gas(&self) -> u64 {
+        match self.kind {
+            TransactionKind::Transfer
+            | TransactionKind::ContractCall
+            | TransactionKind::Stake
+            | TransactionKind::Unstake => 21_000,
+            TransactionKind::ContractDeploy => {
+                53_000u64.saturating_add((self.data.len() as u64).saturating_mul(200))
+            }
+            TransactionKind::SystemReward => 0,
+        }
+    }
+
     /// Total fee the sender is willing to pay = gas_limit × gas_price.
     pub fn max_fee(&self) -> u64 {
         self.gas_limit.saturating_mul(self.gas_price)

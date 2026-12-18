@@ -57,6 +57,10 @@ impl BlockHeader {
 
 // ── Block ──────────────────────────────────────────────────────────────────
 
+/// Fixed genesis timestamp (2025-01-01T00:00:00Z). It must be a constant so
+/// every node derives the same genesis block and hash.
+pub const GENESIS_TIMESTAMP: u64 = 1_735_689_600;
+
 /// A complete block: header + ordered list of transactions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Block {
@@ -69,7 +73,7 @@ impl Block {
     pub fn genesis() -> Self {
         let header = BlockHeader {
             height: 0,
-            timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+            timestamp: GENESIS_TIMESTAMP,
             prev_hash: [0u8; 32],
             state_root: [0u8; 32],
             tx_root: [0u8; 32],

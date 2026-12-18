@@ -25,6 +25,20 @@ pub const MAX_MEMORY_BYTES: usize = 1024 * 1024;
 /// Maximum topics per log entry.
 pub const MAX_LOG_TOPICS: usize = 16;
 
+/// Storage key of entry `key` in the map stored at state slot `slot`.
+///
+/// Hashing (slot, key) with a domain tag keeps maps from overlapping each
+/// other and the plain state slots (the old `slot * 1_000_000 + key` layout
+/// let e.g. key 1_000_000 of map 0 alias key 0 of map 1).
+pub fn map_storage_key(slot: u64, key: u64) -> u64 {
+    let mut hasher = Sha3_256::new();
+    hasher.update(b"thunder-map-v1");
+    hasher.update(slot.to_le_bytes());
+    hasher.update(key.to_le_bytes());
+    let hash = hasher.finalize();
+    u64::from_le_bytes(hash[..8].try_into().unwrap())
+}
+
 // ── Execution Context ──────────────────────────────────────────────────────
 
 /// Blockchain context injected into the VM at execution time.
@@ -473,6 +487,12 @@ impl ThunderVm {
             }
 
             // ── Assertions ─────────────────────────────────────────────
+            OpCode::MapKey => {
+                let key = self.pop()?;
+                let slot = self.pop()?;
+                self.stack.push(map_storage_key(slot, key));
+            }
+
             OpCode::Require => {
                 let condition = self.pop()?;
                 if condition == 0 {

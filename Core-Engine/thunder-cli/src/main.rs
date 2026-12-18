@@ -127,12 +127,12 @@ enum TxCommands {
         amount: u64,
         #[arg(short, long, default_value_t = 0)]
         duration: u32,
-        #[arg(short, long, default_value_t = 21000)]
+        #[arg(short, long, default_value_t = 200_000)]
         gas_limit: u64,
     },
     /// Unstake coins to exit the validator set.
     Unstake {
-        #[arg(short, long, default_value_t = 21000)]
+        #[arg(short, long, default_value_t = 200_000)]
         gas_limit: u64,
     },
     /// Deploy a compiled contract.
@@ -140,8 +140,9 @@ enum TxCommands {
         /// Path to the .ths compiled file or source file.
         #[arg(short, long)]
         file: String,
-        #[arg(short, long, default_value_t = 50000)]
-        gas_limit: u64,
+        /// Defaults to the intrinsic deploy gas plus 2,000,000 for `init`.
+        #[arg(short, long)]
+        gas_limit: Option<u64>,
     },
     /// Call an existing contract.
     Call {
@@ -151,7 +152,7 @@ enum TxCommands {
         function: String,
         #[arg(short, long, default_value_t = 0)]
         amount: u64,
-        #[arg(short, long, default_value_t = 21000)]
+        #[arg(short, long, default_value_t = 200_000)]
         gas_limit: u64,
     },
 }
@@ -450,6 +451,7 @@ fn main() {
                 println!("  Node is ready. In a full deployment, the P2P event");
                 println!("  loop would start here using libp2p + tokio.");
 
+                let chain_id = node.config.chain_id;
                 let shared_node = std::sync::Arc::new(std::sync::RwLock::new(node));
                 let rt = tokio::runtime::Runtime::new().unwrap();
 
@@ -485,7 +487,7 @@ fn main() {
                 // Mount the HTTP JSON-RPC Server
                 let genesis_addr = genesis_addr.clone();
                 rt.block_on(async {
-                    thunder_rpc::start_server(rpc_ip, rpc_port, 100, genesis_addr, shared_node).await;
+                    thunder_rpc::start_server(rpc_ip, rpc_port, chain_id, genesis_addr, shared_node).await;
                 });
             }
             NodeCommands::Status => {
@@ -728,7 +730,7 @@ fn main() {
 
                             println!("  ⏳ Submitting a signed Stake transaction for 1,000 THDR...");
 
-                            match submit_stake_tx(&client, rpc_url, &key_pair, 1_000_000_000_000u64, 0, 21000) {
+                            match submit_stake_tx(&client, rpc_url, &key_pair, 1_000_000_000_000u64, 0, 200_000) {
                                 Ok(tx_hash) => {
                                     println!("  ✅ Stake transaction submitted: {}", tx_hash);
                                     println!("  🚀 Mutating terminal into Active Block Forger on Port {}...", local_port);
@@ -1094,8 +1096,9 @@ fn main() {
                     }
                 };
                 let mut tx = thunder_core::transaction::Transaction::new_deploy(
-                    100, next_nonce, key_pair.address(), bytecode, gas_limit, 1
+                    100, next_nonce, key_pair.address(), bytecode, 0, 1
                 );
+                tx.gas_limit = gas_limit.unwrap_or_else(|| tx.intrinsic_gas() + 2_000_000);
                 tx.sign(&key_pair);
                 
                 let hex_data = hex::encode(bincode::serialize(&tx).unwrap());

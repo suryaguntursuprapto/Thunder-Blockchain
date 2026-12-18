@@ -806,6 +806,7 @@ mod tests {
             listen_port: 3000,
             max_peers: 5,
             min_stake: 1000,
+            chain_id: 1,
         };
         let kp = KeyPair::generate();
         let node = std::sync::Arc::new(std::sync::RwLock::new(thunder_network::node::Node::new(
