@@ -123,13 +123,14 @@ impl WorldState {
         // 2. Load sender account.
         let mut sender = self.get_account(&tx.from);
 
-        // 3. Nonce check - Temperorarily disabled to allow CLI timestamp randomized burst nonces overriding Mempool hash checks.
-        // if tx.nonce != sender.nonce {
-        //     return Err(StateError::InvalidNonce {
-        //         expected: sender.nonce,
-        //         got: tx.nonce,
-        //     });
-        // }
+        // 3. Strict nonce check: prevents replaying a signed transaction and
+        //    re-deploying over an existing contract address.
+        if tx.nonce != sender.nonce {
+            return Err(StateError::InvalidNonce {
+                expected: sender.nonce,
+                got: tx.nonce,
+            });
+        }
 
         // 4. Balance check (value + max fee).
         let total_cost = tx.value.saturating_add(tx.max_fee());
@@ -143,8 +144,8 @@ impl WorldState {
         // 5. Deduct value + fee from sender, bump nonce.
         let mut gas_used = self.base_gas_cost(tx);
         let fee = gas_used.saturating_mul(tx.gas_price);
-        sender.balance = sender.balance.saturating_sub(tx.value + fee);
-        sender.nonce += 1;
+        sender.balance = sender.balance.saturating_sub(tx.value.saturating_add(fee));
+        sender.nonce = sender.nonce.saturating_add(1);
         self.set_account(&tx.from, sender);
 
         // 6. Type-specific logic.
@@ -162,7 +163,7 @@ impl WorldState {
                 let contract_addr = self.derive_contract_address(&tx.from, tx.nonce);
                 let mut contract = Account::new();
                 contract.code = tx.data.clone();
-                contract.code_hash = crypto::hash_sha256(&tx.data);
+                contract.code_hash = crypto::hash_sha3_256(&tx.data);
                 
                 // Automatically execute 'init' function if it exists
                 if let Ok(compiled) = bincode::deserialize::<thunder_vm::CompiledContract>(&tx.data) {
@@ -375,7 +376,7 @@ impl WorldState {
         if data.is_empty() {
             return [0u8; 32];
         }
-        crypto::hash_sha256(&data)
+        crypto::hash_sha3_256(&data)
     }
 
     // ── Internal helpers ───────────────────────────────────────────────
@@ -390,10 +391,7 @@ impl WorldState {
         let mut data = Vec::new();
         data.extend_from_slice(creator);
         data.extend_from_slice(&nonce.to_le_bytes());
-        let hash = crypto::hash_sha256(&data);
-        let mut addr = [0u8; 20];
-        addr.copy_from_slice(&hash[..20]);
-        addr
+        crypto::hash_sha3_256(&data)
     }
 
     fn base_gas_cost(&self, tx: &Transaction) -> u64 {
@@ -441,7 +439,7 @@ mod tests {
     #[test]
     fn test_default_account() {
         let state = temp_state();
-        let addr = [1u8; 20];
+        let addr = [1u8; 32];
         let account = state.get_account(&addr);
         assert_eq!(account.balance, 0);
         assert_eq!(account.nonce, 0);
@@ -450,7 +448,7 @@ mod tests {
     #[test]
     fn test_set_and_get_account() {
         let mut state = temp_state();
-        let addr = [2u8; 20];
+        let addr = [2u8; 32];
         let mut account = Account::with_balance(1_000_000);
         account.nonce = 5;
         state.set_account(&addr, account.clone());
@@ -489,6 +487,25 @@ mod tests {
         assert_eq!(recipient_acc.balance, 500);
         assert!(sender_acc.balance < 1_000_000); // balance reduced by value + fee
         assert_eq!(sender_acc.nonce, 1);
+    }
+
+    #[test]
+    fn test_replayed_transaction_is_rejected() {
+        let mut state = temp_state();
+        let sender_kp = KeyPair::generate();
+        let recipient_kp = KeyPair::generate();
+        state.set_account(&sender_kp.address(), Account::with_balance(1_000_000));
+
+        let mut tx = Transaction::new_transfer(1, 0, sender_kp.address(), recipient_kp.address(), 500, 21_000, 1);
+        tx.sign(&sender_kp);
+
+        assert!(state.apply_transaction(&tx).is_ok());
+        // Same signed tx again must fail: its nonce is already used.
+        assert!(matches!(
+            state.apply_transaction(&tx),
+            Err(StateError::InvalidNonce { expected: 1, got: 0 })
+        ));
+        assert_eq!(state.get_account(&recipient_kp.address()).balance, 500);
     }
 
     #[test]

@@ -6,4 +6,5 @@
 
 pub mod node;
 pub mod peer;
+pub mod pq_transport;
 pub mod protocol;

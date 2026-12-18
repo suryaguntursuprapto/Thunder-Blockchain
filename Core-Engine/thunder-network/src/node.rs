@@ -17,6 +17,12 @@ use thunder_core::transaction::Transaction;
 
 use crate::peer::PeerManager;
 
+/// Maximum number of pending transactions held in the mempool.
+pub const MAX_MEMPOOL_TXS: usize = 10_000;
+
+/// Maximum size of a transaction's data payload (contract bytecode / call data).
+pub const MAX_TX_DATA_BYTES: usize = 256 * 1024;
+
 /// Configuration for a node.
 pub struct NodeConfig {
     pub data_dir: String,
@@ -91,10 +97,50 @@ impl Node {
         self.latest_block().header.height
     }
 
+    /// Next nonce the given sender should use, counting its pending mempool txs.
+    pub fn next_nonce(&self, address: &crypto::Address) -> u64 {
+        let account_nonce = self.state.read().unwrap().get_account(address).nonce;
+        let pending = self.mempool.iter().filter(|t| t.from == *address).count() as u64;
+        account_nonce.saturating_add(pending)
+    }
+
     /// Add a transaction to the mempool.
     pub fn add_transaction(&mut self, tx: Transaction) -> Result<(), String> {
+        // SystemReward transactions are created by the block producer only and
+        // must never enter through the mempool.
+        if tx.kind == thunder_core::transaction::TransactionKind::SystemReward {
+            return Err("SystemReward transactions cannot be submitted".to_string());
+        }
+
         if !tx.verify_signature() {
             return Err("invalid transaction signature".to_string());
+        }
+
+        if tx.data.len() > MAX_TX_DATA_BYTES {
+            return Err(format!(
+                "transaction data too large: {} bytes (max {})",
+                tx.data.len(),
+                MAX_TX_DATA_BYTES
+            ));
+        }
+
+        if self.mempool.len() >= MAX_MEMPOOL_TXS {
+            return Err("mempool is full, try again later".to_string());
+        }
+
+        let tx_hash = tx.hash();
+        if self.mempool.iter().any(|t| t.hash() == tx_hash) {
+            return Err("transaction already in mempool".to_string());
+        }
+
+        // Strict sequential nonces: the next tx from a sender must use the
+        // account nonce plus the number of its txs already pending.
+        let expected_nonce = self.next_nonce(&tx.from);
+        if tx.nonce != expected_nonce {
+            return Err(format!(
+                "invalid nonce: expected {}, got {}",
+                expected_nonce, tx.nonce
+            ));
         }
 
         // Strict Balance Pre-Flight Check preventing empty wallets from bypassing EVM
@@ -159,7 +205,7 @@ impl Node {
                 }
             }
 
-            let mut genesis_pool_address = [0u8; 20];
+            let mut genesis_pool_address = [0u8; 32];
             if let Some(source) = genesis_contract_source {
                 if let Ok(compiled) = thunder_lang::compile_source(&source) {
                     let bytecode = bincode::serialize(&compiled).unwrap();
@@ -302,7 +348,7 @@ impl Node {
         );
 
         // Compute hash and sign.
-        event.hash = crypto::hash_sha256(&event.signable_bytes());
+        event.hash = crypto::hash_sha3_256(&event.signable_bytes());
         event.signature = self.key_pair.sign(&event.hash);
 
         // Insert into consensus DAG.
@@ -335,10 +381,10 @@ impl Node {
                     if self.validator_set.get(&tx.from).is_some() {
                         let _ = self.validator_set.add_stake(&tx.from, tx.value);
                     } else {
-                        let _ = self.validator_set.register(tx.from, tx.public_key, tx.value, duration);
+                        let _ = self.validator_set.register(tx.from, tx.public_key.clone(), tx.value, duration);
                     }
                 } else if tx.kind == thunder_core::transaction::TransactionKind::Unstake {
-                    let genesis_miner = self.chain.first().map(|b| b.header.validator).unwrap_or([0u8; 20]);
+                    let genesis_miner = self.chain.first().map(|b| b.header.validator).unwrap_or([0u8; 32]);
                     if tx.from == genesis_miner {
                         tracing::warn!("Genesis node attempted to unstake. Transaction rejected (Locked Stake).");
                         continue; // Skip applying this transaction
@@ -399,7 +445,7 @@ impl Node {
         // DPoS Yield Splitting & Genesis Tokenomics
         // -------------------------------------------------------------
         
-        let genesis_miner = self.chain.first().map(|b| b.header.validator).unwrap_or([0u8; 20]);
+        let genesis_miner = self.chain.first().map(|b| b.header.validator).unwrap_or([0u8; 32]);
         let is_genesis_node = genesis_miner == self.key_pair.address();
         
         let mut system_reward_txs = Vec::new();
@@ -586,5 +632,40 @@ mod tests {
         tx.sign(&sender);
         node.add_transaction(tx).unwrap();
         assert_eq!(node.mempool.len(), 1);
+    }
+
+    #[test]
+    fn test_mempool_enforces_nonces_and_rejects_duplicates() {
+        let mut node = temp_node();
+        let sender = KeyPair::generate();
+        let recipient = KeyPair::generate();
+        node.state
+            .write()
+            .unwrap()
+            .set_account(&sender.address(), Account::with_balance(1_000_000));
+
+        let make = |nonce| {
+            let mut tx = Transaction::new_transfer(1, nonce, sender.address(), recipient.address(), 1, 21_000, 1);
+            tx.sign(&sender);
+            tx
+        };
+
+        // Wrong nonce (gap) rejected.
+        assert!(node.add_transaction(make(5)).is_err());
+        // Sequential nonces accepted.
+        node.add_transaction(make(0)).unwrap();
+        assert_eq!(node.next_nonce(&sender.address()), 1);
+        node.add_transaction(make(1)).unwrap();
+        // Exact duplicate rejected.
+        assert!(node.add_transaction(make(1)).is_err());
+        assert_eq!(node.mempool.len(), 2);
+    }
+
+    #[test]
+    fn test_mempool_rejects_system_reward() {
+        let mut node = temp_node();
+        let tx = Transaction::new_system_reward(1, 0, [7u8; 32], 0);
+        assert!(node.add_transaction(tx).is_err());
+        assert!(node.mempool.is_empty());
     }
 }

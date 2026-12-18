@@ -5,11 +5,23 @@ services:
     image: thunder_node:latest
     container_name: thunder_bootnode
     ports:
-      - "9000:9000"  # P2P
-      - "8080:8080"  # RPC API
+      - "9000:9000"            # P2P
+      - "127.0.0.1:8080:8080"  # RPC API: host-local only; expose via a reverse proxy
     volumes:
       - bootnode_data:/app/node_data
-    command: ["--port", "9000"]
+    secrets:
+      - thunder_node_secret
+    # Inside the container RPC must listen on 0.0.0.0 so the port mapping
+    # works; the mapping above keeps it reachable from this host only.
+    command:
+      - "--port"
+      - "9000"
+      - "--data-dir"
+      - "/app/node_data"
+      - "--rpc-host"
+      - "0.0.0.0"
+      - "--secret-file"
+      - "/run/secrets/thunder_node_secret"
     restart: always
 
   # PostgreSQL for Block Explorer
@@ -18,10 +30,10 @@ services:
     container_name: thunder_db
     environment:
       POSTGRES_USER: ${DB_USER:-thunder}
-      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be set in .env}
       POSTGRES_DB: ${DB_NAME:-thunder_db}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"  # host-local only, never public
     volumes:
       - db_data:/var/lib/postgresql/data
     restart: always
@@ -29,3 +41,11 @@ services:
 volumes:
   bootnode_data:
   db_data:
+
+secrets:
+  # Create with: mkdir -p secrets && thunder-cli wallet create
+  # then put the 64-hex-char secret key in secrets/node_secret and run:
+  #   chmod 600 secrets/node_secret && sudo chown 10001 secrets/node_secret
+  # (10001 is the container's unprivileged "thunder" user.)
+  thunder_node_secret:
+    file: ./secrets/node_secret

@@ -6,7 +6,6 @@
 // ---------------------------------------------------------------------------
 
 use serde::{Deserialize, Serialize};
-use serde_big_array::BigArray;
 
 use crate::crypto::{self, Address, Hash, PublicKey, Signature};
 use crate::merkle;
@@ -35,8 +34,7 @@ pub struct BlockHeader {
     pub base_fee: u64,
     /// Absolute Total Payout received by the Validator (Base Subsidy + Priority Tips)
     pub reward: u64,
-    /// Validator's signature over the header hash.
-    #[serde(with = "BigArray")]
+    /// Validator's hybrid signature over the header hash.
     pub signature: Signature,
 }
 
@@ -53,7 +51,7 @@ impl BlockHeader {
         buf.extend_from_slice(&self.validator_pubkey);
         buf.extend_from_slice(&self.base_fee.to_le_bytes());
         buf.extend_from_slice(&self.reward.to_le_bytes());
-        crypto::hash_sha256(&buf)
+        crypto::hash_sha3_256(&buf)
     }
 }
 
@@ -75,11 +73,11 @@ impl Block {
             prev_hash: [0u8; 32],
             state_root: [0u8; 32],
             tx_root: [0u8; 32],
-            validator: [0u8; 20],
-            validator_pubkey: [0u8; 32],
+            validator: [0u8; 32],
+            validator_pubkey: Vec::new(),
             base_fee: 1,                // Genesis minimum 1 Gwei Base Fee
             reward: 50 * 1_000_000_000, // Genesis standard 50 THDR subsidy tracking 9-Decimals natively
-            signature: [0u8; 64],
+            signature: Vec::new(),
         };
         Self {
             header,
@@ -113,7 +111,7 @@ impl Block {
             validator_pubkey,
             base_fee,
             reward,
-            signature: [0u8; 64], // Placeholder — must be signed afterwards.
+            signature: Vec::new(), // Placeholder — must be signed afterwards.
         };
 
         Self {
@@ -128,8 +126,11 @@ impl Block {
         self.header.signature = key_pair.sign(&hash);
     }
 
-    /// Verify the block's header signature.
+    /// Verify the block's header signature and validator address binding.
     pub fn verify_signature(&self) -> bool {
+        if self.header.validator != crypto::address_from_public_key(&self.header.validator_pubkey) {
+            return false;
+        }
         let hash = self.header.hash();
         crypto::verify_signature(&self.header.validator_pubkey, &hash, &self.header.signature)
     }

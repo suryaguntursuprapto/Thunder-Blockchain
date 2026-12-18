@@ -16,13 +16,21 @@ FROM debian:bookworm-slim
 WORKDIR /app
 
 # Install runtime dependencies for networking
-RUN apt-get update && apt-get install -y ca-certificates ufw && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 
 # Copy the compiled binary from the builder
 COPY --from=builder /app/target/release/thunder-cli /usr/local/bin/thunder-cli
 COPY --from=builder /app/Core-Engine/contracts /app/Core-Engine/contracts
 
-# Set the entrypoint to the CLI node runner
+# Run as an unprivileged user; the data directory must be writable by it.
+RUN useradd --system --uid 10001 --home-dir /app thunder \
+    && mkdir -p /app/node_data \
+    && chown -R thunder:thunder /app/node_data
+USER thunder
+
+# Set the entrypoint to the CLI node runner.
+# The node key is required: pass it with --secret-file (e.g. a Docker secret)
+# or the THUNDER_NODE_SECRET environment variable. There is no default key.
 ENTRYPOINT ["thunder-cli", "node", "start"]
 
 # Expose ports (9000 for P2P, 8080 for JSON-RPC)

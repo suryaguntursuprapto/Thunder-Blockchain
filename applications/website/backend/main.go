@@ -73,6 +73,11 @@ func fetchRpc(method string, params interface{}) (map[string]interface{}, error)
 			return m, nil
 		}
 	}
+	if e, ok := result["error"].(map[string]interface{}); ok {
+		if msg, ok := e["message"].(string); ok {
+			return nil, fmt.Errorf("%s", msg)
+		}
+	}
 	return nil, fmt.Errorf("rpc error or empty result")
 }
 
@@ -631,15 +636,20 @@ func main() {
 			return c.Status(400).JSON(fiber.Map{"error": "Invalid request body"})
 		}
 
+		// The node enforces the same cap and a per-address cooldown; checking
+		// here too avoids float->uint64 overflow on absurd inputs.
+		const maxFaucetTHDR = 1000.0
 		if req.Amount <= 0 {
-			req.Amount = 1000 // default
+			req.Amount = maxFaucetTHDR // default
+		}
+		if req.Amount > maxFaucetTHDR {
+			return c.Status(400).JSON(fiber.Map{"error": fmt.Sprintf("Faucet amount cannot exceed %.0f THDR", maxFaucetTHDR)})
 		}
 		nanoAmount := uint64(req.Amount * 1_000_000_000)
 
 		res, err := fetchRpc("thunder_requestFaucet", map[string]interface{}{
-			"address":   req.Address,
-			"amount":    nanoAmount,
-			"gas_price": 1,
+			"address": req.Address,
+			"amount":  nanoAmount,
 		})
 
 		if err != nil {

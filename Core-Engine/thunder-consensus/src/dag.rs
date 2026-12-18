@@ -206,11 +206,11 @@ pub enum DagError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use thunder_core::crypto::{hash_sha256, KeyPair};
+    use thunder_core::crypto::{hash_sha3_256, KeyPair};
 
     fn make_event(creator: Address, self_parent: Hash, other_parent: Hash, ts: u64) -> Event {
         let mut ev = Event::new(creator, self_parent, other_parent, vec![], ts);
-        ev.hash = hash_sha256(&ev.signable_bytes());
+        ev.hash = hash_sha3_256(&ev.signable_bytes());
         ev
     }
 

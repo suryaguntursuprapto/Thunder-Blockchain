@@ -87,7 +87,7 @@ async fn poll_external_chains(_oracle_key: &KeyPair) -> Result<(), Box<dyn Error
 async fn submit_mint_to_thunder(
     payload: &str,
     sig: Vec<u8>,
-    pubkey: [u8; 32],
+    pubkey: Vec<u8>,
 ) -> Result<(), Box<dyn Error>> {
     let _client = reqwest::Client::new();
     let _rpc_body = json!({

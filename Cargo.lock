@@ -1662,6 +1662,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
 
 [[package]]
+name = "fips203"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "602e37d80ffd53e1b6037a91bbc471d94bd18a6d1f86493b721b7ef4609a013c"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha3",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "fips204"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a823e139c2d539b1b735d31cdce8b0b356671585eac3d54dec79d1d15052093b"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha3",
+ "zeroize",
+]
+
+[[package]]
 name = "fixed-hash"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4834,15 +4857,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde-big-array"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11fc7cc2c76d73e0f27ee52abbd64eec84d46f370c88371120433196934e4b7f"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "serde_core"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4926,6 +4940,7 @@ checksum = "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"
 dependencies = [
  "digest",
  "keccak",
+ "zeroize",
 ]
 
 [[package]]
@@ -5363,7 +5378,6 @@ dependencies = [
  "hex",
  "rand 0.8.7",
  "serde",
- "serde-big-array",
  "sha2",
  "thiserror 1.0.69",
  "thunder-core",
@@ -5378,14 +5392,15 @@ dependencies = [
  "bip39",
  "chrono",
  "ed25519-dalek",
+ "fips204",
  "hex",
  "hkdf",
  "rand 0.8.7",
  "rocksdb",
  "serde",
- "serde-big-array",
  "serde_json",
  "sha2",
+ "sha3",
  "thiserror 1.0.69",
  "thunder-vm",
  "tracing",
@@ -5407,15 +5422,21 @@ name = "thunder-network"
 version = "0.1.0"
 dependencies = [
  "bincode",
+ "chacha20poly1305",
+ "fips203",
+ "hkdf",
  "libp2p",
  "rand 0.8.7",
  "serde",
+ "sha2",
+ "sha3",
  "thiserror 1.0.69",
  "thunder-consensus",
  "thunder-core",
  "thunder-lang",
  "tokio",
  "tracing",
+ "x25519-dalek",
 ]
 
 [[package]]
@@ -5458,8 +5479,10 @@ name = "thunder-vm"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "fips204",
  "serde",
  "sha2",
+ "sha3",
  "thiserror 1.0.69",
  "tracing",
 ]

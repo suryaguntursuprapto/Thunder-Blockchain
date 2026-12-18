@@ -62,9 +62,7 @@ fn derive_contract_address(creator: &thunder_core::crypto::Address, nonce: u64) 
     let mut data = Vec::new();
     data.extend_from_slice(creator);
     data.extend_from_slice(&nonce.to_le_bytes());
-    let hash = thunder_core::crypto::hash_sha256(&data);
-    let mut addr = [0u8; 20];
-    addr.copy_from_slice(&hash[..20]);
+    let addr = thunder_core::crypto::hash_sha3_256(&data);
     thunder_core::crypto::address_to_hex(&addr)
 }
 
@@ -75,6 +73,63 @@ pub struct RpcContext {
     pub chain_id: u64,
     pub genesis_addr: String,
     pub node: std::sync::Arc<std::sync::RwLock<thunder_network::node::Node>>,
+    pub faucet: std::sync::Mutex<FaucetLimiter>,
+}
+
+// ── Faucet limits ──────────────────────────────────────────────────────────
+
+/// Largest amount one faucet request may pay out (1,000 THDR in nano-THDR).
+pub const FAUCET_MAX_AMOUNT: u64 = 1_000 * 1_000_000_000;
+/// How long a recipient address must wait between faucet payouts.
+pub const FAUCET_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// Most faucet payouts allowed across all recipients per window.
+pub const FAUCET_GLOBAL_MAX_PER_WINDOW: usize = 30;
+pub const FAUCET_GLOBAL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Tracks faucet payouts so the faucet cannot be drained by repeated requests.
+#[derive(Default)]
+pub struct FaucetLimiter {
+    last_payout: std::collections::HashMap<thunder_core::crypto::Address, std::time::Instant>,
+    recent: std::collections::VecDeque<std::time::Instant>,
+}
+
+impl FaucetLimiter {
+    /// Record a payout for `addr` if allowed, otherwise explain why not.
+    pub fn try_acquire(
+        &mut self,
+        addr: &thunder_core::crypto::Address,
+        now: std::time::Instant,
+    ) -> Result<(), String> {
+        while let Some(t) = self.recent.front() {
+            if now.duration_since(*t) >= FAUCET_GLOBAL_WINDOW {
+                self.recent.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.recent.len() >= FAUCET_GLOBAL_MAX_PER_WINDOW {
+            return Err("Faucet is busy, try again in a minute".to_string());
+        }
+        if let Some(last) = self.last_payout.get(addr) {
+            let elapsed = now.duration_since(*last);
+            if elapsed < FAUCET_COOLDOWN {
+                let wait = (FAUCET_COOLDOWN - elapsed).as_secs() / 60 + 1;
+                return Err(format!("Faucet cooldown: try again in {} minute(s)", wait));
+            }
+        }
+        // Drop expired entries so the map cannot grow without bound.
+        self.last_payout
+            .retain(|_, t| now.duration_since(*t) < FAUCET_COOLDOWN);
+        self.last_payout.insert(*addr, now);
+        self.recent.push_back(now);
+        Ok(())
+    }
+
+    /// Undo a payout reservation (e.g. when the tx was rejected).
+    pub fn release(&mut self, addr: &thunder_core::crypto::Address) {
+        self.last_payout.remove(addr);
+        self.recent.pop_back();
+    }
 }
 
 impl RpcContext {
@@ -87,6 +142,7 @@ impl RpcContext {
             chain_id,
             genesis_addr,
             node,
+            faucet: std::sync::Mutex::new(FaucetLimiter::default()),
         }
     }
 }
@@ -249,17 +305,10 @@ impl RpcHandler {
                     .and_then(|v| v.as_str())
                     .unwrap_or("0x0");
 
+                // Next usable nonce, including the sender's pending mempool txs.
                 let mut nonce = 0;
                 if let Ok(addr) = thunder_core::crypto::address_from_hex(address_str) {
-                    let account = context
-                        .node
-                        .read()
-                        .unwrap()
-                        .state
-                        .read()
-                        .unwrap()
-                        .get_account(&addr);
-                    nonce = account.nonce;
+                    nonce = context.node.read().unwrap().next_nonce(&addr);
                 }
 
                 JsonRpcResponse::success(
@@ -316,53 +365,6 @@ impl RpcHandler {
                 }
             }
 
-            "thunder_registerValidator" => {
-                let address_hex = request
-                    .params
-                    .get("address")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let pubkey_hex = request
-                    .params
-                    .get("public_key")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let stake = request
-                    .params
-                    .get("stake")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-
-                match (
-                    thunder_core::crypto::address_from_hex(address_hex),
-                    hex::decode(pubkey_hex),
-                ) {
-                    (Ok(addr), Ok(pk_bytes)) if pk_bytes.len() == 32 => {
-                        let mut pk = [0u8; 32];
-                        pk.copy_from_slice(&pk_bytes);
-
-                        let mut n = context.node.write().unwrap();
-
-                        if let Err(e) = n.validator_set.register(addr, pk, stake, 0) {
-                            return JsonRpcResponse::error(request.id, -32000, &e.to_string());
-                        }
-
-                        n.consensus.validators = n
-                            .validator_set
-                            .active_validators()
-                            .iter()
-                            .map(|v| v.address)
-                            .collect();
-
-                        JsonRpcResponse::success(
-                            request.id,
-                            serde_json::json!("Validator Registered Successfully"),
-                        )
-                    }
-                    _ => JsonRpcResponse::error(request.id, -32602, "Invalid address or pubkey"),
-                }
-            }
-
             "thunder_requestFaucet" => {
                 let recipient_hex = request
                     .params
@@ -373,28 +375,43 @@ impl RpcHandler {
                     .params
                     .get("amount")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(100000);
-                let dynamic_gas = request
-                    .params
-                    .get("gas_price")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(1);
+                    .unwrap_or(FAUCET_MAX_AMOUNT);
+                if requested_amount == 0 || requested_amount > FAUCET_MAX_AMOUNT {
+                    return JsonRpcResponse::error(
+                        request.id,
+                        -32602,
+                        &format!(
+                            "Faucet amount must be between 1 and {} nano-THDR ({} THDR)",
+                            FAUCET_MAX_AMOUNT,
+                            FAUCET_MAX_AMOUNT / 1_000_000_000
+                        ),
+                    );
+                }
                 match thunder_core::crypto::address_from_hex(recipient_hex) {
                     Ok(to_addr) => {
-                        let mut n = context.node.write().unwrap();
-                        let unique_nonce = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
+                        if let Err(e) = context
+                            .faucet
+                            .lock()
                             .unwrap()
-                            .subsec_nanos() as u64;
-                        let mut tx = thunder_core::transaction::Transaction::new_transfer(1, 
-                            unique_nonce,
-                            n.key_pair.address(),
+                            .try_acquire(&to_addr, std::time::Instant::now())
+                        {
+                            return JsonRpcResponse::error(request.id, -32005, &e);
+                        }
+
+                        let mut n = context.node.write().unwrap();
+                        let faucet_addr = n.key_pair.address();
+                        let nonce = n.next_nonce(&faucet_addr);
+                        // Gas price is fixed: the requester must not choose how
+                        // much of the faucet's balance is spent on fees.
+                        let mut tx = thunder_core::transaction::Transaction::new_transfer(
+                            context.chain_id,
+                            nonce,
+                            faucet_addr,
                             to_addr,
                             requested_amount,
                             21000,
-                            dynamic_gas,
+                            1,
                         );
-                        // Node securely signs testnet funds with the master Genesis KeyPair
                         tx.sign(&n.key_pair);
                         let hash = thunder_core::crypto::hash_to_hex(&tx.hash());
                         match n.add_transaction(tx) {
@@ -402,7 +419,10 @@ impl RpcHandler {
                                 request.id,
                                 serde_json::json!({ "tx_hash": format!("0x{}", hash), "amount": requested_amount }),
                             ),
-                            Err(e) => JsonRpcResponse::error(request.id, -32001, &e),
+                            Err(e) => {
+                                context.faucet.lock().unwrap().release(&to_addr);
+                                JsonRpcResponse::error(request.id, -32001, &e)
+                            }
                         }
                     }
                     Err(_) => JsonRpcResponse::error(request.id, -32602, "Invalid Address Format"),
@@ -640,7 +660,7 @@ impl RpcHandler {
                     vals.push(serde_json::json!({
                         "address": thunder_core::crypto::address_to_hex(&val.address),
                         "name": "ThunderNode (Testnet)",
-                        "public_key": format!("0x{}", thunder_core::crypto::hash_to_hex(&[0; 32])), // Fallback dummy public key print
+                        "public_key": format!("0x{}", hex::encode(&val.public_key)),
                         "stake": val.stake,
                         "is_active": true
                     }));
@@ -703,7 +723,7 @@ impl RpcHandler {
                             match bincode::deserialize::<thunder_lang::compiler::CompiledContract>(bytecode) {
                                 Ok(compiled) => {
                                     let ctx = thunder_vm::vm::ExecutionContext {
-                                        caller: [0u8; 20],
+                                        caller: [0u8; 32],
                                         contract_address: to_addr,
                                         value: 0,
                                         timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
@@ -807,6 +827,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_register_validator_is_not_exposed() {
+        let req = make_request(
+            "thunder_registerValidator",
+            serde_json::json!({ "address": "0x00", "public_key": "", "stake": 1 }),
+        );
+        let res = RpcHandler::handle(&req, get_ctx().await).await;
+        assert_eq!(res.error.unwrap().code, -32601);
+    }
+
+    #[tokio::test]
+    async fn test_faucet_rejects_amount_above_cap() {
+        let req = make_request(
+            "thunder_requestFaucet",
+            serde_json::json!({ "address": format!("0x{}", "11".repeat(32)), "amount": FAUCET_MAX_AMOUNT + 1 }),
+        );
+        let res = RpcHandler::handle(&req, get_ctx().await).await;
+        assert_eq!(res.error.unwrap().code, -32602);
+    }
+
+    #[test]
+    fn test_faucet_limiter_cooldown_and_global_cap() {
+        let mut limiter = FaucetLimiter::default();
+        let now = std::time::Instant::now();
+        let a = [1u8; 32];
+        assert!(limiter.try_acquire(&a, now).is_ok());
+        // Same address within cooldown is refused.
+        assert!(limiter.try_acquire(&a, now).is_err());
+        // After cooldown it is allowed again.
+        assert!(limiter.try_acquire(&a, now + FAUCET_COOLDOWN).is_ok());
+
+        // Global cap per window.
+        let mut limiter = FaucetLimiter::default();
+        for i in 0..FAUCET_GLOBAL_MAX_PER_WINDOW {
+            let mut addr = [0u8; 32];
+            addr[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            assert!(limiter.try_acquire(&addr, now).is_ok());
+        }
+        assert!(limiter.try_acquire(&[0xffu8; 32], now).is_err());
+        assert!(limiter
+            .try_acquire(&[0xffu8; 32], now + FAUCET_GLOBAL_WINDOW)
+            .is_ok());
+    }
+
+    #[tokio::test]
     async fn test_unknown_method() {
         let req = make_request("unknown_method", serde_json::json!({}));
         let res = RpcHandler::handle(&req, get_ctx().await).await;
@@ -820,6 +884,9 @@ mod tests {
 use std::net::SocketAddr;
 use warp::Filter;
 
+/// Largest accepted JSON-RPC request body (hex-encoded txs double in size).
+const MAX_REQUEST_BODY_BYTES: u64 = 1024 * 1024;
+
 /// Helper to inject context into warp requests
 fn with_context(
     ctx: Arc<RwLock<RpcContext>>,
@@ -830,6 +897,7 @@ fn with_context(
 /// Start the JSON-RPC API Server asynchronously (The Infura node).
 /// Start the JSON-RPC API Server asynchronously (The Infura node).
 pub async fn start_server(
+    host: std::net::IpAddr,
     port: u16,
     chain_id: u64,
     genesis_addr: String,
@@ -847,6 +915,7 @@ pub async fn start_server(
         .allow_headers(vec!["content-type"]);
 
     let route = warp::post()
+        .and(warp::body::content_length_limit(MAX_REQUEST_BODY_BYTES))
         .and(warp::body::json())
         .and(with_context(context))
         .then(
@@ -857,7 +926,13 @@ pub async fn start_server(
         )
         .with(cors);
 
-    let addr: SocketAddr = ([0, 0, 0, 0], port).into();
+    let addr = SocketAddr::new(host, port);
+    if !host.is_loopback() {
+        tracing::warn!(
+            "JSON-RPC is listening on {} (not loopback): make sure a firewall or reverse proxy protects it",
+            host
+        );
+    }
     tracing::info!(
         "Starting Thunder JSON-RPC Testnet Node on http://{} ⚡",
         addr

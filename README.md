@@ -108,8 +108,13 @@ cargo build --release
 
 ### Running the Node
 ```bash
-# Start a node with the CLI
-cargo run -p thunder-cli -- node start --port 9000
+# 1. Create a node key once and store it in a private file
+cargo run -p thunder-cli -- wallet create      # copy the "Secret Key" value
+mkdir -p secrets && printf '%s' '<secret-key-hex>' > secrets/node_secret
+chmod 600 secrets/node_secret
+
+# 2. Start a node with the CLI (JSON-RPC binds to 127.0.0.1:8080 by default)
+cargo run -p thunder-cli -- node start --port 9000 --secret-file secrets/node_secret
 
 # Start a JSON-RPC Server
 cargo run -p thunder-rpc
@@ -119,7 +124,10 @@ cargo run -p thunder-rpc
 
 ## 📚 API REFERENCE (JSON-RPC 2.0)
 
-Nodes expose a JSON-RPC endpoint at `http://127.0.0.1:8080`.
+Nodes expose a JSON-RPC endpoint at `http://127.0.0.1:8080`. It only listens on
+localhost unless you pass `--rpc-host 0.0.0.0`; do that only behind a firewall or
+reverse proxy. The testnet faucet pays at most 1,000 THDR per request, once per
+hour per address.
 
 **Check Balance:**
 ```json

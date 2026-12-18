@@ -5,7 +5,6 @@
 // ---------------------------------------------------------------------------
 
 use serde::{Deserialize, Serialize};
-use serde_big_array::BigArray;
 
 use thunder_core::crypto::{Address, Hash, PublicKey, Signature};
 
@@ -16,7 +15,7 @@ use thunder_core::crypto::{Address, Hash, PublicKey, Signature};
 pub struct Validator {
     /// On-chain address.
     pub address: Address,
-    /// Ed25519 public key.
+    /// Hybrid Ed25519 + ML-DSA-65 public key.
     pub public_key: PublicKey,
     /// Amount of coins staked directly by the Operator.
     pub stake: u64,
@@ -77,8 +76,7 @@ pub struct Event {
     pub consensus_timestamp: u64,
     /// The real-world timestamp when the event was created.
     pub timestamp: u64,
-    /// Ed25519 signature over the event hash.
-    #[serde(with = "BigArray")]
+    /// Hybrid Ed25519 + ML-DSA-65 signature over the event hash.
     pub signature: Signature,
     /// Topological round-received (set during `find_order`).
     pub round_received: Option<u64>,
@@ -104,7 +102,7 @@ impl Event {
             is_famous: None,
             consensus_timestamp: 0,
             timestamp,
-            signature: [0u8; 64],
+            signature: Vec::new(),
             round_received: None,
         }
     }

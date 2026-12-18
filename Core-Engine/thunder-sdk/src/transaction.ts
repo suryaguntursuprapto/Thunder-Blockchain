@@ -19,11 +19,11 @@ export class Transaction {
         public gas_limit: bigint,
         public gas_price: bigint,
         public kind: TransactionKind,
-        public signature: Uint8Array = new Uint8Array(64),
-        public public_key: Uint8Array = new Uint8Array(32)
+        public signature: Uint8Array = new Uint8Array(0),
+        public public_key: Uint8Array = new Uint8Array(0)
     ) {
-        if (from.length !== 20) throw new Error("From address must be 20 bytes");
-        if (to.length !== 20) throw new Error("To address must be 20 bytes");
+        if (from.length !== 32) throw new Error("From address must be 32 bytes");
+        if (to.length !== 32) throw new Error("To address must be 32 bytes");
     }
 
     /**
@@ -62,10 +62,9 @@ export class Transaction {
         ser.writeU64(this.gas_price);
         ser.writeU32(this.kind);
         
-        // BigArray signature (64 bytes)
-        ser.writeBytes(this.signature);
-        // public_key (32 bytes)
-        ser.writeBytes(this.public_key);
+        // Vec<u8> signature & public_key (bincode u64 length prefix + bytes)
+        ser.writeVec(this.signature);
+        ser.writeVec(this.public_key);
         
         return ser.getBytes();
     }

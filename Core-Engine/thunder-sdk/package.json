@@ -10,6 +10,9 @@
   "license": "ISC",
   "description": "",
   "dependencies": {
+    "@noble/curves": "^1.9.7",
+    "@noble/hashes": "^1.8.2",
+    "@noble/post-quantum": "^0.4.1",
     "axios": "^1.19.0",
     "bs58": "^6.0.0",
     "js-sha256": "^1.0.0",

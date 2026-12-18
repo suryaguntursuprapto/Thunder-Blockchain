@@ -4,7 +4,7 @@ import { Transaction, TransactionKind } from './transaction';
 
 export class Contract {
     /**
-     * @param addressHex The 20-byte address (in hex) of the deployed contract
+     * @param addressHex The 32-byte address (in hex) of the deployed contract
      * @param provider The provider to use for network queries
      * @param wallet (Optional) The wallet to use for signing state-modifying calls
      */
@@ -62,7 +62,7 @@ export class Contract {
             chainId,
             nonce,
             wallet.address,
-            new Uint8Array(20), // zero address for deployment
+            new Uint8Array(32), // zero address for deployment
             0n, // value
             dataBytes,
             gasLimit,

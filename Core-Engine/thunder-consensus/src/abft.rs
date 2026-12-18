@@ -293,7 +293,7 @@ impl AbftConsensus {
 mod tests {
     use super::*;
     use crate::types::Event;
-    use thunder_core::crypto::{hash_sha256, KeyPair};
+    use thunder_core::crypto::{hash_sha3_256, KeyPair};
 
     fn make_signed_event(
         kp: &KeyPair,
@@ -303,7 +303,7 @@ mod tests {
         ts: u64,
     ) -> Event {
         let mut ev = Event::new(kp.address(), self_parent, other_parent, payload, ts);
-        ev.hash = hash_sha256(&ev.signable_bytes());
+        ev.hash = hash_sha3_256(&ev.signable_bytes());
         ev.signature = kp.sign(&ev.hash);
         ev
     }

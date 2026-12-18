@@ -19,6 +19,7 @@ Thumbs.db
 Core-Engine/data/
 *_data/
 .env
+secrets/
 go.work
 node.log
 applications/website/backend/backend_app

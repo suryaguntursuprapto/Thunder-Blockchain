@@ -7,7 +7,6 @@
 // ---------------------------------------------------------------------------
 
 use serde::{Deserialize, Serialize};
-use serde_big_array::BigArray;
 
 use crate::crypto::{self, Address, Hash, PublicKey, Signature};
 
@@ -53,10 +52,9 @@ pub struct Transaction {
     pub gas_price: u64,
     /// Transaction variant.
     pub kind: TransactionKind,
-    /// Ed25519 signature over the transaction hash.
-    #[serde(with = "BigArray")]
+    /// Hybrid Ed25519 + ML-DSA-65 signature over the transaction hash.
     pub signature: Signature,
-    /// Sender's public key (needed for signature verification).
+    /// Sender's hybrid public key (needed for signature verification).
     pub public_key: PublicKey,
 }
 
@@ -83,8 +81,8 @@ impl Transaction {
             gas_limit,
             gas_price,
             kind: TransactionKind::Transfer,
-            signature: [0u8; 64],
-            public_key: [0u8; 32],
+            signature: Vec::new(),
+            public_key: Vec::new(),
         }
     }
 
@@ -101,14 +99,14 @@ impl Transaction {
             chain_id,
             nonce,
             from,
-            to: [0u8; 20], // zero-address → deploy
+            to: [0u8; 32], // zero-address → deploy
             value: 0,
             data: bytecode,
             gas_limit,
             gas_price,
             kind: TransactionKind::ContractDeploy,
-            signature: [0u8; 64],
-            public_key: [0u8; 32],
+            signature: Vec::new(),
+            public_key: Vec::new(),
         }
     }
 
@@ -133,8 +131,8 @@ impl Transaction {
             gas_limit,
             gas_price,
             kind: TransactionKind::ContractCall,
-            signature: [0u8; 64],
-            public_key: [0u8; 32],
+            signature: Vec::new(),
+            public_key: Vec::new(),
         }
     }
 
@@ -159,8 +157,8 @@ impl Transaction {
             gas_limit,
             gas_price,
             kind: TransactionKind::Stake,
-            signature: [0u8; 64],
-            public_key: [0u8; 32],
+            signature: Vec::new(),
+            public_key: Vec::new(),
         }
     }
 
@@ -183,8 +181,8 @@ impl Transaction {
             gas_limit,
             gas_price,
             kind: TransactionKind::Unstake,
-            signature: [0u8; 64],
-            public_key: [0u8; 32],
+            signature: Vec::new(),
+            public_key: Vec::new(),
         }
     }
 
@@ -198,15 +196,15 @@ impl Transaction {
         Self {
             chain_id,
             nonce,
-            from: [0u8; 20], // System address
+            from: [0u8; 32], // System address
             to,
             value: amount,
             data: Vec::new(),
             gas_limit: 0,
             gas_price: 0,
             kind: TransactionKind::SystemReward,
-            signature: [0u8; 64],
-            public_key: [0u8; 32],
+            signature: Vec::new(),
+            public_key: Vec::new(),
         }
     }
 
@@ -227,9 +225,9 @@ impl Transaction {
         buf
     }
 
-    /// Compute the transaction hash (SHA-256 of the signable bytes).
+    /// Compute the transaction hash (SHA3-256 of the signable bytes).
     pub fn hash(&self) -> Hash {
-        crypto::hash_sha256(&self.signable_bytes())
+        crypto::hash_sha3_256(&self.signable_bytes())
     }
 
     /// Sign the transaction in-place with the given key pair.
@@ -244,7 +242,7 @@ impl Transaction {
     pub fn verify_signature(&self) -> bool {
         // SystemReward transactions are unsigned system operations
         if self.kind == TransactionKind::SystemReward {
-            return self.from == [0u8; 20] && self.signature == [0u8; 64];
+            return self.from == [0u8; 32] && self.signature.is_empty();
         }
 
         // Check that the from-address matches the public key.
