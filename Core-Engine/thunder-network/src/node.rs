@@ -69,6 +69,9 @@ pub struct Node {
     pub peers: PeerManager,
     /// Node configuration.
     pub config: NodeConfig,
+    /// Stake that can never be withdrawn (the genesis validator's stake,
+    /// held on-chain in GenesisPool, which has no withdraw function).
+    pub locked_stake: std::collections::HashMap<crypto::Address, u64>,
 }
 
 impl Node {
@@ -93,6 +96,7 @@ impl Node {
             validator_set,
             peers,
             config,
+            locked_stake: std::collections::HashMap::new(),
         }
     }
 
@@ -138,15 +142,6 @@ impl Node {
 
         if tx.gas_price < MIN_GAS_PRICE {
             return Err(format!("gas price must be at least {}", MIN_GAS_PRICE));
-        }
-
-        // Genesis stake is locked (previously enforced at block production,
-        // where skipping the tx left a nonce gap for the sender).
-        if tx.kind == TransactionKind::Unstake {
-            let genesis_miner = self.chain.first().map(|b| b.header.validator).unwrap_or([0u8; 32]);
-            if tx.from == genesis_miner {
-                return Err("genesis stake is locked and cannot be unstaked".to_string());
-            }
         }
 
         if !tx.verify_signature() {
@@ -220,6 +215,7 @@ impl Node {
 
         // If we are at genesis block, inject genesis transactions for Staking Pool
         if self.chain.len() == 1 {
+            self.locked_stake.insert(self.key_pair.address(), stake);
             let mut state = self.state.write().unwrap();
             
             let validator_addr = self.key_pair.address();
@@ -648,7 +644,14 @@ impl Node {
                 }
             }
             TransactionKind::Unstake => {
-                let _ = self.validator_set.unregister(&tx.from);
+                // Only StakingPool deposits are withdrawn; locked genesis
+                // stake stays and keeps the validator registered.
+                let locked = self.locked_stake.get(&tx.from).copied().unwrap_or(0);
+                if locked == 0 {
+                    let _ = self.validator_set.unregister(&tx.from);
+                } else if let Some(current) = self.validator_set.get(&tx.from).map(|v| v.stake) {
+                    let _ = self.validator_set.slash(&tx.from, current.saturating_sub(locked));
+                }
             }
             _ => return,
         }
@@ -671,7 +674,7 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use thunder_core::state::Account;
+    use thunder_core::state::{Account, BlockContext};
 
     fn temp_node() -> Node {
         let kp = KeyPair::generate();
@@ -830,6 +833,67 @@ mod tests {
         low_gas.sign(&sender);
         assert!(node.add_transaction(low_gas).is_err());
         assert!(node.mempool.is_empty());
+    }
+
+    #[test]
+    fn test_genesis_stake_is_locked_in_genesis_pool() {
+        let mut node = temp_node();
+        install_staking_pool(&mut node);
+        let genesis_src = include_str!("../../contracts/genesis/genesiscontract.ths");
+        let genesis_pool = [0x6bu8; 32];
+        {
+            let compiled = thunder_lang::compile_source(genesis_src).unwrap();
+            let mut account = Account::new();
+            account.code = bincode::serialize(&compiled).unwrap();
+            let mut state = node.state.write().unwrap();
+            state.set_account(&genesis_pool, account);
+            state.system_contracts.insert("GenesisPool".to_string(), genesis_pool);
+        }
+        let validator = KeyPair::generate();
+        node.state.write().unwrap().set_account(&validator.address(), Account::with_balance(10_000_000));
+
+        let genesis_ctx = BlockContext { chain_id: DEFAULT_CHAIN_ID, height: 0, timestamp: 0 };
+        let mut stake = Transaction::new_stake(DEFAULT_CHAIN_ID, 0, validator.address(), genesis_pool, 5_000, 0, 200_000, 1);
+        stake.sign(&validator);
+        let receipt = node.state.write().unwrap().apply_transaction(&stake, &genesis_ctx).unwrap();
+        assert!(receipt.success, "{:?}", receipt.error);
+        assert_eq!(node.state.read().unwrap().get_balance(&genesis_pool), 5_000);
+
+        // Unstake cannot touch the GenesisPool deposit.
+        let block_ctx = BlockContext { chain_id: DEFAULT_CHAIN_ID, height: 1, timestamp: 1 };
+        let mut unstake = Transaction::new_unstake(DEFAULT_CHAIN_ID, 1, validator.address(), [0x5au8; 32], 200_000, 1);
+        unstake.sign(&validator);
+        let receipt = node.state.write().unwrap().apply_transaction(&unstake, &block_ctx).unwrap();
+        assert!(!receipt.success);
+        assert_eq!(node.state.read().unwrap().get_balance(&genesis_pool), 5_000);
+
+        // After genesis, a stake aimed at GenesisPool goes to StakingPool.
+        let mut later = Transaction::new_stake(DEFAULT_CHAIN_ID, 2, validator.address(), genesis_pool, 7_000, 0, 200_000, 1);
+        later.sign(&validator);
+        let receipt = node.state.write().unwrap().apply_transaction(&later, &block_ctx).unwrap();
+        assert!(receipt.success, "{:?}", receipt.error);
+        assert_eq!(node.state.read().unwrap().get_balance(&genesis_pool), 5_000);
+        assert_eq!(node.state.read().unwrap().get_balance(&[0x5au8; 32]), 7_000);
+    }
+
+    #[test]
+    fn test_unstake_keeps_locked_genesis_stake_in_validator_set() {
+        let mut node = temp_node();
+        install_staking_pool(&mut node);
+        let validator = KeyPair::generate();
+        node.state.write().unwrap().set_account(&validator.address(), Account::with_balance(10_000_000));
+        node.validator_set.register(validator.address(), validator.public_key(), 50_000, 0).unwrap();
+        node.locked_stake.insert(validator.address(), 50_000);
+
+        node.add_transaction(stake_tx(&validator, 0, 5_000)).unwrap();
+        produce_blocks(&mut node);
+        assert_eq!(node.validator_set.get(&validator.address()).map(|v| v.stake), Some(55_000));
+
+        let mut unstake = Transaction::new_unstake(DEFAULT_CHAIN_ID, 1, validator.address(), [0x5au8; 32], 200_000, 1);
+        unstake.sign(&validator);
+        node.add_transaction(unstake).unwrap();
+        produce_blocks(&mut node);
+        assert_eq!(node.validator_set.get(&validator.address()).map(|v| v.stake), Some(50_000));
     }
 
     #[test]

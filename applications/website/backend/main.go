@@ -81,6 +81,43 @@ func fetchRpc(method string, params interface{}) (map[string]interface{}, error)
 	return nil, fmt.Errorf("rpc error or empty result")
 }
 
+// repoRoot is where the CLI is run from (matches the cmd.Dir values below).
+const repoRoot = "/Applications/XAMPP/xamppfiles/htdocs/Thunder-Network"
+
+// contractRoots are the only directories /api/tx/deploy may read from.
+var contractRoots = []string{
+	filepath.Join(repoRoot, "Core-Engine", "contracts"),
+	filepath.Join(repoRoot, "examples"),
+}
+
+// resolveContractPath turns a client-supplied contract path into an absolute
+// path inside contractRoots, so the deploy endpoint cannot be used to read
+// arbitrary files on the server (e.g. "../../.env" or "/etc/passwd").
+func resolveContractPath(file string) (string, error) {
+	ext := strings.ToLower(filepath.Ext(file))
+	if ext != ".ths" && ext != ".thunder" {
+		return "", fmt.Errorf("contract file must end in .ths or .thunder")
+	}
+	candidate := file
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(repoRoot, "Core-Engine", candidate)
+	}
+	resolved, err := filepath.EvalSymlinks(filepath.Clean(candidate))
+	if err != nil {
+		return "", fmt.Errorf("contract file not found")
+	}
+	for _, root := range contractRoots {
+		realRoot, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			continue
+		}
+		if strings.HasPrefix(resolved, realRoot+string(filepath.Separator)) {
+			return resolved, nil
+		}
+	}
+	return "", fmt.Errorf("contract file must be inside Core-Engine/contracts or examples")
+}
+
 func main() {
 	// Load .env if exists
 	_ = godotenv.Load("../../.env") // Since main.go runs in backend folder, .env is in root
@@ -452,7 +489,7 @@ func main() {
 			return c.Status(400).JSON(fiber.Map{"error": "Invalid request body"})
 		}
 
-		cmd := exec.Command("cargo", "run", "--bin", "thunder-cli", "--", "tx", "send", "--to", req.To, "--amount", req.Amount)
+		cmd := exec.Command("cargo", "run", "--bin", "thunder-cli", "--", "tx", "send", "--to="+req.To, "--amount="+req.Amount)
 		cmd.Dir = "/Applications/XAMPP/xamppfiles/htdocs/Thunder-Network"
 		cmd.Stdin = bytes.NewBufferString(req.PrivateKey + "\n")
 		
@@ -492,7 +529,7 @@ func main() {
 			return c.Status(400).JSON(fiber.Map{"error": "Invalid private key format"})
 		}
 		
-		cmd := exec.Command("cargo", "run", "--bin", "thunder-cli", "--", "tx", "stake", "--amount", req.Amount, "--duration", strconv.Itoa(req.Duration))
+		cmd := exec.Command("cargo", "run", "--bin", "thunder-cli", "--", "tx", "stake", "--amount="+req.Amount, "--duration="+strconv.Itoa(req.Duration))
 		cmd.Dir = "/Applications/XAMPP/xamppfiles/htdocs/Thunder-Network"
 		cmd.Stdin = bytes.NewBufferString(pkHex + "\n")
 		
@@ -564,7 +601,12 @@ func main() {
 		pkHex := req.PrivateKey
 		pkHex = strings.TrimPrefix(pkHex, "0x")
 
-		cmd := exec.Command("cargo", "run", "--bin", "thunder-cli", "--", "tx", "deploy", "--file", req.File)
+		contractPath, err := resolveContractPath(req.File)
+		if err != nil {
+			return c.Status(400).JSON(fiber.Map{"error": err.Error()})
+		}
+
+		cmd := exec.Command("cargo", "run", "--bin", "thunder-cli", "--", "tx", "deploy", "--file="+contractPath)
 		cmd.Dir = "/Applications/XAMPP/xamppfiles/htdocs/Thunder-Network/Core-Engine"
 		cmd.Stdin = bytes.NewBufferString(pkHex + "\n")
 		
@@ -605,7 +647,7 @@ func main() {
 			amt = "0"
 		}
 
-		cmd := exec.Command("cargo", "run", "--bin", "thunder-cli", "--", "tx", "call", "--to", req.To, "--function", req.Function, "--amount", amt)
+		cmd := exec.Command("cargo", "run", "--bin", "thunder-cli", "--", "tx", "call", "--to="+req.To, "--function="+req.Function, "--amount="+amt)
 		cmd.Dir = "/Applications/XAMPP/xamppfiles/htdocs/Thunder-Network/Core-Engine"
 		cmd.Stdin = bytes.NewBufferString(pkHex + "\n")
 		
@@ -669,7 +711,7 @@ func main() {
 			return c.Status(400).JSON(fiber.Map{"error": "Invalid request body"})
 		}
 		
-		cmd := exec.Command("cargo", "run", "--bin", "thunder-cli", "--", "wallet", "derive-address", "--seed", req.Seed, "--index", strconv.Itoa(req.Index))
+		cmd := exec.Command("cargo", "run", "--bin", "thunder-cli", "--", "wallet", "derive-address", "--seed="+req.Seed, "--index="+strconv.Itoa(req.Index))
 		cmd.Dir = "/Applications/XAMPP/xamppfiles/htdocs/Thunder-Network"
 		
 		output, err := cmd.CombinedOutput()

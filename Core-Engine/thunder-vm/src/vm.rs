@@ -25,6 +25,22 @@ pub const MAX_MEMORY_BYTES: usize = 1024 * 1024;
 /// Maximum topics per log entry.
 pub const MAX_LOG_TOPICS: usize = 16;
 
+/// The 64-bit account id the VM uses for a 32-byte address (`caller()`,
+/// `self_address()`, `transfer()` targets). The chain state keeps an id →
+/// address registry that rejects collisions, so an id always names exactly
+/// one account.
+pub fn address_id(address: &Address) -> u64 {
+    u64::from_le_bytes(address[..8].try_into().unwrap())
+}
+
+/// A coin transfer requested by contract code; applied by the state layer
+/// (which resolves `to_id` to a full address) only if execution succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmTransfer {
+    pub to_id: u64,
+    pub amount: u64,
+}
+
 /// Storage key of entry `key` in the map stored at state slot `slot`.
 ///
 /// Hashing (slot, key) with a domain tag keeps maps from overlapping each
@@ -111,7 +127,11 @@ pub struct ThunderVm {
     /// Return value (top of stack upon Halt).
     pub return_value: Option<u64>,
     /// Balances of accounts (simplified — in production this is in WorldState).
-    pub balances: HashMap<Address, u64>,
+    /// Balances known to this execution, by account id (the contract's own
+    /// balance plus anything it transferred out during this run).
+    pub balances: HashMap<u64, u64>,
+    /// Transfers requested by the contract, in order.
+    pub transfers: Vec<VmTransfer>,
 }
 
 impl ThunderVm {
@@ -124,7 +144,7 @@ impl ThunderVm {
         storage: HashMap<Vec<u8>, Vec<u8>>,
     ) -> Self {
         let mut balances = HashMap::new();
-        balances.insert(ctx.contract_address, 0);
+        balances.insert(address_id(&ctx.contract_address), 0);
 
         Self {
             program,
@@ -141,11 +161,17 @@ impl ThunderVm {
             revert_reason: None,
             return_value: None,
             balances,
+            transfers: Vec::new(),
             memory: Vec::new(),
         }
     }
 
     /// Set the instruction pointer (for entering a specific function).
+    /// Set the contract's spendable balance (call value already included).
+    pub fn set_contract_balance(&mut self, balance: u64) {
+        self.balances.insert(address_id(&self.ctx.contract_address), balance);
+    }
+
     pub fn set_pc(&mut self, pc: usize) {
         self.pc = pc;
     }
@@ -163,6 +189,7 @@ impl ThunderVm {
             revert_reason: self.revert_reason.clone(),
             logs: self.logs.clone(),
             storage: self.storage.clone(),
+            transfers: self.transfers.clone(),
         })
     }
 
@@ -365,34 +392,29 @@ impl ThunderVm {
 
             // ── Blockchain Context ─────────────────────────────────────
             OpCode::Caller => {
-                // Push a u64 derived from the first 8 bytes of the caller address.
-                let val = u64::from_le_bytes(self.ctx.caller[..8].try_into().unwrap());
-                self.stack.push(val);
+                // 64-bit account id (unique on-chain, see `address_id`).
+                self.stack.push(address_id(&self.ctx.caller));
             }
             OpCode::Balance => {
-                let addr_val = self.pop()?;
-                let mut addr = [0u8; 32];
-                addr[..8].copy_from_slice(&addr_val.to_le_bytes());
-                let balance = self.balances.get(&addr).copied().unwrap_or(0);
+                let id = self.pop()?;
+                let balance = self.balances.get(&id).copied().unwrap_or(0);
                 self.stack.push(balance);
             }
             OpCode::Transfer => {
                 let amount = self.pop()?;
-                let to_val = self.pop()?;
-                let mut to = [0u8; 32];
-                to[..8].copy_from_slice(&to_val.to_le_bytes());
+                let to_id = self.pop()?;
+                let self_id = address_id(&self.ctx.contract_address);
 
-                let contract_bal = self
-                    .balances
-                    .get(&self.ctx.contract_address)
-                    .copied()
-                    .unwrap_or(0);
+                let contract_bal = self.balances.get(&self_id).copied().unwrap_or(0);
                 if contract_bal < amount {
                     return Err(VmError::InsufficientBalance);
                 }
-
-                *self.balances.entry(self.ctx.contract_address).or_insert(0) -= amount;
-                *self.balances.entry(to).or_insert(0) += amount;
+                if to_id != self_id && amount > 0 {
+                    self.balances.insert(self_id, contract_bal - amount);
+                    let target = self.balances.entry(to_id).or_insert(0);
+                    *target = target.saturating_add(amount);
+                    self.transfers.push(VmTransfer { to_id, amount });
+                }
                 self.stack.push(1); // success
             }
             OpCode::Timestamp => {
@@ -402,8 +424,7 @@ impl ThunderVm {
                 self.stack.push(self.ctx.block_height);
             }
             OpCode::SelfAddress => {
-                let val = u64::from_le_bytes(self.ctx.contract_address[..8].try_into().unwrap());
-                self.stack.push(val);
+                self.stack.push(address_id(&self.ctx.contract_address));
             }
             OpCode::CallValue => {
                 self.stack.push(self.ctx.value);
@@ -543,6 +564,7 @@ pub struct VmResult {
     pub revert_reason: Option<String>,
     pub logs: Vec<LogEntry>,
     pub storage: HashMap<Vec<u8>, Vec<u8>>,
+    pub transfers: Vec<VmTransfer>,
 }
 
 /// VM runtime errors.
