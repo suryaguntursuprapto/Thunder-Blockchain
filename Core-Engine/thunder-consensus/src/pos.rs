@@ -60,8 +60,10 @@ impl ValidatorSet {
             .total_stake
             .checked_add(stake)
             .ok_or(StakeError::StakeOverflow)?;
-        self.validators
-            .insert(address, Validator::new(address, public_key, stake, 5, pool_duration));
+        self.validators.insert(
+            address,
+            Validator::new(address, public_key, stake, 5, pool_duration),
+        );
         Ok(())
     }
 
@@ -71,7 +73,10 @@ impl ValidatorSet {
             .validators
             .get_mut(address)
             .ok_or(StakeError::NotRegistered)?;
-        let new_stake = v.stake.checked_add(amount).ok_or(StakeError::StakeOverflow)?;
+        let new_stake = v
+            .stake
+            .checked_add(amount)
+            .ok_or(StakeError::StakeOverflow)?;
         let new_total = self
             .total_stake
             .checked_add(amount)
@@ -217,7 +222,8 @@ mod tests {
 
         for stake in [1000u64, 2000, 3000] {
             let kp = KeyPair::generate();
-            vs.register(kp.address(), kp.public_key(), stake, 0).unwrap();
+            vs.register(kp.address(), kp.public_key(), stake, 0)
+                .unwrap();
             kps.push(kp);
         }
 

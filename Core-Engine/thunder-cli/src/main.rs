@@ -198,10 +198,7 @@ enum ContractCommands {
 /// Resolve the node secret from (in order) --secret, --secret-file, or the
 /// THUNDER_NODE_SECRET environment variable. There is deliberately no default
 /// key: a well-known default would hand the genesis funds to anyone.
-fn load_node_secret(
-    secret: Option<String>,
-    secret_file: Option<String>,
-) -> Result<String, String> {
+fn load_node_secret(secret: Option<String>, secret_file: Option<String>) -> Result<String, String> {
     if let Some(sec) = secret {
         eprintln!("  ⚠ --secret exposes the key in process listings and shell history; prefer --secret-file.");
         return Ok(sec.trim().to_string());
@@ -212,7 +209,10 @@ fn load_node_secret(
             use std::os::unix::fs::PermissionsExt;
             if let Ok(meta) = std::fs::metadata(&path) {
                 if meta.permissions().mode() & 0o077 != 0 {
-                    eprintln!("  ⚠ Secret file {} is readable by other users; run: chmod 600 {}", path, path);
+                    eprintln!(
+                        "  ⚠ Secret file {} is readable by other users; run: chmod 600 {}",
+                        path, path
+                    );
                 }
             }
         }
@@ -261,7 +261,9 @@ fn fetch_next_nonce(
         .json(&payload)
         .send()
         .map_err(|e| format!("Failed to fetch nonce: {}", e))?;
-    let json: serde_json::Value = res.json().map_err(|e| format!("Invalid nonce response: {}", e))?;
+    let json: serde_json::Value = res
+        .json()
+        .map_err(|e| format!("Invalid nonce response: {}", e))?;
     json.get("result")
         .and_then(|r| r.get("nonce"))
         .and_then(|n| n.as_u64())
@@ -323,7 +325,11 @@ fn submit_stake_tx(
         .send()
         .map_err(|e| format!("Failed to submit stake: {}", e))?;
     let json: serde_json::Value = res.json().unwrap_or_default();
-    match json.get("result").and_then(|r| r.get("tx_hash")).and_then(|h| h.as_str()) {
+    match json
+        .get("result")
+        .and_then(|r| r.get("tx_hash"))
+        .and_then(|h| h.as_str())
+    {
         Some(h) => Ok(h.to_string()),
         None => Err(format!("{:?}", json.get("error"))),
     }
@@ -359,7 +365,9 @@ fn prompt_for_keypair() -> Option<KeyPair> {
                 return None;
             }
         };
-        Some(thunder_core::crypto::KeyPair::from_secret_bytes(&secret_bytes))
+        Some(thunder_core::crypto::KeyPair::from_secret_bytes(
+            &secret_bytes,
+        ))
     }
 }
 
@@ -389,7 +397,10 @@ fn main() {
                 let rpc_ip: std::net::IpAddr = match rpc_host.parse() {
                     Ok(ip) => ip,
                     Err(_) => {
-                        eprintln!("  ❌ Invalid --rpc-host '{}': must be an IP address.", rpc_host);
+                        eprintln!(
+                            "  ❌ Invalid --rpc-host '{}': must be an IP address.",
+                            rpc_host
+                        );
                         std::process::exit(1);
                     }
                 };
@@ -499,7 +510,14 @@ fn main() {
                 // Mount the HTTP JSON-RPC Server
                 let genesis_addr = genesis_addr.clone();
                 rt.block_on(async {
-                    thunder_rpc::start_server(rpc_ip, rpc_port, chain_id, genesis_addr, shared_node).await;
+                    thunder_rpc::start_server(
+                        rpc_ip,
+                        rpc_port,
+                        chain_id,
+                        genesis_addr,
+                        shared_node,
+                    )
+                    .await;
                 });
             }
             NodeCommands::Status => {
@@ -668,7 +686,11 @@ fn main() {
                             let nano_amount = (amount_float * 1_000_000_000.0) as u64;
 
                             if let Ok(to_addr) = thunder_core::crypto::address_from_hex(to_str) {
-                                let next_nonce = match fetch_next_nonce(&reqwest::blocking::Client::new(), "http://127.0.0.1:8080", &key_pair.address()) {
+                                let next_nonce = match fetch_next_nonce(
+                                    &reqwest::blocking::Client::new(),
+                                    "http://127.0.0.1:8080",
+                                    &key_pair.address(),
+                                ) {
                                     Ok(n) => n,
                                     Err(e) => {
                                         println!("  ❌ {}", e);
@@ -690,7 +712,8 @@ fn main() {
                                         Err(_) => 1,
                                     };
 
-                                let mut tx = thunder_core::transaction::Transaction::new_transfer(100, 
+                                let mut tx = thunder_core::transaction::Transaction::new_transfer(
+                                    100,
                                     next_nonce,
                                     key_pair.address(),
                                     to_addr,
@@ -740,9 +763,18 @@ fn main() {
                             std::io::stdin().read_line(&mut port_str).unwrap();
                             let local_port = port_str.trim().parse::<u16>().unwrap_or(9001);
 
-                            println!("  ⏳ Submitting a signed Stake transaction for 1,000 THDR...");
+                            println!(
+                                "  ⏳ Submitting a signed Stake transaction for 1,000 THDR..."
+                            );
 
-                            match submit_stake_tx(&client, rpc_url, &key_pair, 1_000_000_000_000u64, 0, 200_000) {
+                            match submit_stake_tx(
+                                &client,
+                                rpc_url,
+                                &key_pair,
+                                1_000_000_000_000u64,
+                                0,
+                                200_000,
+                            ) {
                                 Ok(tx_hash) => {
                                     println!("  ✅ Stake transaction submitted: {}", tx_hash);
                                     println!("  🚀 Mutating terminal into Active Block Forger on Port {}...", local_port);
@@ -851,14 +883,19 @@ fn main() {
                     hex::encode(key_pair.address())
                 );
                 // Use the next sequential nonce from the node (replay protection).
-                let next_nonce = match fetch_next_nonce(&reqwest::blocking::Client::new(), "http://127.0.0.1:8080", &key_pair.address()) {
+                let next_nonce = match fetch_next_nonce(
+                    &reqwest::blocking::Client::new(),
+                    "http://127.0.0.1:8080",
+                    &key_pair.address(),
+                ) {
                     Ok(n) => n,
                     Err(e) => {
                         println!("  ❌ {}", e);
                         return;
                     }
                 };
-                let mut tx = thunder_core::transaction::Transaction::new_transfer(100, 
+                let mut tx = thunder_core::transaction::Transaction::new_transfer(
+                    100,
                     next_nonce,
                     key_pair.address(),
                     to_addr,
@@ -901,7 +938,11 @@ fn main() {
                     Err(e) => println!("  ❌ Failed to connect to node: {}", e),
                 }
             }
-            TxCommands::Stake { amount, duration, gas_limit } => {
+            TxCommands::Stake {
+                amount,
+                duration,
+                gas_limit,
+            } => {
                 println!("⚡ Initiating Stake Transaction");
                 println!("  To authenticate, please provide your Wallet Secret Key.");
 
@@ -914,18 +955,22 @@ fn main() {
                     "  ↳ Signing stake transaction as 0x{}...",
                     hex::encode(key_pair.address())
                 );
-                
-                let next_nonce = match fetch_next_nonce(&reqwest::blocking::Client::new(), "http://127.0.0.1:8080", &key_pair.address()) {
+
+                let next_nonce = match fetch_next_nonce(
+                    &reqwest::blocking::Client::new(),
+                    "http://127.0.0.1:8080",
+                    &key_pair.address(),
+                ) {
                     Ok(n) => n,
                     Err(e) => {
                         println!("  ❌ {}", e);
                         return;
                     }
                 };
-                    
+
                 let rpc_url = "http://127.0.0.1:8080";
                 let client = reqwest::blocking::Client::new();
-                
+
                 // Fetch dynamic StakingPool address
                 let sys_payload = serde_json::json!({
                     "jsonrpc": "2.0",
@@ -936,9 +981,14 @@ fn main() {
                 let staking_pool_addr = match client.post(rpc_url).json(&sys_payload).send() {
                     Ok(res) => {
                         let json: serde_json::Value = res.json().unwrap_or_default();
-                        if let Some(contracts) = json.get("result").and_then(|r| r.get("system_contracts")) {
-                            if let Some(addr_str) = contracts.get("StakingPool").and_then(|a| a.as_str()) {
-                                thunder_core::crypto::address_from_hex(addr_str).expect("Invalid StakingPool address")
+                        if let Some(contracts) =
+                            json.get("result").and_then(|r| r.get("system_contracts"))
+                        {
+                            if let Some(addr_str) =
+                                contracts.get("StakingPool").and_then(|a| a.as_str())
+                            {
+                                thunder_core::crypto::address_from_hex(addr_str)
+                                    .expect("Invalid StakingPool address")
                             } else {
                                 println!("  ❌ StakingPool contract not found in system info");
                                 return;
@@ -947,7 +997,7 @@ fn main() {
                             println!("  ❌ Could not parse system info from RPC");
                             return;
                         }
-                    },
+                    }
                     Err(e) => {
                         println!("  ❌ Failed to fetch system info: {}", e);
                         return;
@@ -955,7 +1005,7 @@ fn main() {
                 };
 
                 let mut tx = thunder_core::transaction::Transaction::new_stake(
-                    100, 
+                    100,
                     next_nonce,
                     key_pair.address(),
                     staking_pool_addr,
@@ -1007,18 +1057,22 @@ fn main() {
                     Some(kp) => kp,
                     None => return,
                 };
-                
-                let next_nonce = match fetch_next_nonce(&reqwest::blocking::Client::new(), "http://127.0.0.1:8080", &key_pair.address()) {
+
+                let next_nonce = match fetch_next_nonce(
+                    &reqwest::blocking::Client::new(),
+                    "http://127.0.0.1:8080",
+                    &key_pair.address(),
+                ) {
                     Ok(n) => n,
                     Err(e) => {
                         println!("  ❌ {}", e);
                         return;
                     }
                 };
-                    
+
                 let rpc_url = "http://127.0.0.1:8080";
                 let client = reqwest::blocking::Client::new();
-                
+
                 // Fetch dynamic StakingPool address
                 let sys_payload = serde_json::json!({
                     "jsonrpc": "2.0",
@@ -1029,9 +1083,14 @@ fn main() {
                 let staking_pool_addr = match client.post(rpc_url).json(&sys_payload).send() {
                     Ok(res) => {
                         let json: serde_json::Value = res.json().unwrap_or_default();
-                        if let Some(contracts) = json.get("result").and_then(|r| r.get("system_contracts")) {
-                            if let Some(addr_str) = contracts.get("StakingPool").and_then(|a| a.as_str()) {
-                                thunder_core::crypto::address_from_hex(addr_str).expect("Invalid StakingPool address")
+                        if let Some(contracts) =
+                            json.get("result").and_then(|r| r.get("system_contracts"))
+                        {
+                            if let Some(addr_str) =
+                                contracts.get("StakingPool").and_then(|a| a.as_str())
+                            {
+                                thunder_core::crypto::address_from_hex(addr_str)
+                                    .expect("Invalid StakingPool address")
                             } else {
                                 println!("  ❌ StakingPool contract not found in system info");
                                 return;
@@ -1040,7 +1099,7 @@ fn main() {
                             println!("  ❌ Could not parse system info from RPC");
                             return;
                         }
-                    },
+                    }
                     Err(e) => {
                         println!("  ❌ Failed to fetch system info: {}", e);
                         return;
@@ -1048,7 +1107,7 @@ fn main() {
                 };
 
                 let mut tx = thunder_core::transaction::Transaction::new_unstake(
-                    100, 
+                    100,
                     next_nonce,
                     key_pair.address(),
                     staking_pool_addr,
@@ -1095,12 +1154,16 @@ fn main() {
                     Some(kp) => kp,
                     None => return,
                 };
-                
+
                 let source = std::fs::read_to_string(&file).expect("Could not read file");
                 let compiled = compile_source(&source).expect("Compilation failed");
                 let bytecode = bincode::serialize(&compiled).expect("Failed to serialize contract");
-                
-                let next_nonce = match fetch_next_nonce(&reqwest::blocking::Client::new(), "http://127.0.0.1:8080", &key_pair.address()) {
+
+                let next_nonce = match fetch_next_nonce(
+                    &reqwest::blocking::Client::new(),
+                    "http://127.0.0.1:8080",
+                    &key_pair.address(),
+                ) {
                     Ok(n) => n,
                     Err(e) => {
                         println!("  ❌ {}", e);
@@ -1108,11 +1171,16 @@ fn main() {
                     }
                 };
                 let mut tx = thunder_core::transaction::Transaction::new_deploy(
-                    100, next_nonce, key_pair.address(), bytecode, 0, 1
+                    100,
+                    next_nonce,
+                    key_pair.address(),
+                    bytecode,
+                    0,
+                    1,
                 );
                 tx.gas_limit = gas_limit.unwrap_or_else(|| tx.intrinsic_gas() + 2_000_000);
                 tx.sign(&key_pair);
-                
+
                 let hex_data = hex::encode(bincode::serialize(&tx).unwrap());
                 let payload = serde_json::json!({
                     "jsonrpc": "2.0",
@@ -1126,24 +1194,37 @@ fn main() {
                         let json: serde_json::Value = res.json().unwrap_or_default();
                         if let Some(result) = json.get("result") {
                             println!("  ✅ Contract Deploy Submitted Successfully!");
-                            println!("  tx_hash : {}", result.get("tx_hash").and_then(|v| v.as_str()).unwrap_or(""));
+                            println!(
+                                "  tx_hash : {}",
+                                result.get("tx_hash").and_then(|v| v.as_str()).unwrap_or("")
+                            );
                         } else {
                             println!("  ❌ RPC Error: {:?}", json.get("error"));
                         }
                     }
                     Err(e) => println!("  ❌ Connection failed: {}", e),
                 }
-            },
-            TxCommands::Call { to, function, amount, gas_limit } => {
+            }
+            TxCommands::Call {
+                to,
+                function,
+                amount,
+                gas_limit,
+            } => {
                 println!("\n  ⚡ Initiating Contract Call Transaction...");
                 println!("  To authenticate, please provide your Wallet Secret Key.");
                 let key_pair = match prompt_for_keypair() {
                     Some(kp) => kp,
                     None => return,
                 };
-                
-                let to_addr = thunder_core::crypto::address_from_hex(&to).expect("Invalid to address");
-                let next_nonce = match fetch_next_nonce(&reqwest::blocking::Client::new(), "http://127.0.0.1:8080", &key_pair.address()) {
+
+                let to_addr =
+                    thunder_core::crypto::address_from_hex(&to).expect("Invalid to address");
+                let next_nonce = match fetch_next_nonce(
+                    &reqwest::blocking::Client::new(),
+                    "http://127.0.0.1:8080",
+                    &key_pair.address(),
+                ) {
                     Ok(n) => n,
                     Err(e) => {
                         println!("  ❌ {}", e);
@@ -1151,10 +1232,17 @@ fn main() {
                     }
                 };
                 let mut tx = thunder_core::transaction::Transaction::new_call(
-                    100, next_nonce, key_pair.address(), to_addr, amount, function.into_bytes(), gas_limit, 1
+                    100,
+                    next_nonce,
+                    key_pair.address(),
+                    to_addr,
+                    amount,
+                    function.into_bytes(),
+                    gas_limit,
+                    1,
                 );
                 tx.sign(&key_pair);
-                
+
                 let hex_data = hex::encode(bincode::serialize(&tx).unwrap());
                 let payload = serde_json::json!({
                     "jsonrpc": "2.0",
@@ -1168,7 +1256,10 @@ fn main() {
                         let json: serde_json::Value = res.json().unwrap_or_default();
                         if let Some(result) = json.get("result") {
                             println!("  ✅ Contract Call Submitted Successfully!");
-                            println!("  tx_hash : {}", result.get("tx_hash").and_then(|v| v.as_str()).unwrap_or(""));
+                            println!(
+                                "  tx_hash : {}",
+                                result.get("tx_hash").and_then(|v| v.as_str()).unwrap_or("")
+                            );
                         } else {
                             println!("  ❌ RPC Error: {:?}", json.get("error"));
                         }
@@ -1227,9 +1318,13 @@ fn main() {
                     }
                 }
             }
-            ContractCommands::Verify { address, path, api_url } => {
+            ContractCommands::Verify {
+                address,
+                path,
+                api_url,
+            } => {
                 println!("⚡ Verifying contract at {} using {}", address, path);
-                
+
                 match std::fs::read_to_string(&path) {
                     Ok(source) => {
                         let client = reqwest::blocking::Client::new();
@@ -1237,10 +1332,10 @@ fn main() {
                             "address": address,
                             "sourceCode": source,
                         });
-                        
+
                         let url = format!("{}/api/contract/verify", api_url.trim_end_matches('/'));
                         println!("  📡 Sending request to {}...", url);
-                        
+
                         match client.post(&url).json(&payload).send() {
                             Ok(response) => {
                                 if response.status().is_success() {

@@ -9,7 +9,9 @@
 use bip39::{Language, Mnemonic};
 use ed25519_dalek::{Signer as EdSigner, SigningKey, Verifier as EdVerifier, VerifyingKey};
 use fips204::ml_dsa_65;
-use fips204::traits::{KeyGen as PqKeyGen, SerDes as PqSerDes, Signer as PqSigner, Verifier as PqVerifier};
+use fips204::traits::{
+    KeyGen as PqKeyGen, SerDes as PqSerDes, Signer as PqSigner, Verifier as PqVerifier,
+};
 use hkdf::Hkdf;
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -225,8 +227,8 @@ pub fn derive_keypair_from_seed(
     mnemonic_phrase: &str,
     account_index: u32,
 ) -> Result<KeyPair, &'static str> {
-    let mnemonic =
-        Mnemonic::parse_in(Language::English, mnemonic_phrase).map_err(|_| "Invalid seed phrase")?;
+    let mnemonic = Mnemonic::parse_in(Language::English, mnemonic_phrase)
+        .map_err(|_| "Invalid seed phrase")?;
 
     let seed = mnemonic.to_seed("");
     let hk = Hkdf::<Sha512>::new(None, &seed);

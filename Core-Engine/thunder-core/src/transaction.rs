@@ -189,12 +189,7 @@ impl Transaction {
     }
 
     /// Create a new **unsigned** system reward transaction.
-    pub fn new_system_reward(
-        chain_id: u64,
-        nonce: u64,
-        to: Address,
-        amount: u64,
-    ) -> Self {
+    pub fn new_system_reward(chain_id: u64, nonce: u64, to: Address, amount: u64) -> Self {
         Self {
             chain_id,
             nonce,
@@ -308,8 +303,14 @@ mod tests {
             (TransactionKind::Stake, 3, 3),
             (TransactionKind::Unstake, 4, 4),
         ] {
-            assert_eq!(bincode::serialize(&kind).unwrap(), bincode_index.to_le_bytes());
-            let tx = Transaction { kind, ..dummy.clone() };
+            assert_eq!(
+                bincode::serialize(&kind).unwrap(),
+                bincode_index.to_le_bytes()
+            );
+            let tx = Transaction {
+                kind,
+                ..dummy.clone()
+            };
             assert_eq!(tx.kind_id(), signing_id);
         }
     }
@@ -352,7 +353,8 @@ mod tests {
     fn test_hash_deterministic() {
         let sender = KeyPair::generate();
         let recipient = KeyPair::generate();
-        let tx = Transaction::new_transfer(1, 0, sender.address(), recipient.address(), 100, 21000, 1);
+        let tx =
+            Transaction::new_transfer(1, 0, sender.address(), recipient.address(), 100, 21000, 1);
         assert_eq!(tx.hash(), tx.hash());
     }
 }

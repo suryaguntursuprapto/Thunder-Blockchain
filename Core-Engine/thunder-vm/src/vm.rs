@@ -173,7 +173,8 @@ impl ThunderVm {
     /// Set the instruction pointer (for entering a specific function).
     /// Set the contract's spendable balance (call value already included).
     pub fn set_contract_balance(&mut self, balance: u64) {
-        self.balances.insert(address_id(&self.ctx.contract_address), balance);
+        self.balances
+            .insert(address_id(&self.ctx.contract_address), balance);
     }
 
     pub fn set_pc(&mut self, pc: usize) {
@@ -447,8 +448,7 @@ impl ThunderVm {
                 self.charge_words(data_len, COPY_GAS_PER_WORD)?;
                 let offset = self.memory.len() as u64;
                 let length = data_len as u64;
-                self.memory
-                    .extend_from_slice(&self.program[self.pc].data);
+                self.memory.extend_from_slice(&self.program[self.pc].data);
                 self.stack.push(length);
                 self.stack.push(offset);
             }
@@ -632,7 +632,10 @@ mod tests {
             Instruction::with_operand(OpCode::Push, 7),
             Instruction::new(OpCode::MStore),
         ];
-        assert!(matches!(run(program), Err(VmError::LimitExceeded("memory"))));
+        assert!(matches!(
+            run(program),
+            Err(VmError::LimitExceeded("memory"))
+        ));
 
         let overflow = vec![
             Instruction::with_operand(OpCode::Push, u64::MAX),
@@ -674,7 +677,10 @@ mod tests {
             Instruction::with_operand(OpCode::Push, 1),
             Instruction::with_operand(OpCode::StoreLocal, 1u64 << 40),
         ];
-        assert!(matches!(run(store), Err(VmError::LimitExceeded("local variables"))));
+        assert!(matches!(
+            run(store),
+            Err(VmError::LimitExceeded("local variables"))
+        ));
 
         let load = vec![Instruction::with_operand(OpCode::LoadLocal, u64::MAX)];
         assert!(run(load).is_ok());
@@ -684,7 +690,10 @@ mod tests {
     fn test_unbounded_recursion_hits_call_depth_limit() {
         // pc 0: Call 0 -> infinite recursion
         let program = vec![Instruction::with_operand(OpCode::Call, 0)];
-        assert!(matches!(run(program), Err(VmError::LimitExceeded("call depth"))));
+        assert!(matches!(
+            run(program),
+            Err(VmError::LimitExceeded("call depth"))
+        ));
     }
 
     #[test]
@@ -694,7 +703,10 @@ mod tests {
             Instruction::with_operand(OpCode::Push, 1),
             Instruction::with_operand(OpCode::Jump, 0),
         ];
-        assert!(matches!(run(program), Err(VmError::LimitExceeded("stack depth"))));
+        assert!(matches!(
+            run(program),
+            Err(VmError::LimitExceeded("stack depth"))
+        ));
     }
 
     #[test]
@@ -703,7 +715,10 @@ mod tests {
             Instruction::with_operand(OpCode::Push, u64::MAX),
             Instruction::new(OpCode::Log),
         ];
-        assert!(matches!(run(program), Err(VmError::LimitExceeded("log topics"))));
+        assert!(matches!(
+            run(program),
+            Err(VmError::LimitExceeded("log topics"))
+        ));
     }
 
     fn default_ctx() -> ExecutionContext {

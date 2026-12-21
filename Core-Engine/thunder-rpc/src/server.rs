@@ -169,11 +169,14 @@ impl RpcHandler {
             "thunder_getSystemInfo" => {
                 let node = context.node.read().unwrap();
                 let state = node.state.read().unwrap();
-                
+
                 // Collect system contracts as a JSON object
                 let mut contracts_json = serde_json::Map::new();
                 for (name, address) in &state.system_contracts {
-                    contracts_json.insert(name.clone(), serde_json::json!(thunder_core::crypto::address_to_hex(address)));
+                    contracts_json.insert(
+                        name.clone(),
+                        serde_json::json!(thunder_core::crypto::address_to_hex(address)),
+                    );
                 }
 
                 JsonRpcResponse::success(
@@ -230,9 +233,9 @@ impl RpcHandler {
                         .read()
                         .unwrap()
                         .get_account(&addr);
-                    
+
                     let is_contract = !account.code.is_empty();
-                    
+
                     JsonRpcResponse::success(
                         request.id,
                         serde_json::json!({
@@ -351,10 +354,13 @@ impl RpcHandler {
                             return JsonRpcResponse::error(
                                 request.id,
                                 -32000,
-                                &format!("Invalid Chain ID. Expected {}, got {}", context.chain_id, tx.chain_id),
+                                &format!(
+                                    "Invalid Chain ID. Expected {}, got {}",
+                                    context.chain_id, tx.chain_id
+                                ),
                             );
                         }
-                        
+
                         let hash = thunder_core::crypto::hash_to_hex(&tx.hash());
                         match context.node.write().unwrap().add_transaction(tx) {
                             Ok(_) => JsonRpcResponse::success(
@@ -622,14 +628,20 @@ impl RpcHandler {
                     for tx in block.transactions.iter().rev() {
                         let from_hex = thunder_core::crypto::address_to_hex(&tx.from);
                         let to_hex = thunder_core::crypto::address_to_hex(&tx.to);
-                        
-                        let contract_addr = if tx.kind == thunder_core::transaction::TransactionKind::ContractDeploy {
+
+                        let contract_addr = if tx.kind
+                            == thunder_core::transaction::TransactionKind::ContractDeploy
+                        {
                             Some(derive_contract_address(&tx.from, tx.nonce))
                         } else {
                             None
                         };
 
-                        if from_hex == address_str || to_hex == address_str || (contract_addr.is_some() && contract_addr.as_ref().unwrap() == address_str) {
+                        if from_hex == address_str
+                            || to_hex == address_str
+                            || (contract_addr.is_some()
+                                && contract_addr.as_ref().unwrap() == address_str)
+                        {
                             txs.push(serde_json::json!({
                                 "hash": format!("0x{}", thunder_core::crypto::hash_to_hex(&tx.hash())),
                                 "from": from_hex,
@@ -698,7 +710,7 @@ impl RpcHandler {
                                 "bytecode": bytecode,
                             }),
                         )
-                    },
+                    }
                     Err(e) => JsonRpcResponse::error(request.id, -32000, &e),
                 }
             }
@@ -805,9 +817,9 @@ mod tests {
     }
 
     async fn get_ctx() -> Arc<RwLock<RpcContext>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use thunder_core::crypto::KeyPair;
         use thunder_network::node::NodeConfig;
-        use std::sync::atomic::{AtomicUsize, Ordering};
 
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let id = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -830,11 +842,7 @@ mod tests {
         let node = std::sync::Arc::new(std::sync::RwLock::new(thunder_network::node::Node::new(
             kp, config,
         )));
-        Arc::new(RwLock::new(RpcContext::new(
-            1,
-            "0x0".to_string(),
-            node,
-        )))
+        Arc::new(RwLock::new(RpcContext::new(1, "0x0".to_string(), node)))
     }
 
     #[tokio::test]
@@ -876,7 +884,10 @@ mod tests {
         };
         let res = RpcHandler::handle(&call("two"), ctx.clone()).await;
         assert_eq!(res.result.unwrap()["return_value"], 2);
-        assert!(RpcHandler::handle(&call("init"), ctx.clone()).await.error.is_some());
+        assert!(RpcHandler::handle(&call("init"), ctx.clone())
+            .await
+            .error
+            .is_some());
         assert!(RpcHandler::handle(&call("nope"), ctx).await.error.is_some());
     }
 

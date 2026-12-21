@@ -13,8 +13,8 @@ use thunder_consensus::types::Event;
 use thunder_core::block::Block;
 use thunder_core::crypto::{self, KeyPair};
 use thunder_core::state::{BlockContext, WorldState, MAX_TX_GAS, MIN_GAS_PRICE};
-use thunder_core::transaction::TransactionKind;
 use thunder_core::transaction::Transaction;
+use thunder_core::transaction::TransactionKind;
 
 use crate::peer::PeerManager;
 
@@ -81,7 +81,7 @@ impl Node {
             "{}/state",
             config.data_dir
         ))));
-        
+
         let genesis = Block::genesis();
         let validator_set = ValidatorSet::new(config.min_stake);
         let consensus = AbftConsensus::new(Vec::new());
@@ -199,7 +199,10 @@ impl Node {
         let max_tx_per_sender = 5;
         let sender_tx_count = self.mempool.iter().filter(|t| t.from == tx.from).count();
         if sender_tx_count >= max_tx_per_sender {
-            return Err(format!("Mempool rate limit exceeded for address {:?}: Max {} pending transactions allowed", tx.from, max_tx_per_sender));
+            return Err(format!(
+                "Mempool rate limit exceeded for address {:?}: Max {} pending transactions allowed",
+                tx.from, max_tx_per_sender
+            ));
         }
 
         self.mempool.push(tx);
@@ -209,7 +212,12 @@ impl Node {
     /// Register this node as a validator.
     pub fn register_as_validator(&mut self, stake: u64) -> Result<(), String> {
         self.validator_set
-            .register(self.key_pair.address(), self.key_pair.public_key(), stake, 0)
+            .register(
+                self.key_pair.address(),
+                self.key_pair.public_key(),
+                stake,
+                0,
+            )
             .map_err(|e| e.to_string())?;
 
         // Update consensus engine with the new validator set.
@@ -224,7 +232,7 @@ impl Node {
         if self.chain.len() == 1 {
             self.locked_stake.insert(self.key_pair.address(), stake);
             let mut state = self.state.write().unwrap();
-            
+
             let validator_addr = self.key_pair.address();
             let genesis_ctx = BlockContext {
                 chain_id: self.config.chain_id,
@@ -235,13 +243,13 @@ impl Node {
             // 1. Mint balance to the genesis validator so they can deploy and stake
             let mut genesis_validator = state.get_account(&validator_addr);
             genesis_validator.balance = 1_000_000_000_000_000_000; // 1 Billion THDR
-            state.set_account(&validator_addr, genesis_validator);            // Deploy GenesisPool for locked genesis stake
+            state.set_account(&validator_addr, genesis_validator); // Deploy GenesisPool for locked genesis stake
             let genesis_paths = [
                 "Core-Engine/contracts/genesis/genesiscontract.ths",
                 "../Core-Engine/contracts/genesis/genesiscontract.ths",
                 "/app/Core-Engine/contracts/genesis/genesiscontract.ths",
             ];
-            
+
             let mut genesis_contract_source = None;
             for path in &genesis_paths {
                 if let Ok(source) = std::fs::read_to_string(path) {
@@ -260,17 +268,19 @@ impl Node {
                         validator_addr,
                         bytecode,
                         0,
-                        1
+                        1,
                     );
                     deploy_tx.gas_limit = deploy_tx.intrinsic_gas() + GENESIS_EXEC_GAS;
                     deploy_tx.sign(&self.key_pair);
                     self.chain[0].transactions.push(deploy_tx.clone());
-                    
+
                     genesis_pool_address = state.derive_contract_address(&validator_addr, 0);
-                    
+
                     match state.apply_transaction(&deploy_tx, &genesis_ctx) {
                         Ok(r) if r.success => {
-                            state.system_contracts.insert("GenesisPool".to_string(), genesis_pool_address);
+                            state
+                                .system_contracts
+                                .insert("GenesisPool".to_string(), genesis_pool_address);
                         }
                         Ok(r) => tracing::error!("Genesis deploy failed: {:?}", r.error),
                         Err(e) => tracing::error!("Genesis deploy error: {:?}", e),
@@ -288,7 +298,7 @@ impl Node {
                 "../Core-Engine/contracts/staking-pool/StakingPool.ths",
                 "/app/Core-Engine/contracts/staking-pool/StakingPool.ths",
             ];
-            
+
             let mut contract_source = None;
             for path in &possible_paths {
                 if let Ok(source) = std::fs::read_to_string(path) {
@@ -296,7 +306,6 @@ impl Node {
                     break;
                 }
             }
-
 
             if let Some(source) = contract_source {
                 if let Ok(compiled) = thunder_lang::compile_source(&source) {
@@ -307,17 +316,19 @@ impl Node {
                         validator_addr,
                         bytecode,
                         0,
-                        1
+                        1,
                     );
                     deploy_tx.gas_limit = deploy_tx.intrinsic_gas() + GENESIS_EXEC_GAS;
                     deploy_tx.sign(&self.key_pair);
                     self.chain[0].transactions.push(deploy_tx.clone());
-                    
+
                     let staking_pool_address = state.derive_contract_address(&validator_addr, 1);
-                    
+
                     match state.apply_transaction(&deploy_tx, &genesis_ctx) {
                         Ok(r) if r.success => {
-                            state.system_contracts.insert("StakingPool".to_string(), staking_pool_address);
+                            state
+                                .system_contracts
+                                .insert("StakingPool".to_string(), staking_pool_address);
                         }
                         Ok(r) => tracing::error!("StakingPool deploy failed: {:?}", r.error),
                         Err(e) => tracing::error!("StakingPool deploy error: {:?}", e),
@@ -340,18 +351,18 @@ impl Node {
                 21_000 + GENESIS_EXEC_GAS,
                 1,
             );
-            // Note: We also change its kind to `TransactionKind::Stake` internally so the consensus layer 
+            // Note: We also change its kind to `TransactionKind::Stake` internally so the consensus layer
             // can easily recognize it without parsing call_data, but it remains a proper ContractCall on-chain!
             genesis_tx.kind = thunder_core::transaction::TransactionKind::Stake;
             genesis_tx.sign(&self.key_pair);
-            
+
             self.chain[0].transactions.push(genesis_tx.clone());
             match state.apply_transaction(&genesis_tx, &genesis_ctx) {
                 Ok(r) if !r.success => tracing::error!("Genesis stake failed: {:?}", r.error),
                 Ok(_) => {}
                 Err(e) => tracing::error!("Genesis stake error: {:?}", e),
             }
-            
+
             state.commit();
         }
 
@@ -435,11 +446,20 @@ impl Node {
             if let Some(pos) = self.mempool.iter().position(|t| t.hash() == *tx_hash) {
                 let tx = self.mempool.remove(pos);
 
-                let receipt = match self.state.write().unwrap().apply_transaction(&tx, &block_ctx) {
+                let receipt = match self
+                    .state
+                    .write()
+                    .unwrap()
+                    .apply_transaction(&tx, &block_ctx)
+                {
                     Ok(receipt) => receipt,
                     Err(e) => {
                         // Invalid tx (e.g. balance spent by an earlier tx): drop it.
-                        tracing::warn!("Dropping invalid tx 0x{}: {}", crypto::hash_to_hex(&tx.hash()), e);
+                        tracing::warn!(
+                            "Dropping invalid tx 0x{}: {}",
+                            crypto::hash_to_hex(&tx.hash()),
+                            e
+                        );
                         continue;
                     }
                 };
@@ -497,67 +517,82 @@ impl Node {
         // -------------------------------------------------------------
         // DPoS Yield Splitting & Genesis Tokenomics
         // -------------------------------------------------------------
-        
-        let genesis_miner = self.chain.first().map(|b| b.header.validator).unwrap_or([0u8; 32]);
+
+        let genesis_miner = self
+            .chain
+            .first()
+            .map(|b| b.header.validator)
+            .unwrap_or([0u8; 32]);
         let is_genesis_node = genesis_miner == self.key_pair.address();
-        
+
         let mut system_reward_txs = Vec::new();
-        
+
         if is_genesis_node {
             // Genesis Node Tokenomics: 50% Burned, 50% Distributed to other validators
             // The 50% is already set in `validator_reward` (combined_pool / 2)
-            
-            let other_validators: Vec<_> = self.validator_set.active_validators()
+
+            let other_validators: Vec<_> = self
+                .validator_set
+                .active_validators()
                 .into_iter()
                 .filter(|v| v.address != self.key_pair.address())
                 .collect();
-                
+
             let total_other_stake: u64 = other_validators.iter().map(|v| v.stake).sum();
-            
+
             let mut state = self.state.write().unwrap();
-            
+
             if total_other_stake > 0 {
                 let staking_pool_address = state.system_contracts.get("StakingPool").copied();
-                
+
                 for val in other_validators {
-                    let proportion = (val.stake as u128 * validator_reward as u128) / total_other_stake as u128;
+                    let proportion =
+                        (val.stake as u128 * validator_reward as u128) / total_other_stake as u128;
                     let amount = proportion as u64;
-                    
+
                     let mut acc = state.get_account(&val.address);
                     acc.balance = acc.balance.saturating_add(amount);
                     state.set_account(&val.address, acc);
-                    
+
                     // Synthesize SystemReward transaction for the block ledger
                     let reward_tx = thunder_core::transaction::Transaction::new_system_reward(
                         self.config.chain_id,
                         0,
                         val.address,
-                        amount
+                        amount,
                     );
                     system_reward_txs.push(reward_tx);
-                    
+
                     // Inject natively into StakingPool memory
                     if let Some(pool_addr) = staking_pool_address {
                         let mut pool_acc = state.get_account(&pool_addr);
-                        
+
                         // Slot 2: total_rewards_distributed
                         let key_slot2 = 2u64.to_le_bytes().to_vec();
-                        let mut total_rew = pool_acc.storage.get(&key_slot2)
+                        let mut total_rew = pool_acc
+                            .storage
+                            .get(&key_slot2)
                             .map(|v| u64::from_le_bytes(v[..8].try_into().unwrap()))
                             .unwrap_or(0);
                         total_rew = total_rew.saturating_add(amount);
-                        pool_acc.storage.insert(key_slot2, total_rew.to_le_bytes().to_vec());
-                        
+                        pool_acc
+                            .storage
+                            .insert(key_slot2, total_rew.to_le_bytes().to_vec());
+
                         // Slot 3: validator_rewards map
                         let caller_key = u64::from_le_bytes(val.address[..8].try_into().unwrap());
                         let map_key = thunder_core::state::map_storage_key(3, caller_key);
                         let key_slot3 = map_key.to_le_bytes().to_vec();
-                        let mut val_rew = pool_acc.storage.get(&key_slot3)
+                        let mut val_rew = pool_acc
+                            .storage
+                            .get(&key_slot3)
                             .map(|v| u64::from_le_bytes(v[..8].try_into().unwrap()))
                             .unwrap_or(0);
                         val_rew = val_rew.saturating_add(amount);
-                        pool_acc.storage.insert(key_slot3, val_rew.to_le_bytes().to_vec());
-                        
+                        pool_acc
+                            .storage
+                            .insert(key_slot3, val_rew.to_le_bytes().to_vec());
+
                         state.set_account(&pool_addr, pool_acc);
                     }
                 }
@@ -569,44 +604,53 @@ impl Node {
             let mut val_account = state.get_account(&self.key_pair.address());
             val_account.balance = val_account.balance.saturating_add(validator_reward);
             state.set_account(&self.key_pair.address(), val_account);
-            
+
             // Synthesize SystemReward transaction for the block ledger
             let reward_tx = thunder_core::transaction::Transaction::new_system_reward(
                 self.config.chain_id,
                 0,
                 self.key_pair.address(),
-                validator_reward
+                validator_reward,
             );
             system_reward_txs.push(reward_tx);
-            
+
             let staking_pool_address = state.system_contracts.get("StakingPool").copied();
-            
+
             // Inject natively into StakingPool memory
             if let Some(pool_addr) = staking_pool_address {
                 let mut pool_acc = state.get_account(&pool_addr);
-                
+
                 // Slot 2: total_rewards_distributed
                 let key_slot2 = 2u64.to_le_bytes().to_vec();
-                let mut total_rew = pool_acc.storage.get(&key_slot2)
+                let mut total_rew = pool_acc
+                    .storage
+                    .get(&key_slot2)
                     .map(|v| u64::from_le_bytes(v[..8].try_into().unwrap()))
                     .unwrap_or(0);
                 total_rew = total_rew.saturating_add(validator_reward);
-                pool_acc.storage.insert(key_slot2, total_rew.to_le_bytes().to_vec());
-                
+                pool_acc
+                    .storage
+                    .insert(key_slot2, total_rew.to_le_bytes().to_vec());
+
                 // Slot 3: validator_rewards map
-                let caller_key = u64::from_le_bytes(self.key_pair.address()[..8].try_into().unwrap());
+                let caller_key =
+                    u64::from_le_bytes(self.key_pair.address()[..8].try_into().unwrap());
                 let map_key = thunder_core::state::map_storage_key(3, caller_key);
                 let key_slot3 = map_key.to_le_bytes().to_vec();
-                let mut val_rew = pool_acc.storage.get(&key_slot3)
+                let mut val_rew = pool_acc
+                    .storage
+                    .get(&key_slot3)
                     .map(|v| u64::from_le_bytes(v[..8].try_into().unwrap()))
                     .unwrap_or(0);
                 val_rew = val_rew.saturating_add(validator_reward);
-                pool_acc.storage.insert(key_slot3, val_rew.to_le_bytes().to_vec());
-                
+                pool_acc
+                    .storage
+                    .insert(key_slot3, val_rew.to_le_bytes().to_vec());
+
                 state.set_account(&pool_addr, pool_acc);
             }
         }
-        
+
         // Append all system reward transactions to the block
         block_txs.extend(system_reward_txs);
 
@@ -647,7 +691,11 @@ impl Node {
                 // Below the minimum stake the funds stay in the pool (and can
                 // be unstaked) but the sender does not become a validator.
                 if let Err(e) = result {
-                    tracing::info!("Stake from {} not added to validator set: {}", crypto::address_to_hex(&tx.from), e);
+                    tracing::info!(
+                        "Stake from {} not added to validator set: {}",
+                        crypto::address_to_hex(&tx.from),
+                        e
+                    );
                 }
             }
             TransactionKind::Unstake => {
@@ -657,7 +705,9 @@ impl Node {
                 if locked == 0 {
                     let _ = self.validator_set.unregister(&tx.from);
                 } else if let Some(current) = self.validator_set.get(&tx.from).map(|v| v.stake) {
-                    let _ = self.validator_set.slash(&tx.from, current.saturating_sub(locked));
+                    let _ = self
+                        .validator_set
+                        .slash(&tx.from, current.saturating_sub(locked));
                 }
             }
             _ => return,
@@ -719,8 +769,15 @@ mod tests {
             .unwrap()
             .set_account(&sender.address(), Account::with_balance(1_000_000));
 
-        let mut tx =
-            Transaction::new_transfer(DEFAULT_CHAIN_ID, 0, sender.address(), recipient.address(), 100, 21_000, 1);
+        let mut tx = Transaction::new_transfer(
+            DEFAULT_CHAIN_ID,
+            0,
+            sender.address(),
+            recipient.address(),
+            100,
+            21_000,
+            1,
+        );
         tx.sign(&sender);
         node.add_transaction(tx).unwrap();
         assert_eq!(node.mempool.len(), 1);
@@ -737,7 +794,15 @@ mod tests {
             .set_account(&sender.address(), Account::with_balance(1_000_000));
 
         let make = |nonce| {
-            let mut tx = Transaction::new_transfer(DEFAULT_CHAIN_ID, nonce, sender.address(), recipient.address(), 1, 21_000, 1);
+            let mut tx = Transaction::new_transfer(
+                DEFAULT_CHAIN_ID,
+                nonce,
+                sender.address(),
+                recipient.address(),
+                1,
+                21_000,
+                1,
+            );
             tx.sign(&sender);
             tx
         };
@@ -762,7 +827,9 @@ mod tests {
         account.code = bincode::serialize(&compiled).unwrap();
         let mut state = node.state.write().unwrap();
         state.set_account(&pool_addr, account);
-        state.system_contracts.insert("StakingPool".to_string(), pool_addr);
+        state
+            .system_contracts
+            .insert("StakingPool".to_string(), pool_addr);
     }
 
     /// Run consensus until the mempool is drained into blocks.
@@ -777,7 +844,16 @@ mod tests {
     }
 
     fn stake_tx(kp: &KeyPair, nonce: u64, amount: u64) -> Transaction {
-        let mut tx = Transaction::new_stake(DEFAULT_CHAIN_ID, nonce, kp.address(), [0x5au8; 32], amount, 0, 200_000, 1);
+        let mut tx = Transaction::new_stake(
+            DEFAULT_CHAIN_ID,
+            nonce,
+            kp.address(),
+            [0x5au8; 32],
+            amount,
+            0,
+            200_000,
+            1,
+        );
         tx.sign(kp);
         tx
     }
@@ -788,13 +864,26 @@ mod tests {
         install_staking_pool(&mut node);
         let user = KeyPair::generate();
         let start = 10_000_000u64;
-        node.state.write().unwrap().set_account(&user.address(), Account::with_balance(start));
+        node.state
+            .write()
+            .unwrap()
+            .set_account(&user.address(), Account::with_balance(start));
 
         node.add_transaction(stake_tx(&user, 0, 5_000)).unwrap();
         produce_blocks(&mut node);
-        assert_eq!(node.validator_set.get(&user.address()).map(|v| v.stake), Some(5_000));
+        assert_eq!(
+            node.validator_set.get(&user.address()).map(|v| v.stake),
+            Some(5_000)
+        );
 
-        let mut unstake = Transaction::new_unstake(DEFAULT_CHAIN_ID, 1, user.address(), [0x5au8; 32], 200_000, 1);
+        let mut unstake = Transaction::new_unstake(
+            DEFAULT_CHAIN_ID,
+            1,
+            user.address(),
+            [0x5au8; 32],
+            200_000,
+            1,
+        );
         unstake.sign(&user);
         node.add_transaction(unstake).unwrap();
         produce_blocks(&mut node);
@@ -802,8 +891,19 @@ mod tests {
 
         // Stake came back; the user only paid gas.
         let balance = node.state.read().unwrap().get_balance(&user.address());
-        assert!(balance > start - 2 * 200_000 && balance < start, "balance {}", balance);
-        assert_eq!(node.state.read().unwrap().get_account(&user.address()).nonce, 2);
+        assert!(
+            balance > start - 2 * 200_000 && balance < start,
+            "balance {}",
+            balance
+        );
+        assert_eq!(
+            node.state
+                .read()
+                .unwrap()
+                .get_account(&user.address())
+                .nonce,
+            2
+        );
     }
 
     #[test]
@@ -813,9 +913,13 @@ mod tests {
         let user = KeyPair::generate();
         // Enough for ONE stake of 1,000,000 plus gas, but five are queued:
         // the mempool checks each against the same balance.
-        node.state.write().unwrap().set_account(&user.address(), Account::with_balance(1_300_000));
+        node.state
+            .write()
+            .unwrap()
+            .set_account(&user.address(), Account::with_balance(1_300_000));
         for nonce in 0..5 {
-            node.add_transaction(stake_tx(&user, nonce, 1_000_000)).unwrap();
+            node.add_transaction(stake_tx(&user, nonce, 1_000_000))
+                .unwrap();
         }
         produce_blocks(&mut node);
 
@@ -832,11 +936,27 @@ mod tests {
             .unwrap()
             .set_account(&sender.address(), Account::with_balance(1_000_000));
 
-        let mut wrong_chain = Transaction::new_transfer(DEFAULT_CHAIN_ID + 1, 0, sender.address(), [1u8; 32], 1, 21_000, 1);
+        let mut wrong_chain = Transaction::new_transfer(
+            DEFAULT_CHAIN_ID + 1,
+            0,
+            sender.address(),
+            [1u8; 32],
+            1,
+            21_000,
+            1,
+        );
         wrong_chain.sign(&sender);
         assert!(node.add_transaction(wrong_chain).is_err());
 
-        let mut low_gas = Transaction::new_transfer(DEFAULT_CHAIN_ID, 0, sender.address(), [1u8; 32], 1, 20_000, 1);
+        let mut low_gas = Transaction::new_transfer(
+            DEFAULT_CHAIN_ID,
+            0,
+            sender.address(),
+            [1u8; 32],
+            1,
+            20_000,
+            1,
+        );
         low_gas.sign(&sender);
         assert!(node.add_transaction(low_gas).is_err());
         assert!(node.mempool.is_empty());
@@ -854,30 +974,83 @@ mod tests {
             account.code = bincode::serialize(&compiled).unwrap();
             let mut state = node.state.write().unwrap();
             state.set_account(&genesis_pool, account);
-            state.system_contracts.insert("GenesisPool".to_string(), genesis_pool);
+            state
+                .system_contracts
+                .insert("GenesisPool".to_string(), genesis_pool);
         }
         let validator = KeyPair::generate();
-        node.state.write().unwrap().set_account(&validator.address(), Account::with_balance(10_000_000));
+        node.state
+            .write()
+            .unwrap()
+            .set_account(&validator.address(), Account::with_balance(10_000_000));
 
-        let genesis_ctx = BlockContext { chain_id: DEFAULT_CHAIN_ID, height: 0, timestamp: 0 };
-        let mut stake = Transaction::new_stake(DEFAULT_CHAIN_ID, 0, validator.address(), genesis_pool, 5_000, 0, 200_000, 1);
+        let genesis_ctx = BlockContext {
+            chain_id: DEFAULT_CHAIN_ID,
+            height: 0,
+            timestamp: 0,
+        };
+        let mut stake = Transaction::new_stake(
+            DEFAULT_CHAIN_ID,
+            0,
+            validator.address(),
+            genesis_pool,
+            5_000,
+            0,
+            200_000,
+            1,
+        );
         stake.sign(&validator);
-        let receipt = node.state.write().unwrap().apply_transaction(&stake, &genesis_ctx).unwrap();
+        let receipt = node
+            .state
+            .write()
+            .unwrap()
+            .apply_transaction(&stake, &genesis_ctx)
+            .unwrap();
         assert!(receipt.success, "{:?}", receipt.error);
         assert_eq!(node.state.read().unwrap().get_balance(&genesis_pool), 5_000);
 
         // Unstake cannot touch the GenesisPool deposit.
-        let block_ctx = BlockContext { chain_id: DEFAULT_CHAIN_ID, height: 1, timestamp: 1 };
-        let mut unstake = Transaction::new_unstake(DEFAULT_CHAIN_ID, 1, validator.address(), [0x5au8; 32], 200_000, 1);
+        let block_ctx = BlockContext {
+            chain_id: DEFAULT_CHAIN_ID,
+            height: 1,
+            timestamp: 1,
+        };
+        let mut unstake = Transaction::new_unstake(
+            DEFAULT_CHAIN_ID,
+            1,
+            validator.address(),
+            [0x5au8; 32],
+            200_000,
+            1,
+        );
         unstake.sign(&validator);
-        let receipt = node.state.write().unwrap().apply_transaction(&unstake, &block_ctx).unwrap();
+        let receipt = node
+            .state
+            .write()
+            .unwrap()
+            .apply_transaction(&unstake, &block_ctx)
+            .unwrap();
         assert!(!receipt.success);
         assert_eq!(node.state.read().unwrap().get_balance(&genesis_pool), 5_000);
 
         // After genesis, a stake aimed at GenesisPool goes to StakingPool.
-        let mut later = Transaction::new_stake(DEFAULT_CHAIN_ID, 2, validator.address(), genesis_pool, 7_000, 0, 200_000, 1);
+        let mut later = Transaction::new_stake(
+            DEFAULT_CHAIN_ID,
+            2,
+            validator.address(),
+            genesis_pool,
+            7_000,
+            0,
+            200_000,
+            1,
+        );
         later.sign(&validator);
-        let receipt = node.state.write().unwrap().apply_transaction(&later, &block_ctx).unwrap();
+        let receipt = node
+            .state
+            .write()
+            .unwrap()
+            .apply_transaction(&later, &block_ctx)
+            .unwrap();
         assert!(receipt.success, "{:?}", receipt.error);
         assert_eq!(node.state.read().unwrap().get_balance(&genesis_pool), 5_000);
         assert_eq!(node.state.read().unwrap().get_balance(&[0x5au8; 32]), 7_000);
@@ -888,19 +1061,42 @@ mod tests {
         let mut node = temp_node();
         install_staking_pool(&mut node);
         let validator = KeyPair::generate();
-        node.state.write().unwrap().set_account(&validator.address(), Account::with_balance(10_000_000));
-        node.validator_set.register(validator.address(), validator.public_key(), 50_000, 0).unwrap();
+        node.state
+            .write()
+            .unwrap()
+            .set_account(&validator.address(), Account::with_balance(10_000_000));
+        node.validator_set
+            .register(validator.address(), validator.public_key(), 50_000, 0)
+            .unwrap();
         node.locked_stake.insert(validator.address(), 50_000);
 
-        node.add_transaction(stake_tx(&validator, 0, 5_000)).unwrap();
+        node.add_transaction(stake_tx(&validator, 0, 5_000))
+            .unwrap();
         produce_blocks(&mut node);
-        assert_eq!(node.validator_set.get(&validator.address()).map(|v| v.stake), Some(55_000));
+        assert_eq!(
+            node.validator_set
+                .get(&validator.address())
+                .map(|v| v.stake),
+            Some(55_000)
+        );
 
-        let mut unstake = Transaction::new_unstake(DEFAULT_CHAIN_ID, 1, validator.address(), [0x5au8; 32], 200_000, 1);
+        let mut unstake = Transaction::new_unstake(
+            DEFAULT_CHAIN_ID,
+            1,
+            validator.address(),
+            [0x5au8; 32],
+            200_000,
+            1,
+        );
         unstake.sign(&validator);
         node.add_transaction(unstake).unwrap();
         produce_blocks(&mut node);
-        assert_eq!(node.validator_set.get(&validator.address()).map(|v| v.stake), Some(50_000));
+        assert_eq!(
+            node.validator_set
+                .get(&validator.address())
+                .map(|v| v.stake),
+            Some(50_000)
+        );
     }
 
     #[test]

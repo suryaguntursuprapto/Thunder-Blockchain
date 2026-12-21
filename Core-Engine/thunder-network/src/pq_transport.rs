@@ -79,8 +79,8 @@ impl HandshakeInitiator {
         let x25519_secret = EphemeralSecret::random_from_rng(OsRng);
         let x25519_pk = X25519PublicKey::from(&x25519_secret).to_bytes();
 
-        let (mlkem_ek, mlkem_dk) = ml_kem_768::KG::try_keygen()
-            .map_err(|e| TransportError::KemError(e.to_string()))?;
+        let (mlkem_ek, mlkem_dk) =
+            ml_kem_768::KG::try_keygen().map_err(|e| TransportError::KemError(e.to_string()))?;
         let mlkem_ek_bytes = mlkem_ek.into_bytes().to_vec();
 
         let transcript = client_transcript(&x25519_pk, &mlkem_ek_bytes);
@@ -124,11 +124,10 @@ impl HandshakeInitiator {
         let peer_x25519 = X25519PublicKey::from(server_hello.x25519_pk);
         let x25519_ss = self.x25519_secret.diffie_hellman(&peer_x25519);
 
-        let ct_arr: [u8; ml_kem_768::CT_LEN] = server_hello
-            .mlkem_ct
-            .as_slice()
-            .try_into()
-            .map_err(|_| TransportError::MalformedPayload("invalid ML-KEM-768 ciphertext length".into()))?;
+        let ct_arr: [u8; ml_kem_768::CT_LEN] =
+            server_hello.mlkem_ct.as_slice().try_into().map_err(|_| {
+                TransportError::MalformedPayload("invalid ML-KEM-768 ciphertext length".into())
+            })?;
         let mlkem_ct = ml_kem_768::CipherText::try_from_bytes(ct_arr)
             .map_err(|e| TransportError::MalformedPayload(e.to_string()))?;
         let mlkem_ss = self
@@ -142,7 +141,11 @@ impl HandshakeInitiator {
             &server_transcript,
         );
 
-        Ok(SecureSession::new(c2s_key, s2c_key, server_hello.identity_pk.clone()))
+        Ok(SecureSession::new(
+            c2s_key,
+            s2c_key,
+            server_hello.identity_pk.clone(),
+        ))
     }
 }
 
@@ -156,15 +159,18 @@ impl HandshakeResponder {
         client_hello: &ClientHello,
     ) -> Result<(ServerHello, SecureSession), TransportError> {
         let c_transcript = client_transcript(&client_hello.x25519_pk, &client_hello.mlkem_ek);
-        if !crypto::verify_signature(&client_hello.identity_pk, &c_transcript, &client_hello.signature) {
+        if !crypto::verify_signature(
+            &client_hello.identity_pk,
+            &c_transcript,
+            &client_hello.signature,
+        ) {
             return Err(TransportError::InvalidHandshakeSignature);
         }
 
-        let ek_arr: [u8; ml_kem_768::EK_LEN] = client_hello
-            .mlkem_ek
-            .as_slice()
-            .try_into()
-            .map_err(|_| TransportError::MalformedPayload("invalid ML-KEM-768 encaps key length".into()))?;
+        let ek_arr: [u8; ml_kem_768::EK_LEN] =
+            client_hello.mlkem_ek.as_slice().try_into().map_err(|_| {
+                TransportError::MalformedPayload("invalid ML-KEM-768 encaps key length".into())
+            })?;
         let ek = ml_kem_768::EncapsKey::try_from_bytes(ek_arr)
             .map_err(|e| TransportError::MalformedPayload(e.to_string()))?;
 
@@ -193,11 +199,8 @@ impl HandshakeResponder {
             signature,
         };
 
-        let (c2s_key, s2c_key) = derive_session_keys(
-            x25519_ss.as_bytes(),
-            &mlkem_ss.into_bytes(),
-            &s_transcript,
-        );
+        let (c2s_key, s2c_key) =
+            derive_session_keys(x25519_ss.as_bytes(), &mlkem_ss.into_bytes(), &s_transcript);
 
         // Responder transmits on s2c and receives on c2s.
         let session = SecureSession::new(s2c_key, c2s_key, client_hello.identity_pk.clone());
@@ -229,7 +232,10 @@ impl SecureSession {
     pub fn seal_message(&mut self, msg: &NetworkMessage) -> Result<EncryptedFrame, TransportError> {
         let plaintext = msg.to_bytes();
         let seq = self.tx_seq;
-        self.tx_seq = self.tx_seq.checked_add(1).ok_or(TransportError::EncryptionFailed)?;
+        self.tx_seq = self
+            .tx_seq
+            .checked_add(1)
+            .ok_or(TransportError::EncryptionFailed)?;
         let nonce = seq_to_nonce(seq);
         let ciphertext = self
             .tx_cipher
@@ -239,7 +245,10 @@ impl SecureSession {
     }
 
     /// Decrypt and authenticate an `EncryptedFrame` back into a `NetworkMessage`.
-    pub fn open_message(&mut self, frame: &EncryptedFrame) -> Result<NetworkMessage, TransportError> {
+    pub fn open_message(
+        &mut self,
+        frame: &EncryptedFrame,
+    ) -> Result<NetworkMessage, TransportError> {
         if frame.seq != self.rx_seq_expected {
             return Err(TransportError::ReplayDetected);
         }
@@ -327,7 +336,10 @@ mod tests {
         let msg = NetworkMessage::RequestBlock { height: 42 };
         let frame = client_session.seal_message(&msg).unwrap();
         let decrypted = server_session.open_message(&frame).unwrap();
-        assert!(matches!(decrypted, NetworkMessage::RequestBlock { height: 42 }));
+        assert!(matches!(
+            decrypted,
+            NetworkMessage::RequestBlock { height: 42 }
+        ));
 
         // Replay of the same frame must fail
         assert!(matches!(

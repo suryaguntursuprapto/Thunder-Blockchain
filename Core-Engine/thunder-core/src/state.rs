@@ -176,9 +176,9 @@ impl WorldState {
         if let Some(addr) = self.id_cache.get(&id) {
             return Some(*addr);
         }
-        self.storage.get(&Self::id_key(id)).and_then(|bytes| {
-            <[u8; 32]>::try_from(bytes.as_slice()).ok()
-        })
+        self.storage
+            .get(&Self::id_key(id))
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok())
     }
 
     /// Bind `address`'s 64-bit VM id to it. Fails if the id already belongs
@@ -280,10 +280,9 @@ impl WorldState {
             .gas_limit
             .checked_mul(tx.gas_price)
             .ok_or_else(|| StateError::InvalidTransaction("fee overflows u64".to_string()))?;
-        let total_cost = tx
-            .value
-            .checked_add(max_fee)
-            .ok_or_else(|| StateError::InvalidTransaction("value + fee overflows u64".to_string()))?;
+        let total_cost = tx.value.checked_add(max_fee).ok_or_else(|| {
+            StateError::InvalidTransaction("value + fee overflows u64".to_string())
+        })?;
         if sender.balance < total_cost {
             return Err(StateError::InsufficientBalance {
                 required: total_cost,
@@ -359,7 +358,9 @@ impl WorldState {
         gas_limit: u64,
     ) -> Result<u64, ExecFailure> {
         match tx.kind {
-            TransactionKind::SystemReward => Err(ExecFailure::new(0, "SystemReward is not executable")),
+            TransactionKind::SystemReward => {
+                Err(ExecFailure::new(0, "SystemReward is not executable"))
+            }
             TransactionKind::Transfer => {
                 // Do NOT register `tx.to`: it is unproven, attacker-chosen bytes.
                 // Registering it would let anyone squat another account's id
@@ -398,7 +399,9 @@ impl WorldState {
         self.move_value(&tx.from, &contract_addr, tx.value)?;
 
         match compiled.function_table.get("init") {
-            Some(&start_pc) => self.run_contract(&compiled, start_pc, tx, contract_addr, block, gas_limit),
+            Some(&start_pc) => {
+                self.run_contract(&compiled, start_pc, tx, contract_addr, block, gas_limit)
+            }
             None => Ok(0),
         }
     }
@@ -430,10 +433,9 @@ impl WorldState {
                 format!("function '{}' is not externally callable", function_name),
             ));
         }
-        let start_pc = *compiled
-            .function_table
-            .get(function_name)
-            .ok_or_else(|| ExecFailure::new(0, format!("function '{}' not found", function_name)))?;
+        let start_pc = *compiled.function_table.get(function_name).ok_or_else(|| {
+            ExecFailure::new(0, format!("function '{}' not found", function_name))
+        })?;
 
         // Value arrives before the code runs, so the contract can spend it.
         self.move_value(&tx.from, &tx.to, tx.value)?;
@@ -488,7 +490,8 @@ impl WorldState {
         // Unstake carries no value: the VM must not see the tx value.
         let mut call = tx.clone();
         call.value = 0;
-        let gas_used = self.run_contract(&compiled, start_pc, &call, pool_addr, block, gas_limit)?;
+        let gas_used =
+            self.run_contract(&compiled, start_pc, &call, pool_addr, block, gas_limit)?;
         self.move_value(&pool_addr, &tx.from, staked)
             .map_err(|f| ExecFailure::new(gas_used, f.reason))?;
         Ok(gas_used)
@@ -529,7 +532,9 @@ impl WorldState {
                     result.gas_used,
                     format!(
                         "contract reverted: {}",
-                        result.revert_reason.unwrap_or_else(|| "no reason".to_string())
+                        result
+                            .revert_reason
+                            .unwrap_or_else(|| "no reason".to_string())
                     ),
                 ))
             }
@@ -607,12 +612,13 @@ impl WorldState {
             let value = bincode::serialize(&account).expect("serialize account");
             self.storage.put(&key, &value);
         }
-        
+
         for (id, address) in self.id_cache.drain() {
             self.storage.put(&Self::id_key(id), &address);
         }
 
-        let sys_value = bincode::serialize(&self.system_contracts).expect("serialize system contracts");
+        let sys_value =
+            bincode::serialize(&self.system_contracts).expect("serialize system contracts");
         self.storage.put(b"system_contracts", &sys_value);
     }
 
@@ -656,7 +662,6 @@ impl WorldState {
 }
 
 // ── Execution helpers ──────────────────────────────────────────────────────
-
 
 /// Whether a contract function may be invoked by a ContractCall transaction.
 /// `init` runs only once, at deploy time; names starting with `_` are internal.
@@ -754,7 +759,10 @@ mod tests {
         assert!(receipt.success);
         assert_eq!(receipt.gas_used, 21_000);
         assert_eq!(receipt.fee, 42_000);
-        assert_eq!(state.get_balance(&sender.address()), 1_000_000 - 500 - 42_000);
+        assert_eq!(
+            state.get_balance(&sender.address()),
+            1_000_000 - 500 - 42_000
+        );
         assert_eq!(state.get_balance(&to), 500);
     }
 
@@ -768,7 +776,10 @@ mod tests {
         wrong_chain.sign(&sender);
         assert!(matches!(
             state.apply_transaction(&wrong_chain, &BLOCK),
-            Err(StateError::InvalidChainId { expected: 1, got: 99 })
+            Err(StateError::InvalidChainId {
+                expected: 1,
+                got: 99
+            })
         ));
 
         let mut low_gas = Transaction::new_transfer(1, 0, sender.address(), to, 1, 20_999, 1);
@@ -798,7 +809,16 @@ mod tests {
         install_test_contract(&mut state, contract);
         let sender = funded(&mut state, 10_000_000);
 
-        let mut tx = Transaction::new_call(1, 0, sender.address(), contract, 1_000, b"fail".to_vec(), 200_000, 1);
+        let mut tx = Transaction::new_call(
+            1,
+            0,
+            sender.address(),
+            contract,
+            1_000,
+            b"fail".to_vec(),
+            200_000,
+            1,
+        );
         tx.sign(&sender);
         let receipt = state.apply_transaction(&tx, &BLOCK).unwrap();
         assert!(!receipt.success);
@@ -806,10 +826,17 @@ mod tests {
 
         let after = state.get_account(&sender.address());
         assert_eq!(after.nonce, 1, "nonce is consumed even on failure");
-        assert_eq!(after.balance, 10_000_000 - receipt.fee, "value is returned, only gas is paid");
+        assert_eq!(
+            after.balance,
+            10_000_000 - receipt.fee,
+            "value is returned, only gas is paid"
+        );
         let contract_acc = state.get_account(&contract);
         assert_eq!(contract_acc.balance, 0);
-        assert!(contract_acc.storage.is_empty(), "storage writes are rolled back");
+        assert!(
+            contract_acc.storage.is_empty(),
+            "storage writes are rolled back"
+        );
     }
 
     #[test]
@@ -819,13 +846,28 @@ mod tests {
         install_test_contract(&mut state, contract);
         let sender = funded(&mut state, 10_000_000);
 
-        let mut tx = Transaction::new_call(1, 0, sender.address(), contract, 1_000, b"ok".to_vec(), 200_000, 1);
+        let mut tx = Transaction::new_call(
+            1,
+            0,
+            sender.address(),
+            contract,
+            1_000,
+            b"ok".to_vec(),
+            200_000,
+            1,
+        );
         tx.sign(&sender);
         let receipt = state.apply_transaction(&tx, &BLOCK).unwrap();
         assert!(receipt.success, "{:?}", receipt.error);
-        assert!(receipt.gas_used > 21_000, "VM gas is charged on top of intrinsic gas");
+        assert!(
+            receipt.gas_used > 21_000,
+            "VM gas is charged on top of intrinsic gas"
+        );
         assert_eq!(state.get_balance(&contract), 1_000);
-        assert_eq!(state.get_balance(&sender.address()), 10_000_000 - 1_000 - receipt.fee);
+        assert_eq!(
+            state.get_balance(&sender.address()),
+            10_000_000 - 1_000 - receipt.fee
+        );
     }
 
     /// Contract whose `pay` sends `amount` to `to_id`, then halts.
@@ -860,12 +902,24 @@ mod tests {
         let sender = funded(&mut state, 10_000_000);
 
         // Send 1,000 in; the contract pays 400 back to caller().
-        let mut tx = Transaction::new_call(1, 0, sender.address(), contract, 1_000, b"pay".to_vec(), 200_000, 1);
+        let mut tx = Transaction::new_call(
+            1,
+            0,
+            sender.address(),
+            contract,
+            1_000,
+            b"pay".to_vec(),
+            200_000,
+            1,
+        );
         tx.sign(&sender);
         let receipt = state.apply_transaction(&tx, &BLOCK).unwrap();
         assert!(receipt.success, "{:?}", receipt.error);
         assert_eq!(state.get_balance(&contract), 600);
-        assert_eq!(state.get_balance(&sender.address()), 10_000_000 - 600 - receipt.fee);
+        assert_eq!(
+            state.get_balance(&sender.address()),
+            10_000_000 - 600 - receipt.fee
+        );
     }
 
     #[test]
@@ -875,13 +929,25 @@ mod tests {
         install_payer(&mut state, contract, Some(0xdead_beef), 400);
         let sender = funded(&mut state, 10_000_000);
 
-        let mut tx = Transaction::new_call(1, 0, sender.address(), contract, 1_000, b"pay".to_vec(), 200_000, 1);
+        let mut tx = Transaction::new_call(
+            1,
+            0,
+            sender.address(),
+            contract,
+            1_000,
+            b"pay".to_vec(),
+            200_000,
+            1,
+        );
         tx.sign(&sender);
         let receipt = state.apply_transaction(&tx, &BLOCK).unwrap();
         assert!(!receipt.success);
         assert!(receipt.error.unwrap().contains("unknown account id"));
         assert_eq!(state.get_balance(&contract), 0, "value sent in is returned");
-        assert_eq!(state.get_balance(&sender.address()), 10_000_000 - receipt.fee);
+        assert_eq!(
+            state.get_balance(&sender.address()),
+            10_000_000 - receipt.fee
+        );
     }
 
     #[test]
@@ -923,7 +989,8 @@ mod tests {
     fn test_gas_limit_is_capped() {
         let mut state = temp_state();
         let sender = funded(&mut state, u64::MAX / 2);
-        let mut tx = Transaction::new_transfer(1, 0, sender.address(), [9u8; 32], 1, MAX_TX_GAS + 1, 1);
+        let mut tx =
+            Transaction::new_transfer(1, 0, sender.address(), [9u8; 32], 1, MAX_TX_GAS + 1, 1);
         tx.sign(&sender);
         assert!(state.apply_transaction(&tx, &BLOCK).is_err());
     }
@@ -948,7 +1015,16 @@ mod tests {
         let sender = funded(&mut state, 10_000_000);
 
         for (nonce, name) in [(0u64, "init"), (1, "_internal")] {
-            let mut tx = Transaction::new_call(1, nonce, sender.address(), contract, 0, name.as_bytes().to_vec(), 200_000, 1);
+            let mut tx = Transaction::new_call(
+                1,
+                nonce,
+                sender.address(),
+                contract,
+                0,
+                name.as_bytes().to_vec(),
+                200_000,
+                1,
+            );
             tx.sign(&sender);
             let receipt = state.apply_transaction(&tx, &BLOCK).unwrap();
             assert!(!receipt.success, "{} must not be callable", name);
@@ -965,12 +1041,21 @@ mod tests {
         bad.sign(&sender);
         let receipt = state.apply_transaction(&bad, &BLOCK).unwrap();
         assert!(!receipt.success);
-        assert!(!state.get_account(&state.derive_contract_address(&sender.address(), 0)).is_contract());
+        assert!(!state
+            .get_account(&state.derive_contract_address(&sender.address(), 0))
+            .is_contract());
 
         let source = [7u8; 32];
         install_test_contract(&mut state, source);
         let code = state.get_account(&source).code;
-        let mut deploy = Transaction::new_deploy(1, 1, sender.address(), code.clone(), 53_000 + code.len() as u64 * 200 + 100_000, 1);
+        let mut deploy = Transaction::new_deploy(
+            1,
+            1,
+            sender.address(),
+            code.clone(),
+            53_000 + code.len() as u64 * 200 + 100_000,
+            1,
+        );
         deploy.sign(&sender);
         let receipt = state.apply_transaction(&deploy, &BLOCK).unwrap();
         assert!(receipt.success, "{:?}", receipt.error);
@@ -1016,7 +1101,8 @@ mod tests {
         state.set_account(&sender_kp.address(), Account::with_balance(1_000_000));
 
         // Create and sign a transfer.
-        let mut tx = Transaction::new_transfer(1, 
+        let mut tx = Transaction::new_transfer(
+            1,
             0,
             sender_kp.address(),
             recipient_kp.address(),
@@ -1044,14 +1130,25 @@ mod tests {
         let recipient_kp = KeyPair::generate();
         state.set_account(&sender_kp.address(), Account::with_balance(1_000_000));
 
-        let mut tx = Transaction::new_transfer(1, 0, sender_kp.address(), recipient_kp.address(), 500, 21_000, 1);
+        let mut tx = Transaction::new_transfer(
+            1,
+            0,
+            sender_kp.address(),
+            recipient_kp.address(),
+            500,
+            21_000,
+            1,
+        );
         tx.sign(&sender_kp);
 
         assert!(state.apply_transaction(&tx, &BLOCK).is_ok());
         // Same signed tx again must fail: its nonce is already used.
         assert!(matches!(
             state.apply_transaction(&tx, &BLOCK),
-            Err(StateError::InvalidNonce { expected: 1, got: 0 })
+            Err(StateError::InvalidNonce {
+                expected: 1,
+                got: 0
+            })
         ));
         assert_eq!(state.get_account(&recipient_kp.address()).balance, 500);
     }
@@ -1064,7 +1161,8 @@ mod tests {
 
         state.set_account(&sender_kp.address(), Account::with_balance(100));
 
-        let mut tx = Transaction::new_transfer(1, 
+        let mut tx = Transaction::new_transfer(
+            1,
             0,
             sender_kp.address(),
             recipient_kp.address(),

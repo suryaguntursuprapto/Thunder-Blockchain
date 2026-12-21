@@ -30,7 +30,13 @@ pub struct Validator {
 }
 
 impl Validator {
-    pub fn new(address: Address, public_key: PublicKey, stake: u64, commission_rate: u8, pool_duration: u32) -> Self {
+    pub fn new(
+        address: Address,
+        public_key: PublicKey,
+        stake: u64,
+        commission_rate: u8,
+        pool_duration: u32,
+    ) -> Self {
         Self {
             address,
             public_key,

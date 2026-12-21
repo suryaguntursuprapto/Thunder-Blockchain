@@ -6,8 +6,8 @@ pub mod gas;
 pub mod opcode;
 pub mod vm;
 
-pub use vm::{address_id, map_storage_key, ExecutionContext, ThunderVm, VmError, VmTransfer};
 pub use opcode::{Instruction, OpCode};
+pub use vm::{address_id, map_storage_key, ExecutionContext, ThunderVm, VmError, VmTransfer};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

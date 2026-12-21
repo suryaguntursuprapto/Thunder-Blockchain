@@ -4,12 +4,11 @@
 //  Compiles a ThunderScript AST into Thunder VM bytecode.
 // ---------------------------------------------------------------------------
 
-use std::collections::{HashMap, BTreeMap};
+use std::collections::{BTreeMap, HashMap};
 
 use thunder_vm::opcode::{Instruction, OpCode};
 
 use crate::ast::*;
-
 
 pub use thunder_vm::CompiledContract;
 
@@ -118,8 +117,12 @@ impl Compiler {
     fn compile_statement(&mut self, stmt: &Statement) -> Result<(), CompileError> {
         match stmt {
             Statement::Let { name, value } => {
-                if let Expression::StructInit { name: struct_name, .. } = value {
-                    self.variable_types.insert(name.clone(), struct_name.clone());
+                if let Expression::StructInit {
+                    name: struct_name, ..
+                } = value
+                {
+                    self.variable_types
+                        .insert(name.clone(), struct_name.clone());
                 }
                 self.compile_expression(value)?;
                 let slot = self.alloc_local(name);
@@ -400,25 +403,33 @@ impl Compiler {
             }
             Expression::StructFieldAccess { target, field } => {
                 self.compile_expression(target)?;
-                
+
                 // Hack: If target is a variable, find its struct type and the field offset.
                 let offset = if let Expression::Variable(var_name) = &**target {
                     if let Some(struct_name) = self.variable_types.get(var_name) {
                         if let Some(struct_def) = self.struct_defs.get(struct_name) {
-                            if let Some(idx) = struct_def.fields.iter().position(|p| &p.name == field) {
+                            if let Some(idx) =
+                                struct_def.fields.iter().position(|p| &p.name == field)
+                            {
                                 (idx as u64) * 8
                             } else {
                                 0
                             }
-                        } else { 0 }
-                    } else { 0 }
-                } else { 0 };
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
 
                 if offset > 0 {
                     self.emit(Instruction::with_operand(OpCode::Push, offset));
                     self.emit(Instruction::new(OpCode::Add));
                 }
-                
+
                 self.emit(Instruction::new(OpCode::MLoad));
             }
         }
