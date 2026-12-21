@@ -78,6 +78,9 @@ pub struct RpcContext {
 
 // ── Faucet limits ──────────────────────────────────────────────────────────
 
+/// Gas budget of a read-only `thunder_call`.
+const VIEW_CALL_GAS: u64 = 5_000_000;
+
 /// Largest amount one faucet request may pay out (1,000 THDR in nano-THDR).
 pub const FAUCET_MAX_AMOUNT: u64 = 1_000 * 1_000_000_000;
 /// How long a recipient address must wait between faucet payouts.
@@ -446,7 +449,7 @@ impl RpcHandler {
                                 "kind": match tx.kind {
                                     thunder_core::transaction::TransactionKind::Transfer => "Transfer".to_string(),
                                     thunder_core::transaction::TransactionKind::ContractDeploy => "ContractDeploy".to_string(),
-                                    thunder_core::transaction::TransactionKind::ContractCall { .. } => "ContractCall".to_string(),
+                                    thunder_core::transaction::TransactionKind::ContractCall => "ContractCall".to_string(),
                                     thunder_core::transaction::TransactionKind::Stake => "Stake".to_string(),
                                     thunder_core::transaction::TransactionKind::Unstake => "Unstake".to_string(),
                                     thunder_core::transaction::TransactionKind::SystemReward => "SystemReward".to_string(),
@@ -485,7 +488,7 @@ impl RpcHandler {
                                 "kind": match tx.kind {
                                     thunder_core::transaction::TransactionKind::Transfer => "Transfer".to_string(),
                                     thunder_core::transaction::TransactionKind::ContractDeploy => "ContractDeploy".to_string(),
-                                    thunder_core::transaction::TransactionKind::ContractCall { .. } => "ContractCall".to_string(),
+                                    thunder_core::transaction::TransactionKind::ContractCall => "ContractCall".to_string(),
                                     thunder_core::transaction::TransactionKind::Stake => "Stake".to_string(),
                                     thunder_core::transaction::TransactionKind::Unstake => "Unstake".to_string(),
                                     thunder_core::transaction::TransactionKind::SystemReward => "SystemReward".to_string(),
@@ -566,7 +569,7 @@ impl RpcHandler {
                                                     "kind": match tx.kind {
                                 thunder_core::transaction::TransactionKind::Transfer => "Transfer".to_string(),
                                 thunder_core::transaction::TransactionKind::ContractDeploy => "ContractDeploy".to_string(),
-                                thunder_core::transaction::TransactionKind::ContractCall { .. } => "ContractCall".to_string(),
+                                thunder_core::transaction::TransactionKind::ContractCall => "ContractCall".to_string(),
                                 thunder_core::transaction::TransactionKind::Stake => "Stake".to_string(),
                                 thunder_core::transaction::TransactionKind::Unstake => "Unstake".to_string(),
                                 thunder_core::transaction::TransactionKind::SystemReward => "SystemReward".to_string(),
@@ -637,7 +640,7 @@ impl RpcHandler {
                                                             "kind": match tx.kind {
                                 thunder_core::transaction::TransactionKind::Transfer => "Transfer".to_string(),
                                 thunder_core::transaction::TransactionKind::ContractDeploy => "ContractDeploy".to_string(),
-                                thunder_core::transaction::TransactionKind::ContractCall { .. } => "ContractCall".to_string(),
+                                thunder_core::transaction::TransactionKind::ContractCall => "ContractCall".to_string(),
                                 thunder_core::transaction::TransactionKind::Stake => "Stake".to_string(),
                                 thunder_core::transaction::TransactionKind::Unstake => "Unstake".to_string(),
                                 thunder_core::transaction::TransactionKind::SystemReward => "SystemReward".to_string(),
@@ -700,65 +703,80 @@ impl RpcHandler {
                 }
             }
 
+            // Read-only call of a contract function; nothing is persisted.
             "thunder_call" => {
                 let to_hex = request
                     .params
                     .get("to")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let data = request
+                let function = request
                     .params
-                    .get("data")
+                    .get("function")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                    .unwrap_or("")
+                    .to_string();
+                let Ok(to_addr) = thunder_core::crypto::address_from_hex(to_hex) else {
+                    return JsonRpcResponse::error(request.id, -32602, "Invalid address format");
+                };
+                if !thunder_core::state::is_externally_callable(&function) {
+                    return JsonRpcResponse::error(
+                        request.id,
+                        -32602,
+                        "Missing or non-callable 'function'",
+                    );
+                }
 
-                match (thunder_core::crypto::address_from_hex(to_hex), hex::decode(data)) {
-                    (Ok(to_addr), Ok(_call_data)) => {
-                        let node = context.node.read().unwrap();
-                        let state = node.state.read().unwrap();
+                // Copy what execution needs, then release the node locks.
+                let (account, height, timestamp) = {
+                    let node = context.node.read().unwrap();
+                    let account = node.state.read().unwrap().get_account(&to_addr);
+                    let header = &node.latest_block().header;
+                    (account, header.height, header.timestamp)
+                };
 
-                        let account = state.get_account(&to_addr);
-                        if !account.code.is_empty() {
-                            let bytecode = &account.code;
-                            match bincode::deserialize::<thunder_lang::compiler::CompiledContract>(bytecode) {
-                                Ok(compiled) => {
-                                    let ctx = thunder_vm::vm::ExecutionContext {
-                                        caller: [0u8; 32],
-                                        contract_address: to_addr,
-                                        value: 0,
-                                        timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-                                        block_height: node.height(),
-                                    };
-                                        
-                                        // A real system would map call_data to arguments and set the PC to the requested function
-                                        // For now, we just run the bytecode from start
-                                        let mut vm = thunder_vm::vm::ThunderVm::new(
-                                            compiled.instructions,
-                                            ctx,
-                                            10_000_000,
-                                            1,
-                                            account.storage.clone()
-                                        );
-                                        
-                                        match vm.execute() {
-                                            Ok(res) => JsonRpcResponse::success(
-                                                request.id,
-                                                serde_json::json!({
-                                                    "return_value": res.return_value,
-                                                    "reverted": res.reverted,
-                                                    "revert_reason": res.revert_reason,
-                                                })
-                                            ),
-                                            Err(e) => JsonRpcResponse::error(request.id, -32000, &format!("VM Error: {:?}", e)),
-                                        }
-                                    },
-                                    Err(_) => JsonRpcResponse::error(request.id, -32000, "Failed to deserialize contract code"),
-                                }
-                            } else {
-                                JsonRpcResponse::error(request.id, -32000, "Address is not a contract")
-                            }
-                    },
-                    _ => JsonRpcResponse::error(request.id, -32602, "Invalid arguments"),
+                let outcome = tokio::task::spawn_blocking(move || {
+                    if account.code.is_empty() {
+                        return Err("Address is not a contract".to_string());
+                    }
+                    let compiled: thunder_lang::compiler::CompiledContract =
+                        bincode::deserialize(&account.code)
+                            .map_err(|_| "Failed to deserialize contract code".to_string())?;
+                    let start_pc = *compiled
+                        .function_table
+                        .get(&function)
+                        .ok_or_else(|| format!("Function '{}' not found", function))?;
+                    let ctx = thunder_vm::vm::ExecutionContext {
+                        caller: [0u8; 32],
+                        contract_address: to_addr,
+                        value: 0,
+                        timestamp,
+                        block_height: height,
+                    };
+                    let mut vm = thunder_vm::vm::ThunderVm::new(
+                        compiled.instructions,
+                        ctx,
+                        VIEW_CALL_GAS,
+                        1,
+                        account.storage,
+                    );
+                    vm.set_contract_balance(account.balance);
+                    vm.set_pc(start_pc);
+                    vm.execute().map_err(|e| format!("VM Error: {}", e))
+                })
+                .await;
+
+                match outcome {
+                    Ok(Ok(res)) => JsonRpcResponse::success(
+                        request.id,
+                        serde_json::json!({
+                            "return_value": res.return_value,
+                            "reverted": res.reverted,
+                            "revert_reason": res.revert_reason,
+                        }),
+                    ),
+                    Ok(Err(e)) => JsonRpcResponse::error(request.id, -32000, &e),
+                    Err(_) => JsonRpcResponse::error(request.id, -32603, "Internal error"),
                 }
             }
 
@@ -835,6 +853,31 @@ mod tests {
         );
         let res = RpcHandler::handle(&req, get_ctx().await).await;
         assert_eq!(res.error.unwrap().code, -32601);
+    }
+
+    #[tokio::test]
+    async fn test_view_call_runs_the_requested_function() {
+        let ctx = get_ctx().await;
+        let source = "contract V { fn one() -> u64 { return 1; } fn two() -> u64 { return 2; } }";
+        let code = bincode::serialize(&thunder_lang::compile_source(source).unwrap()).unwrap();
+        let addr = [5u8; 32];
+        {
+            let c = ctx.read().await;
+            let node = c.node.read().unwrap();
+            let mut account = thunder_core::state::Account::new();
+            account.code = code;
+            node.state.write().unwrap().set_account(&addr, account);
+        }
+        let call = |function: &str| {
+            make_request(
+                "thunder_call",
+                serde_json::json!({ "to": thunder_core::crypto::address_to_hex(&addr), "function": function }),
+            )
+        };
+        let res = RpcHandler::handle(&call("two"), ctx.clone()).await;
+        assert_eq!(res.result.unwrap()["return_value"], 2);
+        assert!(RpcHandler::handle(&call("init"), ctx.clone()).await.error.is_some());
+        assert!(RpcHandler::handle(&call("nope"), ctx).await.error.is_some());
     }
 
     #[tokio::test]

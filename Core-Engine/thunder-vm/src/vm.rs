@@ -22,6 +22,10 @@ pub const MAX_CALL_DEPTH: usize = 256;
 pub const MAX_LOCALS: usize = 65_536;
 /// Maximum linear memory per execution (1 MiB).
 pub const MAX_MEMORY_BYTES: usize = 1024 * 1024;
+/// Extra gas per 32-byte word hashed (Keccak256, VerifySig message).
+pub const HASH_GAS_PER_WORD: u64 = 6;
+/// Extra gas per 32-byte word copied into memory (PushBytes).
+pub const COPY_GAS_PER_WORD: u64 = 3;
 /// Maximum topics per log entry.
 pub const MAX_LOG_TOPICS: usize = 16;
 
@@ -206,15 +210,19 @@ impl ThunderVm {
             return Err(VmError::LimitExceeded("stack depth"));
         }
 
-        let instr = self.program[self.pc].clone();
+        // Copy only the fixed-size parts: cloning `data` on every step would let
+        // a cheap loop over a large instruction burn CPU for almost no gas.
+        let Instruction {
+            opcode, operand, ..
+        } = self.program[self.pc];
         self.gas
-            .consume_opcode(instr.opcode)
+            .consume_opcode(opcode)
             .map_err(|e| VmError::OutOfGas(e.to_string()))?;
 
-        match instr.opcode {
+        match opcode {
             // ── Stack ──────────────────────────────────────────────────
             OpCode::Push => {
-                self.stack.push(instr.operand);
+                self.stack.push(operand);
             }
             OpCode::Pop => {
                 self.pop()?;
@@ -270,13 +278,13 @@ impl ThunderVm {
 
             // ── Control Flow ───────────────────────────────────────────
             OpCode::Jump => {
-                self.pc = instr.operand as usize;
+                self.pc = operand as usize;
                 return Ok(()); // Skip pc increment.
             }
             OpCode::JumpIf => {
                 let cond = self.pop()?;
                 if cond != 0 {
-                    self.pc = instr.operand as usize;
+                    self.pc = operand as usize;
                     return Ok(());
                 }
             }
@@ -295,7 +303,7 @@ impl ThunderVm {
                 self.locals
                     .resize(frame.locals_base + frame.locals_count, 0);
                 self.call_stack.push(frame);
-                self.pc = instr.operand as usize;
+                self.pc = operand as usize;
                 return Ok(());
             }
             OpCode::Return => {
@@ -322,7 +330,7 @@ impl ThunderVm {
 
             // ── Local Variables ────────────────────────────────────────
             OpCode::LoadLocal => {
-                let idx = instr.operand as usize;
+                let idx = operand as usize;
                 let base = self.call_stack.last().map(|f| f.locals_base).unwrap_or(0);
                 let val = base
                     .checked_add(idx)
@@ -332,7 +340,7 @@ impl ThunderVm {
                 self.stack.push(val);
             }
             OpCode::StoreLocal => {
-                let idx = instr.operand as usize;
+                let idx = operand as usize;
                 let base = self.call_stack.last().map(|f| f.locals_base).unwrap_or(0);
                 let val = self.pop()?;
                 let slot = base
@@ -432,12 +440,15 @@ impl ThunderVm {
 
             // ── Data & Cryptography ────────────────────────────────────
             OpCode::PushBytes => {
-                if self.memory.len() + instr.data.len() > MAX_MEMORY_BYTES {
+                let data_len = self.program[self.pc].data.len();
+                if self.memory.len() + data_len > MAX_MEMORY_BYTES {
                     return Err(VmError::LimitExceeded("memory"));
                 }
+                self.charge_words(data_len, COPY_GAS_PER_WORD)?;
                 let offset = self.memory.len() as u64;
-                let length = instr.data.len() as u64;
-                self.memory.extend_from_slice(&instr.data);
+                let length = data_len as u64;
+                self.memory
+                    .extend_from_slice(&self.program[self.pc].data);
                 self.stack.push(length);
                 self.stack.push(offset);
             }
@@ -453,6 +464,7 @@ impl ThunderVm {
                 // Uses SHA3-256 for post-quantum Grover-resistant hashing.
                 let len = self.pop()? as usize;
                 let ptr = self.pop()? as usize;
+                self.charge_words(len, HASH_GAS_PER_WORD)?;
                 let bytes = self.read_mem(ptr, len)?;
                 let mut hasher = Sha3_256::new();
                 hasher.update(bytes);
@@ -464,6 +476,7 @@ impl ThunderVm {
                 let sig_ptr = self.pop()? as usize;
                 let pubkey_ptr = self.pop()? as usize;
                 let msg_len = self.pop()? as usize;
+                self.charge_words(msg_len, HASH_GAS_PER_WORD)?;
                 let msg_ptr = self.pop()? as usize;
 
                 use ed25519_dalek::{Signature as EdSig, Verifier as EdVerifier, VerifyingKey};
@@ -529,6 +542,13 @@ impl ThunderVm {
     }
 
     // ── Helpers ────────────────────────────────────────────────────────
+
+    /// Charge gas proportional to the bytes an opcode processes.
+    fn charge_words(&mut self, bytes: usize, gas_per_word: u64) -> Result<(), VmError> {
+        self.gas
+            .consume((bytes as u64).div_ceil(32).saturating_mul(gas_per_word))
+            .map_err(|e| VmError::OutOfGas(e.to_string()))
+    }
 
     fn pop(&mut self) -> Result<u64, VmError> {
         self.stack.pop().ok_or(VmError::StackUnderflow)
@@ -620,6 +640,23 @@ mod tests {
             Instruction::new(OpCode::MStore),
         ];
         assert!(run(overflow).is_err());
+    }
+
+    #[test]
+    fn test_hashing_and_copying_cost_scales_with_size() {
+        let hash_gas = |len: usize| {
+            let mut push = Instruction::new(OpCode::PushBytes);
+            push.data = vec![0u8; len];
+            let program = vec![
+                push,
+                // PushBytes leaves (length, offset); Keccak256 pops len, then ptr.
+                Instruction::new(OpCode::Swap),
+                Instruction::new(OpCode::Keccak256),
+            ];
+            run(program).unwrap().gas_used
+        };
+        let extra = hash_gas(32 * 1000) - hash_gas(0);
+        assert_eq!(extra, 1000 * (HASH_GAS_PER_WORD + COPY_GAS_PER_WORD));
     }
 
     #[test]

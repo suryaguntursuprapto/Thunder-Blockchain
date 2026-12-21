@@ -1,6 +1,17 @@
-import { ThunderProvider } from './provider';
+import { ThunderProvider, ViewCallResult } from './provider';
 import { Wallet } from './wallet';
 import { Transaction, TransactionKind } from './transaction';
+
+/** Decode hex with an optional 0x prefix; anything else is an error. */
+function hexToBytes(hex: string): Uint8Array {
+    const clean = hex.replace(/^0x/i, '');
+    if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(clean)) throw new Error("Invalid hex string");
+    const bytes = new Uint8Array(clean.length / 2);
+    for (let i = 0; i < clean.length; i += 2) {
+        bytes[i / 2] = parseInt(clean.substring(i, i + 2), 16);
+    }
+    return bytes;
+}
 
 export class Contract {
     /**
@@ -13,18 +24,6 @@ export class Contract {
         public readonly provider: ThunderProvider,
         public readonly wallet?: Wallet
     ) {}
-
-    /**
-     * Helper to convert a hex string to Uint8Array
-     */
-    private hexToBytes(hex: string): Uint8Array {
-        if (hex.length % 2 !== 0) throw new Error("Invalid hex string");
-        const bytes = new Uint8Array(hex.length / 2);
-        for (let i = 0; i < hex.length; i += 2) {
-            bytes[i / 2] = parseInt(hex.substring(i, i + 2), 16);
-        }
-        return bytes;
-    }
 
     /**
      * Deploy a new contract to the network.
@@ -44,20 +43,7 @@ export class Contract {
         const chainId = BigInt(await provider.getChainId());
         const nonce = BigInt(await provider.getNonce(wallet.getAddressHex()));
         
-        let dataBytes: Uint8Array;
-        try {
-            // Remove '0x' prefix if exists
-            let cleanHex = compiledBytecodeHex;
-            if (cleanHex.startsWith('0x')) cleanHex = cleanHex.slice(2);
-            
-            const bytes = new Uint8Array(cleanHex.length / 2);
-            for (let i = 0; i < cleanHex.length; i += 2) {
-                bytes[i / 2] = parseInt(cleanHex.substring(i, i + 2), 16);
-            }
-            dataBytes = bytes;
-        } catch (e) {
-            throw new Error("Invalid compiled bytecode format");
-        }
+        const dataBytes = hexToBytes(compiledBytecodeHex);
 
         // The node rejects deploys whose gas limit is below the intrinsic cost.
         const effectiveGasLimit = gasLimit ?? 53000n + 200n * BigInt(dataBytes.length) + 2000000n;
@@ -80,19 +66,15 @@ export class Contract {
 
     /**
      * Call a read-only method on the contract (no state changes).
-     * @param dataHex The call data in hex (e.g., serialized arguments)
+     * @param functionName Name of the contract function to run
      */
-    async read(dataHex: string): Promise<string> {
-        let pubKey = "";
-        if (this.wallet) {
-            pubKey = Array.from(this.wallet.publicKey).map(b => b.toString(16).padStart(2, '0')).join('');
-        }
-        return await this.provider.call(this.addressHex, pubKey, dataHex);
+    async read(functionName: string): Promise<ViewCallResult> {
+        return await this.provider.call(this.addressHex, functionName);
     }
 
     /**
      * Send a state-modifying transaction to the contract.
-     * @param dataHex The call data in hex
+     * @param dataHex The function name, UTF-8 encoded as hex
      * @param value Amount of coins to send with the call
      */
     async send(dataHex: string, value: bigint = 0n, gasLimit: bigint = 200000n, gasPrice: bigint = 10n): Promise<string> {
@@ -100,8 +82,8 @@ export class Contract {
 
         const chainId = BigInt(await this.provider.getChainId());
         const nonce = BigInt(await this.provider.getNonce(this.wallet.getAddressHex()));
-        const dataBytes = this.hexToBytes(dataHex);
-        const toBytes = this.hexToBytes(this.addressHex);
+        const dataBytes = hexToBytes(dataHex);
+        const toBytes = hexToBytes(this.addressHex);
 
         const tx = new Transaction(
             chainId,

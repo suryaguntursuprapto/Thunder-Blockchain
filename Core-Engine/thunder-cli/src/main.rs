@@ -457,12 +457,18 @@ fn main() {
 
                 // Mount Automated Block Forger (Auto-Mining Loop)
                 let forger_node = std::sync::Arc::clone(&shared_node);
-                rt.spawn(async move {
+                let forger = rt.spawn(async move {
                     let mut interval =
                         tokio::time::interval(tokio::time::Duration::from_millis(50));
                     loop {
                         interval.tick().await;
-                        let mut n = forger_node.write().unwrap();
+                        // Fail-stop: if any thread panicked while holding the node
+                        // lock, its state can no longer be trusted. Exit so the
+                        // supervisor restarts us instead of serving errors forever.
+                        let Ok(mut n) = forger_node.write() else {
+                            eprintln!("  ❌ Node state lock is poisoned by an earlier panic; shutting down.");
+                            std::process::exit(1);
+                        };
 
                         // Prevent spamming empty blocks if there's no tx
                         if n.mempool.is_empty() {
@@ -481,6 +487,12 @@ fn main() {
                                 );
                             }
                         }
+                    }
+                });
+                rt.spawn(async move {
+                    if forger.await.is_err() {
+                        eprintln!("  ❌ Block forger panicked; shutting down.");
+                        std::process::exit(1);
                     }
                 });
 
@@ -513,7 +525,7 @@ fn main() {
                             "public_key": serializable.public_key,
                             "private_key": serializable.secret_key
                         });
-                        println!("{}", json.to_string());
+                        println!("{}", json);
                     }
                     Err(e) => {
                         eprintln!("Error deriving address: {}", e);

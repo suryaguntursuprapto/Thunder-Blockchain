@@ -1,81 +1,58 @@
 import { useState, useEffect } from 'react'
-import { Send as SendIcon, ArrowDownToLine, Coins, LayoutGrid, ChevronDown, ArrowLeft, LogOut, Copy, Check, X, AlertTriangle } from 'lucide-react'
+import { Send as SendIcon, ArrowDownToLine, Coins, LayoutGrid, ChevronDown, ArrowLeft, LogOut, Lock, Copy, Check, X, AlertTriangle } from 'lucide-react'
 import Onboarding from './Onboarding'
+import { formatAmount, parseAmount } from './lib/amount'
+import { NETWORKS, TESTNET, maxFee, parseAddress, rpc, sendTx, type TxRequest } from './lib/chain'
+import { disconnectAddress } from './lib/dapp'
+import type { Account } from './lib/keys'
+import { addAccount, removeAccount } from './lib/vault'
 import './index.css'
 
 type Tab = 'tokens' | 'nfts' | 'activity'
 type View = 'home' | 'send' | 'receive' | 'stake' | 'mint' | 'token_details' | 'onboarding'
 
-const NETWORKS = [
-  { id: 'mainnet', name: 'Thunder Mainnet', rpcUrl: 'https://rpc.thunder-network.com', symbol: 'THDR' },
-  { id: 'testnet', name: 'Thunder Testnet', rpcUrl: 'http://127.0.0.1:8080', symbol: 'THDR' }
-]
+const ACTIVE_KEY = 'thunder_active_wallet_index'
 
-interface ThunderWallet {
-  privateKey: string;
-  address: string;
+interface AppProps {
+  wallets: Account[]
+  onWalletsChange: (wallets: Account[]) => void
+  onLock: () => void
 }
 
-function App() {
-  const [wallets, setWallets] = useState<ThunderWallet[]>([])
-  const [activeWalletIndex, setActiveWalletIndex] = useState(0)
-  const wallet = wallets[activeWalletIndex] || null
+const errorMessage = (err: unknown) => (err instanceof Error ? err.message : 'Something went wrong')
+
+function App({ wallets, onWalletsChange, onLock }: AppProps) {
+  const [activeWalletIndex, setActiveWalletIndex] = useState(() => Number(localStorage.getItem(ACTIVE_KEY)) || 0)
+  const wallet = wallets[activeWalletIndex] ?? wallets[0]
 
   const [activeTab, setActiveTab] = useState<Tab>('tokens')
   const [view, setView] = useState<View>('home')
   const [poolAddress, setPoolAddress] = useState('')
 
   // Network & Balance State
-  const [network, setNetwork] = useState(NETWORKS[1]) // Default to Testnet for now
+  const [network, setNetwork] = useState(TESTNET) // Default to Testnet for now
   const [showNetworkDropdown, setShowNetworkDropdown] = useState(false)
   const [balance, setBalance] = useState('0.00')
-  const [isLoading, setIsLoading] = useState(true)
+  const [isLoading, setIsLoading] = useState(false)
   const [transactions, setTransactions] = useState<any[]>([])
   const [isLoadingActivity, setIsLoadingActivity] = useState(false)
-  const [stakedBalance, setStakedBalance] = useState('0')
+  const [stakedBalance, setStakedBalance] = useState(0n)
   const [modal, setModal] = useState<{ show: boolean, type: 'success' | 'error' | 'confirm', message: string, onConfirm?: () => void }>({ show: false, type: 'success', message: '' })
 
-  useEffect(() => {
-    const loadWallets = async () => {
-      try {
-        const storedWallets = localStorage.getItem('thunder_wallets')
-        if (storedWallets) {
-          const parsed = JSON.parse(storedWallets)
-          setWallets(parsed)
-          const activeIdx = localStorage.getItem('thunder_active_wallet_index')
-          if (activeIdx) setActiveWalletIndex(parseInt(activeIdx))
-        } else {
-          // Backward compatibility
-          const storedKey = localStorage.getItem('thunder_private_key')
-          const storedAddress = localStorage.getItem('thunder_address')
-          if (storedKey && storedAddress) {
-            setWallets([{ privateKey: storedKey, address: storedAddress }])
-            setActiveWalletIndex(0)
-            localStorage.setItem('thunder_wallets', JSON.stringify([{ privateKey: storedKey, address: storedAddress }]))
-          }
-        }
-      } catch (err) {
-        console.error(err)
-      } finally {
-        setIsLoading(false)
-      }
-    }
-    loadWallets()
-  }, [])
+  const selectAccount = (index: number) => {
+    setActiveWalletIndex(index)
+    localStorage.setItem(ACTIVE_KEY, index.toString())
+  }
 
-  const handleOnboardingComplete = (privateKey: string, mnemonic: string, address: string) => {
-    const newWallet = { privateKey, address }
-    const updatedWallets = [...wallets, newWallet]
-    setWallets(updatedWallets)
-    const newIndex = updatedWallets.length - 1
-    setActiveWalletIndex(newIndex)
-    
-    localStorage.setItem('thunder_wallets', JSON.stringify(updatedWallets))
-    localStorage.setItem('thunder_active_wallet_index', newIndex.toString())
-    localStorage.setItem('thunder_mnemonic', mnemonic)
-    
-    if (view === 'onboarding') {
+  const handleOnboardingComplete = async (account: Account) => {
+    try {
+      const updated = await addAccount(account)
+      onWalletsChange(updated)
+      selectAccount(updated.findIndex(w => w.address === account.address))
       setView('home')
+    } catch (err) {
+      setView('home')
+      setModal({ show: true, type: 'error', message: errorMessage(err) })
     }
   }
 
@@ -85,8 +62,7 @@ function App() {
   }
 
   const handleSwitchAccount = (index: number) => {
-    setActiveWalletIndex(index)
-    localStorage.setItem('thunder_active_wallet_index', index.toString())
+    selectAccount(index)
     setShowAccountDropdown(false)
   }
 
@@ -98,65 +74,19 @@ function App() {
     const fetchBalance = async () => {
       if (!wallet) return
       try {
-        if (network.id === 'testnet') {
-          const res = await fetch(network.rpcUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              jsonrpc: '2.0',
-              method: 'thunder_getBalance',
-              params: { address: wallet.address },
-              id: 1
-            })
-          })
-          const data = await res.json()
-          if (data.result && data.result.balance !== undefined) {
-            const balanceEth = Number(data.result.balance) * 1e-9
-            setBalance(balanceEth.toLocaleString('en-US', { maximumFractionDigits: 4 }))
-          } else {
-            setBalance('0.00')
-          }
-          
-          const valRes = await fetch(network.rpcUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              jsonrpc: '2.0',
-              method: 'thunder_getValidators',
-              params: [],
-              id: 2
-            })
-          })
-          const valData = await valRes.json()
-          let stakedAmount = '0'
-          if (valData.result && valData.result.validators) {
-            const myValidator = valData.result.validators.find((v: any) => v.address.toLowerCase() === wallet.address.toLowerCase())
-            if (myValidator) {
-              stakedAmount = (Number(myValidator.stake) * 1e-9).toString()
-            }
-          }
-          setStakedBalance(stakedAmount)
-          
-          const sysRes = await fetch(network.rpcUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              jsonrpc: '2.0',
-              method: 'thunder_getSystemInfo',
-              params: {},
-              id: 3
-            })
-          })
-          const sysData = await sysRes.json()
-          if (sysData.result && sysData.result.system_contracts && sysData.result.system_contracts.StakingPool) {
-            if (!poolAddress || poolAddress === '') {
-              setPoolAddress(sysData.result.system_contracts.StakingPool)
-            }
-          }
+        if (network.chainId !== null) {
+          const { balance } = await rpc<{ balance?: number | string }>(network, 'thunder_getBalance', { address: wallet.address })
+          setBalance(formatAmount(BigInt(balance ?? 0), 4))
 
+          const { validators } = await rpc<{ validators?: { address: string; stake: number | string }[] }>(network, 'thunder_getValidators')
+          const mine = validators?.find(v => v.address.toLowerCase() === wallet.address.toLowerCase())
+          setStakedBalance(BigInt(mine?.stake ?? 0))
+
+          const info = await rpc<{ system_contracts?: { StakingPool?: string } }>(network, 'thunder_getSystemInfo')
+          setPoolAddress(info.system_contracts?.StakingPool ?? '')
         } else {
           setBalance('0.00')
-          setStakedBalance('0')
+          setStakedBalance(0n)
         }
       } catch (err) {
         console.error('Failed to fetch balance', err)
@@ -217,114 +147,81 @@ function App() {
 
   const [copied, setCopied] = useState(false)
 
-  const handleSend = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!wallet) return
-    if (!sendTo || !sendAmount) {
-      setModal({ show: true, type: 'error', message: "Please enter recipient address and amount" })
-      return
-    }
-
+  /** Show the full details, then sign on this device and submit. */
+  const confirmAndSend = (req: TxRequest, question: string, done: string, onSent: () => void) => {
     setModal({
       show: true,
       type: 'confirm',
-      message: `Are you sure you want to send ${sendAmount} THDR to ${sendTo.substring(0, 8)}...?`,
+      message: `${question} Network fee: up to ${formatAmount(maxFee(req.kind))} THDR.`,
       onConfirm: async () => {
-        setModal({ ...modal, show: false })
+        setModal({ show: false, type: 'confirm', message: '' })
+        setIsLoading(true)
         try {
-          const amountInNano = Math.floor(parseFloat(sendAmount) * 1e9).toString()
-          console.log(`Sending ${sendAmount} THDR (${amountInNano} nano) to ${sendTo}...`)
-          const res = await fetch('http://127.0.0.1:5050/api/tx/send', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              to: sendTo,
-              amount: amountInNano,
-              private_key: wallet.privateKey.replace('0x', '') // Pass raw hex without 0x
-            })
-          });
-
-          const data = await res.json();
-          if (res.ok && data.success) {
-            setModal({ show: true, type: 'success', message: `Successfully sent ${sendAmount} THDR to ${sendTo.substring(0, 8)}...` })
-            setSendTo('');
-            setSendAmount('');
-            setView('home');
-            setActiveTab('activity');
-          } else {
-            setModal({ show: true, type: 'error', message: data.error || 'Unknown error occurred while sending.' })
-          }
-        } catch (err: any) {
-          setModal({ show: true, type: 'error', message: err.message || 'Failed to send transaction' })
+          const hash = await sendTx(network, wallet, req)
+          onSent()
+          setModal({ show: true, type: 'success', message: `${done} Transaction: ${hash}` })
+        } catch (err) {
+          setModal({ show: true, type: 'error', message: errorMessage(err) })
+        } finally {
+          setIsLoading(false)
         }
       }
     })
   }
 
-    const handleDepositPool = async () => {
-      if (!wallet) return
-      if (!stakeAmount || isNaN(parseFloat(stakeAmount)) || parseFloat(stakeAmount) <= 0) {
-        setModal({ show: true, type: 'error', message: 'Please enter a valid deposit amount' })
-        return
-      }
-      if (!poolAddress) {
-        setModal({ show: true, type: 'error', message: 'Staking pool is not yet available on this network.' })
-        return
-      }
-
-      setModal({
-        show: true,
-        type: 'confirm',
-        message: `Are you sure you want to deposit ${stakeAmount} THDR into Thunder System Staking Pool?`,
-        onConfirm: async () => {
-          setModal({ ...modal, show: false })
-          setIsLoading(true)
-          try {
-            const amountInNano = (parseFloat(stakeAmount) * 1e9).toString()
-            const response = await fetch(`${network.id === 'testnet' ? 'http://127.0.0.1:5050' : 'https://api.thunder-network.com'}/api/tx/stake`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                  private_key: wallet.privateKey,
-                  amount: amountInNano,
-                  duration: 0
-                })
-            });
-
-            const data = await response.json()
-            if (data.error) throw new Error(data.error)
-            
-            setModal({ show: true, type: 'success', message: `Successfully deposited ${stakeAmount} THDR into the pool!` })
-            setStakeAmount('')
-            setView('home')
-          } catch (err: any) {
-            setModal({ show: true, type: 'error', message: err.message || 'Failed to deposit into pool' })
-          } finally {
-            setIsLoading(false)
-          }
-        }
+  const handleSend = (e: React.FormEvent) => {
+    e.preventDefault()
+    try {
+      const to = sendTo.trim()
+      parseAddress(to)
+      const value = parseAmount(sendAmount)
+      // The whole address is shown: look-alike addresses match at the ends.
+      confirmAndSend({ kind: 'transfer', to, value }, `Send ${formatAmount(value)} THDR to ${to}?`, `Submitted ${formatAmount(value)} THDR.`, () => {
+        setSendTo('')
+        setSendAmount('')
+        setView('home')
+        setActiveTab('activity')
       })
+    } catch (err) {
+      setModal({ show: true, type: 'error', message: errorMessage(err) })
     }
+  }
+
+  const handleDepositPool = () => {
+    try {
+      if (!poolAddress) throw new Error('Staking pool is not yet available on this network.')
+      const value = parseAmount(stakeAmount)
+      confirmAndSend({ kind: 'stake', to: poolAddress, value }, `Deposit ${formatAmount(value)} THDR into Thunder System Staking Pool?`, `Submitted a deposit of ${formatAmount(value)} THDR.`, () => {
+        setStakeAmount('')
+        setView('home')
+      })
+    } catch (err) {
+      setModal({ show: true, type: 'error', message: errorMessage(err) })
+    }
+  }
 
   const handleMint = () => {
     alert(`Minting NFT: ${nftName}...`)
     setView('home')
   }
 
-  const handleLogout = () => {
-    if (wallets.length > 1) {
-      const updatedWallets = wallets.filter((_, idx) => idx !== activeWalletIndex)
-      setWallets(updatedWallets)
-      setActiveWalletIndex(0)
-      localStorage.setItem('thunder_wallets', JSON.stringify(updatedWallets))
-      localStorage.setItem('thunder_active_wallet_index', '0')
-    } else {
-      localStorage.removeItem('thunder_wallets')
-      localStorage.removeItem('thunder_active_wallet_index')
-      localStorage.removeItem('thunder_mnemonic')
-      setWallets([])
-      setActiveWalletIndex(0)
-    }
+  const handleRemoveAccount = () => {
+    setModal({
+      show: true,
+      type: 'confirm',
+      message: `Remove Account ${wallets.indexOf(wallet) + 1} from this device? You can only get it back with its recovery phrase.`,
+      onConfirm: async () => {
+        setModal({ show: false, type: 'confirm', message: '' })
+        try {
+          await disconnectAddress(wallet.address)
+          const updated = await removeAccount(wallet.address)
+          selectAccount(0)
+          onWalletsChange(updated)
+        } catch (err) {
+          setModal({ show: true, type: 'error', message: errorMessage(err) })
+        }
+      }
+    })
   }
 
   const handleCopyAddress = () => {
@@ -343,8 +240,8 @@ function App() {
           <div className={`modal-icon-container ${modal.type === 'error' ? 'error' : ''}`}>
             {modal.type === 'success' ? <Check size={32} /> : modal.type === 'error' ? <X size={32} /> : <AlertTriangle size={32} />}
           </div>
-          <h3 className="modal-title">{modal.type === 'success' ? 'Transaction Success' : modal.type === 'error' ? 'Transaction Failed' : 'Confirm Transaction'}</h3>
-          <p className="modal-message">{modal.message}</p>
+          <h3 className="modal-title">{modal.type === 'success' ? 'Transaction Submitted' : modal.type === 'error' ? 'Something Went Wrong' : 'Please Confirm'}</h3>
+          <p className="modal-message" style={{ overflowWrap: 'anywhere' }}>{modal.message}</p>
           {modal.type === 'confirm' ? (
             <div style={{ display: 'flex', gap: '12px', marginTop: '24px' }}>
               <button
@@ -397,7 +294,8 @@ function App() {
           <div className="form-group" style={{ marginBottom: 24 }}>
             <label style={{ display: 'block', fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: 8 }}>Amount</label>
             <input
-              type="number"
+              type="text"
+              inputMode="decimal"
               placeholder="0.0"
               value={sendAmount}
               onChange={e => setSendAmount(e.target.value)}
@@ -488,7 +386,8 @@ function App() {
           <div className="form-group" style={{ marginBottom: 24 }}>
             <label style={{ display: 'block', fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: 8 }}>Amount to Deposit</label>
             <input
-              type="number"
+              type="text"
+              inputMode="decimal"
               placeholder="0.0"
               value={stakeAmount}
               onChange={e => setStakeAmount(e.target.value)}
@@ -550,8 +449,8 @@ function App() {
   }
 
   if (isLoading) return <div className="app-container" style={{ display: 'flex', justifyContent: 'center', alignItems: 'center' }}>Loading...</div>
-  if (!wallet || view === 'onboarding') {
-    return <Onboarding onComplete={handleOnboardingComplete} onCancel={wallet ? () => setView('home') : undefined} />
+  if (view === 'onboarding') {
+    return <Onboarding onComplete={handleOnboardingComplete} onCancel={() => setView('home')} />
   }
 
   const displayAddress = `${wallet.address.substring(0, 6)}...${wallet.address.substring(wallet.address.length - 4)}`
@@ -566,7 +465,7 @@ function App() {
             onClick={(e) => { e.stopPropagation(); setShowAccountDropdown(!showAccountDropdown); setShowNetworkDropdown(false); }}
             style={{ background: 'rgba(139, 92, 246, 0.1)', borderColor: 'rgba(139, 92, 246, 0.3)', color: '#b894ff' }}
           >
-            Account {activeWalletIndex + 1}
+            Account {wallets.indexOf(wallet) + 1}
             <ChevronDown size={14} style={{ marginLeft: 4 }} />
 
             {showAccountDropdown && (
@@ -596,13 +495,18 @@ function App() {
           </div>
         </div>
 
+        <div style={{ display: 'flex', gap: 8 }}>
+        <div className="account-icon" onClick={onLock} title="Lock wallet">
+          <Lock size={16} />
+        </div>
         <div
           className="account-icon"
-          onClick={handleLogout}
-          title="Logout"
+          onClick={handleRemoveAccount}
+          title="Remove account"
           style={{ background: 'rgba(255, 77, 79, 0.1)', borderColor: 'rgba(255, 77, 79, 0.3)', boxShadow: '0 0 10px rgba(255, 77, 79, 0.2)' }}
         >
           <LogOut size={16} color="#ff4d4f" />
+        </div>
         </div>
       </header>
 
@@ -740,9 +644,9 @@ function App() {
           <div className="balance-section">
             <h1 className="balance-amount">{balance} {network.symbol}</h1>
             <p className="balance-usd">$0.00</p>
-            {parseFloat(stakedBalance) > 0 && (
+            {stakedBalance > 0n && (
               <div style={{ marginTop: 8, fontSize: '0.9rem', color: 'var(--cyan)' }}>
-                Staked: {stakedBalance} {network.symbol}
+                Staked: {formatAmount(stakedBalance)} {network.symbol}
               </div>
             )}
             <div style={{ marginTop: 10, opacity: 0.7, fontSize: 12, background: 'rgba(255,255,255,0.05)', padding: '4px 8px', borderRadius: 12, display: 'inline-block' }}>

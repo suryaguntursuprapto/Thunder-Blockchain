@@ -12,7 +12,7 @@ use thunder_consensus::pos::ValidatorSet;
 use thunder_consensus::types::Event;
 use thunder_core::block::Block;
 use thunder_core::crypto::{self, KeyPair};
-use thunder_core::state::{BlockContext, WorldState, MIN_GAS_PRICE};
+use thunder_core::state::{BlockContext, WorldState, MAX_TX_GAS, MIN_GAS_PRICE};
 use thunder_core::transaction::TransactionKind;
 use thunder_core::transaction::Transaction;
 
@@ -137,6 +137,13 @@ impl Node {
                 "gas limit {} is below the intrinsic gas {}",
                 tx.gas_limit,
                 tx.intrinsic_gas()
+            ));
+        }
+
+        if tx.gas_limit > MAX_TX_GAS {
+            return Err(format!(
+                "gas limit {} exceeds the maximum {}",
+                tx.gas_limit, MAX_TX_GAS
             ));
         }
 
@@ -345,7 +352,7 @@ impl Node {
                 Err(e) => tracing::error!("Genesis stake error: {:?}", e),
             }
             
-            let _ = state.commit();
+            state.commit();
         }
 
         Ok(())

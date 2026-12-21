@@ -111,6 +111,7 @@ impl Transaction {
     }
 
     /// Create a new **unsigned** contract-call transaction.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_call(
         chain_id: u64,
         nonce: u64,
@@ -137,6 +138,7 @@ impl Transaction {
     }
 
     /// Create a new **unsigned** stake transaction.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_stake(
         chain_id: u64,
         nonce: u64,
@@ -294,6 +296,23 @@ impl Transaction {
 mod tests {
     use super::*;
     use crate::crypto::KeyPair;
+
+    /// The SDK hard-codes both numberings; changing either breaks clients.
+    #[test]
+    fn test_kind_encodings_are_stable() {
+        let dummy = Transaction::new_transfer(1, 0, [0; 32], [0; 32], 0, 0, 0);
+        for (kind, bincode_index, signing_id) in [
+            (TransactionKind::Transfer, 0u32, 0u8),
+            (TransactionKind::ContractCall, 1, 2),
+            (TransactionKind::ContractDeploy, 2, 1),
+            (TransactionKind::Stake, 3, 3),
+            (TransactionKind::Unstake, 4, 4),
+        ] {
+            assert_eq!(bincode::serialize(&kind).unwrap(), bincode_index.to_le_bytes());
+            let tx = Transaction { kind, ..dummy.clone() };
+            assert_eq!(tx.kind_id(), signing_id);
+        }
+    }
 
     #[test]
     fn test_transfer_sign_verify() {

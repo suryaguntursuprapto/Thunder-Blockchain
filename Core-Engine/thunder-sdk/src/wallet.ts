@@ -94,12 +94,13 @@ export class Wallet {
      * Sign a transaction object, populating its hybrid signature and public_key fields.
      */
     signTransaction(tx: Transaction): Transaction {
+        // `from` is part of the signed bytes, so set it before hashing.
+        tx.from = this.address;
         const serialized = tx.serializeForSignature();
         const txHash = sha3_256(serialized);
 
         tx.signature = this.sign(txHash);
         tx.public_key = this.publicKey;
-        tx.from = this.address;
 
         return tx;
     }

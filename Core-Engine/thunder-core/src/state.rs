@@ -19,6 +19,10 @@ pub use thunder_vm::map_storage_key;
 /// Lowest gas price a transaction may offer.
 pub const MIN_GAS_PRICE: u64 = 1;
 
+/// Highest gas limit of a single transaction. Execution holds the node's state
+/// lock, so an unlimited budget would let one transaction stall the node.
+pub const MAX_TX_GAS: u64 = 30_000_000;
+
 // ── Block context & receipts ───────────────────────────────────────────────
 
 /// Block-level values every node must agree on while executing a block.
@@ -180,6 +184,9 @@ impl WorldState {
     /// Bind `address`'s 64-bit VM id to it. Fails if the id already belongs
     /// to a different address, so contracts can trust `caller()` and
     /// `transfer()` targets to name exactly one account.
+    ///
+    /// Only call this for addresses whose owner is proven: transaction senders
+    /// (by signature) and deployed contracts (address is a hash).
     pub fn register_id(&mut self, address: &Address) -> Result<(), StateError> {
         let id = thunder_vm::address_id(address);
         match self.lookup_id(id) {
@@ -239,6 +246,12 @@ impl WorldState {
                 provided: tx.gas_limit,
             });
         }
+        if tx.gas_limit > MAX_TX_GAS {
+            return Err(StateError::InvalidTransaction(format!(
+                "gas limit {} exceeds the maximum {}",
+                tx.gas_limit, MAX_TX_GAS
+            )));
+        }
         if tx.gas_price < MIN_GAS_PRICE {
             return Err(StateError::InvalidTransaction(format!(
                 "gas price must be at least {}",
@@ -289,7 +302,12 @@ impl WorldState {
         let system_contracts_before = self.system_contracts.clone();
         self.journal = Some(HashMap::new());
         self.id_journal = Some(Vec::new());
-        let outcome = self.execute(tx, block, exec_gas_limit);
+        // A bug that panics during execution becomes a failed transaction (and
+        // is rolled back) instead of poisoning the state lock.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.execute(tx, block, exec_gas_limit)
+        }))
+        .unwrap_or_else(|_| Err(ExecFailure::new(exec_gas_limit, "internal execution error")));
         let journal = self.journal.take().unwrap_or_default();
         let id_journal = self.id_journal.take().unwrap_or_default();
 
@@ -343,8 +361,9 @@ impl WorldState {
         match tx.kind {
             TransactionKind::SystemReward => Err(ExecFailure::new(0, "SystemReward is not executable")),
             TransactionKind::Transfer => {
-                self.register_id(&tx.to)
-                    .map_err(|e| ExecFailure::new(0, e.to_string()))?;
+                // Do NOT register `tx.to`: it is unproven, attacker-chosen bytes.
+                // Registering it would let anyone squat another account's id
+                // by sending to a forged address with the same first 8 bytes.
                 self.move_value(&tx.from, &tx.to, tx.value)?;
                 Ok(0)
             }
@@ -880,6 +899,33 @@ mod tests {
         tx.sign(&sender);
         assert!(state.apply_transaction(&tx, &BLOCK).is_err());
         assert_eq!(state.get_account(&sender.address()).nonce, 0);
+    }
+
+    #[test]
+    fn test_transfer_to_forged_address_cannot_squat_an_id() {
+        let mut state = temp_state();
+        let attacker = funded(&mut state, 1_000_000);
+        let victim = funded(&mut state, 1_000_000);
+
+        let mut forged = victim.address();
+        forged[31] ^= 0xff;
+        let mut squat = Transaction::new_transfer(1, 0, attacker.address(), forged, 0, 21_000, 1);
+        squat.sign(&attacker);
+        assert!(state.apply_transaction(&squat, &BLOCK).unwrap().success);
+
+        // The victim can still use their account.
+        let mut tx = Transaction::new_transfer(1, 0, victim.address(), [9u8; 32], 1, 21_000, 1);
+        tx.sign(&victim);
+        assert!(state.apply_transaction(&tx, &BLOCK).unwrap().success);
+    }
+
+    #[test]
+    fn test_gas_limit_is_capped() {
+        let mut state = temp_state();
+        let sender = funded(&mut state, u64::MAX / 2);
+        let mut tx = Transaction::new_transfer(1, 0, sender.address(), [9u8; 32], 1, MAX_TX_GAS + 1, 1);
+        tx.sign(&sender);
+        assert!(state.apply_transaction(&tx, &BLOCK).is_err());
     }
 
     #[test]

@@ -3,21 +3,22 @@ package main
 import (
 	"bytes"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/cors"
+	"github.com/gofiber/fiber/v2/middleware/limiter"
+	"github.com/gofiber/fiber/v2/middleware/recover"
 	"github.com/joho/godotenv"
 	_ "github.com/lib/pq"
 )
@@ -53,7 +54,8 @@ func fetchRpc(method string, params interface{}) (map[string]interface{}, error)
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Post(rpcURL, "application/json", bytes.NewBuffer(b))
 	if err != nil {
-		return nil, err
+		log.Printf("rpc %s: %v", method, err) // keep internals out of responses
+		return nil, errors.New("the node is unavailable")
 	}
 	defer resp.Body.Close()
 
@@ -81,159 +83,55 @@ func fetchRpc(method string, params interface{}) (map[string]interface{}, error)
 	return nil, fmt.Errorf("rpc error or empty result")
 }
 
-// repoRoot is where the CLI is run from (matches the cmd.Dir values below).
-const repoRoot = "/Applications/XAMPP/xamppfiles/htdocs/Thunder-Network"
-
-// contractRoots are the only directories /api/tx/deploy may read from.
-var contractRoots = []string{
-	filepath.Join(repoRoot, "Core-Engine", "contracts"),
-	filepath.Join(repoRoot, "examples"),
+// envOr returns the environment variable, or def when it is unset or empty.
+func envOr(name, def string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return def
 }
 
-// resolveContractPath turns a client-supplied contract path into an absolute
-// path inside contractRoots, so the deploy endpoint cannot be used to read
-// arbitrary files on the server (e.g. "../../.env" or "/etc/passwd").
-func resolveContractPath(file string) (string, error) {
-	ext := strings.ToLower(filepath.Ext(file))
-	if ext != ".ths" && ext != ".thunder" {
-		return "", fmt.Errorf("contract file must end in .ths or .thunder")
-	}
-	candidate := file
-	if !filepath.IsAbs(candidate) {
-		candidate = filepath.Join(repoRoot, "Core-Engine", candidate)
-	}
-	resolved, err := filepath.EvalSymlinks(filepath.Clean(candidate))
-	if err != nil {
-		return "", fmt.Errorf("contract file not found")
-	}
-	for _, root := range contractRoots {
-		realRoot, err := filepath.EvalSymlinks(root)
-		if err != nil {
-			continue
-		}
-		if strings.HasPrefix(resolved, realRoot+string(filepath.Separator)) {
-			return resolved, nil
-		}
-	}
-	return "", fmt.Errorf("contract file must be inside Core-Engine/contracts or examples")
-}
-
-func main() {
-	// Load .env if exists
-	_ = godotenv.Load("../../.env") // Since main.go runs in backend folder, .env is in root
-
-	// Initialize PostgreSQL
-	dbUser := os.Getenv("DB_USER")
-	if dbUser == "" { dbUser = "thunder" }
-	dbPassword := os.Getenv("DB_PASSWORD")
-	dbName := os.Getenv("DB_NAME")
-	if dbName == "" { dbName = "thunder_db" }
-
-	connStr := fmt.Sprintf("user=%s password=%s dbname=%s host=127.0.0.1 port=5432 sslmode=disable", dbUser, dbPassword, dbName)
-	var err error
-	db, err = sql.Open("postgres", connStr)
-	if err != nil {
-		fmt.Printf("❌ Failed to connect to PostgreSQL: %v\n", err)
-	} else {
-		// Wait for postgres to be ready (rudimentary check)
-		for i := 0; i < 5; i++ {
-			if err = db.Ping(); err == nil {
-				break
-			}
-			time.Sleep(2 * time.Second)
-		}
-		
-		if err == nil {
-			_, err = db.Exec(`
-				CREATE TABLE IF NOT EXISTS verified_contracts (
-					address VARCHAR(64) PRIMARY KEY,
-					source_code TEXT NOT NULL,
-					verified_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-				);
-			`)
-			if err != nil {
-				fmt.Printf("❌ Failed to create table: %v\n", err)
-			} else {
-				fmt.Println("✅ PostgreSQL Database Initialized")
-			}
-		}
-	}
-
+// newServer builds the API. It is read-only apart from the faucet and contract
+// verification, and must never accept private keys or seed phrases: wallets
+// sign locally and submit the signed bytes to the node.
+func newServer(corsOrigins string) *fiber.App {
 	app := fiber.New(fiber.Config{
 		DisableStartupMessage: true,
+		BodyLimit:             1024 * 1024,
+		ReadTimeout:           15 * time.Second,
+		ErrorHandler: func(c *fiber.Ctx, err error) error {
+			var fe *fiber.Error
+			if errors.As(err, &fe) {
+				return c.Status(fe.Code).JSON(fiber.Map{"error": fe.Message})
+			}
+			log.Printf("%s %s: %v", c.Method(), c.Path(), err)
+			return c.Status(500).JSON(fiber.Map{"error": "Internal server error"})
+		},
 	})
 
+	app.Use(recover.New())
 	app.Use(cors.New(cors.Config{
-		AllowOrigins: "*",
+		AllowOrigins: corsOrigins,
 		AllowHeaders: "Origin, Content-Type, Accept",
 	}))
+	// Per client IP. The explorer polls several endpoints, hence the headroom.
+	app.Use(rateLimit(300))
 
-	// Auto-verify system contracts on startup
-	go func() {
-		fmt.Println("⏳ Starting auto-verification routine in 3 seconds...")
-		// Wait a bit for the RPC node to be ready
-		time.Sleep(3 * time.Second)
-		fmt.Println("⏳ Fetching System Contracts from RPC...")
-		res, err := fetchRpc("thunder_getSystemInfo", map[string]interface{}{})
-		if err != nil {
-			fmt.Printf("❌ Auto-verify fetchRpc error: %v\n", err)
-			return
-		}
-		if res == nil {
-			fmt.Println("❌ Auto-verify fetchRpc returned nil response")
-			return
-		}
-		
-		systemContracts, ok := res["system_contracts"].(map[string]interface{})
-		if !ok {
-			fmt.Println("❌ Auto-verify system_contracts not found or invalid format")
-			return
-		}
-		
-		fmt.Printf("✅ Found %d system contracts. Verifying...\n", len(systemContracts))
-		
-		for name, addrObj := range systemContracts {
-						addr, ok := addrObj.(string)
-						if !ok {
-							continue
-						}
-						// Dynamically search for the contract source in Core-Engine
-						var sourcePath string
-						rootDir := "../../../Core-Engine/contracts"
-						filepath.Walk(rootDir, func(path string, info os.FileInfo, err error) error {
-							if err == nil && !info.IsDir() && info.Name() == name+".ths" {
-								sourcePath = path
-							}
-							return nil
-						})
+	registerRoutes(app)
+	return app
+}
 
-						if sourcePath != "" {
-							sourceBytes, err := os.ReadFile(sourcePath)
-							if err == nil {
-								if db != nil {
-									_, err = db.Exec(`
-										INSERT INTO verified_contracts (address, source_code)
-										VALUES ($1, $2)
-										ON CONFLICT (address) DO UPDATE SET source_code = EXCLUDED.source_code
-									`, addr, string(sourceBytes))
-									if err == nil {
-										fmt.Printf("✅ Automatically verified System Contract: %s at %s (Saved to DB)\n", name, addr)
-									} else {
-										fmt.Printf("❌ Failed to insert into DB: %v\n", err)
-									}
-								} else {
-									fmt.Println("⚠️ DB not available, skipping save.")
-								}
-							} else {
-								fmt.Printf("❌ Failed to read %s: %v\n", name, err)
-							}
-						} else {
-							fmt.Printf("⚠️ Source for System Contract %s not found in %s\n", name, rootDir)
-						}
-					}
-	}()
+func rateLimit(perMinute int) fiber.Handler {
+	return limiter.New(limiter.Config{
+		Max:        perMinute,
+		Expiration: time.Minute,
+		LimitReached: func(c *fiber.Ctx) error {
+			return fiber.NewError(fiber.StatusTooManyRequests, "Too many requests, try again in a minute")
+		},
+	})
+}
 
-	// Serve the genesis file as an endpoint
+func registerRoutes(app *fiber.App) {
 	// /api/stats
 	app.Get("/api/stats", func(c *fiber.Ctx) error {
 		var wg sync.WaitGroup
@@ -288,6 +186,8 @@ func main() {
 		if err != nil {
 			maxBlocks = 10
 		}
+		// Every block costs a call to the node.
+		maxBlocks = min(max(maxBlocks, 1), 50)
 
 		limit := currentHeight - maxBlocks
 		if limit < 0 {
@@ -420,7 +320,7 @@ func main() {
 	})
 
 	// /api/contract/verify
-	app.Post("/api/contract/verify", func(c *fiber.Ctx) error {
+	app.Post("/api/contract/verify", rateLimit(10), func(c *fiber.Ctx) error {
 		type VerifyReq struct {
 			Address    string `json:"address"`
 			SourceCode string `json:"sourceCode"`
@@ -434,11 +334,11 @@ func main() {
 			"address": req.Address,
 			"source":  req.SourceCode,
 		})
-		
+
 		if err != nil || res == nil {
 			return c.Status(500).JSON(fiber.Map{"error": "Verification RPC failed"})
 		}
-		
+
 		if verified, ok := res["verified"].(bool); ok && verified {
 			// Save the source code to DB
 			if db != nil {
@@ -453,7 +353,7 @@ func main() {
 			}
 			return c.JSON(fiber.Map{"verified": true})
 		}
-		
+
 		return c.Status(400).JSON(fiber.Map{"error": "Source code does not match deployed bytecode", "verified": false})
 	})
 
@@ -461,7 +361,7 @@ func main() {
 	app.Get("/api/contract/source/:address", func(c *fiber.Ctx) error {
 		address := c.Params("address")
 		var sourceCode string
-		
+
 		if db != nil {
 			err := db.QueryRow("SELECT source_code FROM verified_contracts WHERE address = $1", address).Scan(&sourceCode)
 			if err != nil {
@@ -470,205 +370,15 @@ func main() {
 		} else {
 			return c.Status(500).JSON(fiber.Map{"error": "Database not initialized"})
 		}
-		
+
 		return c.JSON(fiber.Map{
 			"address":    address,
 			"sourceCode": sourceCode,
 		})
 	})
 
-	// /api/tx/send
-	app.Post("/api/tx/send", func(c *fiber.Ctx) error {
-		type SendReq struct {
-			To         string `json:"to"`
-			Amount     string `json:"amount"`
-			PrivateKey string `json:"private_key"`
-		}
-		var req SendReq
-		if err := c.BodyParser(&req); err != nil {
-			return c.Status(400).JSON(fiber.Map{"error": "Invalid request body"})
-		}
-
-		cmd := exec.Command("cargo", "run", "--bin", "thunder-cli", "--", "tx", "send", "--to="+req.To, "--amount="+req.Amount)
-		cmd.Dir = "/Applications/XAMPP/xamppfiles/htdocs/Thunder-Network"
-		cmd.Stdin = bytes.NewBufferString(req.PrivateKey + "\n")
-		
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			return c.Status(500).JSON(fiber.Map{"error": "Failed to execute tx send", "details": string(output)})
-		}
-
-		outStr := string(output)
-		if strings.Contains(outStr, "❌") || strings.Contains(outStr, "Error") || strings.Contains(outStr, "error") {
-			return c.Status(400).JSON(fiber.Map{"error": outStr})
-		}
-
-		return c.JSON(fiber.Map{
-			"success": true,
-			"output":  outStr,
-		})
-	})
-
-	// /api/tx/stake
-	app.Post("/api/tx/stake", func(c *fiber.Ctx) error {
-		type StakeReq struct {
-			Amount     string `json:"amount"`
-			Duration   int    `json:"duration"`
-			PrivateKey string `json:"private_key"`
-		}
-		var req StakeReq
-		if err := c.BodyParser(&req); err != nil {
-			return c.Status(400).JSON(fiber.Map{"error": "Invalid request body"})
-		}
-		
-		pkHex := req.PrivateKey
-		pkHex = strings.TrimPrefix(pkHex, "0x")
-
-		seed, err := hex.DecodeString(pkHex)
-		if err != nil || len(seed) != 32 {
-			return c.Status(400).JSON(fiber.Map{"error": "Invalid private key format"})
-		}
-		
-		cmd := exec.Command("cargo", "run", "--bin", "thunder-cli", "--", "tx", "stake", "--amount="+req.Amount, "--duration="+strconv.Itoa(req.Duration))
-		cmd.Dir = "/Applications/XAMPP/xamppfiles/htdocs/Thunder-Network"
-		cmd.Stdin = bytes.NewBufferString(pkHex + "\n")
-		
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			return c.Status(500).JSON(fiber.Map{"error": "Failed to execute tx stake", "details": string(output)})
-		}
-
-		outStr := string(output)
-		if strings.Contains(outStr, "❌") || strings.Contains(outStr, "Error") || strings.Contains(outStr, "error") {
-			return c.Status(400).JSON(fiber.Map{"error": outStr})
-		}
-
-		return c.JSON(fiber.Map{
-			"success": true,
-			"output":  outStr,
-		})
-	})
-
-	// /api/tx/unstake
-	app.Post("/api/tx/unstake", func(c *fiber.Ctx) error {
-		type UnstakeReq struct {
-			PrivateKey string `json:"private_key"`
-		}
-		var req UnstakeReq
-		if err := c.BodyParser(&req); err != nil {
-			return c.Status(400).JSON(fiber.Map{"error": "Invalid request body"})
-		}
-		
-		pkHex := req.PrivateKey
-		pkHex = strings.TrimPrefix(pkHex, "0x")
-
-		seed, err := hex.DecodeString(pkHex)
-		if err != nil || len(seed) != 32 {
-			return c.Status(400).JSON(fiber.Map{"error": "Invalid private key format"})
-		}
-		
-		cmd := exec.Command("cargo", "run", "--bin", "thunder-cli", "--", "tx", "unstake")
-		cmd.Dir = "/Applications/XAMPP/xamppfiles/htdocs/Thunder-Network"
-		cmd.Stdin = bytes.NewBufferString(pkHex + "\n")
-		
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			return c.Status(500).JSON(fiber.Map{"error": "Failed to execute tx unstake", "details": string(output)})
-		}
-
-		outStr := string(output)
-		if strings.Contains(outStr, "❌") || strings.Contains(outStr, "Error") || strings.Contains(outStr, "error") {
-			return c.Status(400).JSON(fiber.Map{"error": outStr})
-		}
-
-		return c.JSON(fiber.Map{
-			"success": true,
-			"output":  outStr,
-		})
-	})
-
-	// /api/tx/deploy
-	app.Post("/api/tx/deploy", func(c *fiber.Ctx) error {
-		type DeployReq struct {
-			PrivateKey string `json:"private_key"`
-			File       string `json:"file"`
-		}
-		var req DeployReq
-		if err := c.BodyParser(&req); err != nil {
-			return c.Status(400).JSON(fiber.Map{"error": "Invalid request body"})
-		}
-		
-		pkHex := req.PrivateKey
-		pkHex = strings.TrimPrefix(pkHex, "0x")
-
-		contractPath, err := resolveContractPath(req.File)
-		if err != nil {
-			return c.Status(400).JSON(fiber.Map{"error": err.Error()})
-		}
-
-		cmd := exec.Command("cargo", "run", "--bin", "thunder-cli", "--", "tx", "deploy", "--file="+contractPath)
-		cmd.Dir = "/Applications/XAMPP/xamppfiles/htdocs/Thunder-Network/Core-Engine"
-		cmd.Stdin = bytes.NewBufferString(pkHex + "\n")
-		
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			return c.Status(500).JSON(fiber.Map{"error": "Failed to execute tx deploy", "details": string(output)})
-		}
-
-		outStr := string(output)
-		if strings.Contains(outStr, "❌") || strings.Contains(outStr, "Error") || strings.Contains(outStr, "error") {
-			return c.Status(400).JSON(fiber.Map{"error": outStr})
-		}
-
-		return c.JSON(fiber.Map{
-			"success": true,
-			"output":  outStr,
-		})
-	})
-
-	// /api/tx/call
-	app.Post("/api/tx/call", func(c *fiber.Ctx) error {
-		type CallReq struct {
-			PrivateKey string `json:"private_key"`
-			To         string `json:"to"`
-			Function   string `json:"function"`
-			Amount     string `json:"amount"`
-		}
-		var req CallReq
-		if err := c.BodyParser(&req); err != nil {
-			return c.Status(400).JSON(fiber.Map{"error": "Invalid request body"})
-		}
-		
-		pkHex := req.PrivateKey
-		pkHex = strings.TrimPrefix(pkHex, "0x")
-
-		amt := req.Amount
-		if amt == "" {
-			amt = "0"
-		}
-
-		cmd := exec.Command("cargo", "run", "--bin", "thunder-cli", "--", "tx", "call", "--to="+req.To, "--function="+req.Function, "--amount="+amt)
-		cmd.Dir = "/Applications/XAMPP/xamppfiles/htdocs/Thunder-Network/Core-Engine"
-		cmd.Stdin = bytes.NewBufferString(pkHex + "\n")
-		
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			return c.Status(500).JSON(fiber.Map{"error": "Failed to execute tx call", "details": string(output)})
-		}
-
-		outStr := string(output)
-		if strings.Contains(outStr, "❌") || strings.Contains(outStr, "Error") || strings.Contains(outStr, "error") {
-			return c.Status(400).JSON(fiber.Map{"error": outStr})
-		}
-
-		return c.JSON(fiber.Map{
-			"success": true,
-			"output":  outStr,
-		})
-	})
-
 	// /api/faucet
-	app.Post("/api/faucet", func(c *fiber.Ctx) error {
+	app.Post("/api/faucet", rateLimit(5), func(c *fiber.Ctx) error {
 		type FaucetReq struct {
 			Address string  `json:"address"`
 			Amount  float64 `json:"amount"`
@@ -700,74 +410,125 @@ func main() {
 		return c.JSON(res)
 	})
 
-	// /api/wallet/derive-address
-	app.Post("/api/wallet/derive-address", func(c *fiber.Ctx) error {
-		type DeriveReq struct {
-			Seed  string `json:"seed"`
-			Index int    `json:"index"`
-		}
-		var req DeriveReq
-		if err := c.BodyParser(&req); err != nil {
-			return c.Status(400).JSON(fiber.Map{"error": "Invalid request body"})
-		}
-		
-		cmd := exec.Command("cargo", "run", "--bin", "thunder-cli", "--", "wallet", "derive-address", "--seed="+req.Seed, "--index="+strconv.Itoa(req.Index))
-		cmd.Dir = "/Applications/XAMPP/xamppfiles/htdocs/Thunder-Network"
-		
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			return c.Status(500).JSON(fiber.Map{"error": "Failed to derive address", "details": string(output)})
-		}
-		
-		outStr := strings.TrimSpace(string(output))
-		lines := strings.Split(outStr, "\n")
-		var jsonLine string
-		for _, line := range lines {
-			if strings.HasPrefix(strings.TrimSpace(line), "{") {
-				jsonLine = line
+}
+
+func main() {
+	// Load .env if exists
+	_ = godotenv.Load("../../../.env") // run from this folder; .env is in the repository root
+
+	// Initialize PostgreSQL
+	dbUser := os.Getenv("DB_USER")
+	if dbUser == "" {
+		dbUser = "thunder"
+	}
+	dbPassword := os.Getenv("DB_PASSWORD")
+	dbName := os.Getenv("DB_NAME")
+	if dbName == "" {
+		dbName = "thunder_db"
+	}
+
+	connStr := fmt.Sprintf("user=%s password=%s dbname=%s host=127.0.0.1 port=5432 sslmode=disable", dbUser, dbPassword, dbName)
+	var err error
+	db, err = sql.Open("postgres", connStr)
+	if err != nil {
+		fmt.Printf("❌ Failed to connect to PostgreSQL: %v\n", err)
+	} else {
+		// Wait for postgres to be ready (rudimentary check)
+		for i := 0; i < 5; i++ {
+			if err = db.Ping(); err == nil {
 				break
 			}
+			time.Sleep(2 * time.Second)
 		}
-		
-		var result map[string]interface{}
-		if err := json.Unmarshal([]byte(jsonLine), &result); err != nil {
-			return c.Status(500).JSON(fiber.Map{"error": "Failed to parse derive output", "details": outStr})
-		}
-		
-		return c.JSON(result)
-	})
 
-	// /api/wallet/generate-seed
-	app.Post("/api/wallet/generate-seed", func(c *fiber.Ctx) error {
-		cmd := exec.Command("cargo", "run", "--bin", "thunder-cli", "--", "wallet", "generate-seed")
-		cmd.Dir = "/Applications/XAMPP/xamppfiles/htdocs/Thunder-Network"
-		
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			return c.Status(500).JSON(fiber.Map{"error": "Failed to generate seed", "details": string(output)})
-		}
-		
-		outStr := strings.TrimSpace(string(output))
-		// find the json output
-		lines := strings.Split(outStr, "\n")
-		var jsonLine string
-		for _, line := range lines {
-			if strings.HasPrefix(strings.TrimSpace(line), "{") {
-				jsonLine = line
-				break
+		if err == nil {
+			_, err = db.Exec(`
+				CREATE TABLE IF NOT EXISTS verified_contracts (
+					address VARCHAR(66) PRIMARY KEY,
+					source_code TEXT NOT NULL,
+					verified_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+				);
+				-- 0x + 64 hex characters; older tables were 2 too short.
+				ALTER TABLE verified_contracts ALTER COLUMN address TYPE VARCHAR(66);
+			`)
+			if err != nil {
+				fmt.Printf("❌ Failed to create table: %v\n", err)
+			} else {
+				fmt.Println("✅ PostgreSQL Database Initialized")
 			}
 		}
-		
-		var result map[string]interface{}
-		if err := json.Unmarshal([]byte(jsonLine), &result); err != nil {
-			return c.Status(500).JSON(fiber.Map{"error": "Failed to parse seed output", "details": outStr})
-		}
-		
-		return c.JSON(result)
-	})
+	}
 
-	fmt.Println("🚀 Golang Fiber API Server listening on port 5050")
-	if err := app.Listen(":5050"); err != nil {
+	// Auto-verify system contracts on startup
+	go func() {
+		fmt.Println("⏳ Starting auto-verification routine in 3 seconds...")
+		// Wait a bit for the RPC node to be ready
+		time.Sleep(3 * time.Second)
+		fmt.Println("⏳ Fetching System Contracts from RPC...")
+		res, err := fetchRpc("thunder_getSystemInfo", map[string]interface{}{})
+		if err != nil {
+			fmt.Printf("❌ Auto-verify fetchRpc error: %v\n", err)
+			return
+		}
+		if res == nil {
+			fmt.Println("❌ Auto-verify fetchRpc returned nil response")
+			return
+		}
+
+		systemContracts, ok := res["system_contracts"].(map[string]interface{})
+		if !ok {
+			fmt.Println("❌ Auto-verify system_contracts not found or invalid format")
+			return
+		}
+
+		fmt.Printf("✅ Found %d system contracts. Verifying...\n", len(systemContracts))
+
+		for name, addrObj := range systemContracts {
+			addr, ok := addrObj.(string)
+			if !ok {
+				continue
+			}
+			// Dynamically search for the contract source in Core-Engine
+			var sourcePath string
+			rootDir := "../../../Core-Engine/contracts"
+			filepath.Walk(rootDir, func(path string, info os.FileInfo, err error) error {
+				if err == nil && !info.IsDir() && info.Name() == name+".ths" {
+					sourcePath = path
+				}
+				return nil
+			})
+
+			if sourcePath != "" {
+				sourceBytes, err := os.ReadFile(sourcePath)
+				if err == nil {
+					if db != nil {
+						_, err = db.Exec(`
+										INSERT INTO verified_contracts (address, source_code)
+										VALUES ($1, $2)
+										ON CONFLICT (address) DO UPDATE SET source_code = EXCLUDED.source_code
+									`, addr, string(sourceBytes))
+						if err == nil {
+							fmt.Printf("✅ Automatically verified System Contract: %s at %s (Saved to DB)\n", name, addr)
+						} else {
+							fmt.Printf("❌ Failed to insert into DB: %v\n", err)
+						}
+					} else {
+						fmt.Println("⚠️ DB not available, skipping save.")
+					}
+				} else {
+					fmt.Printf("❌ Failed to read %s: %v\n", name, err)
+				}
+			} else {
+				fmt.Printf("⚠️ Source for System Contract %s not found in %s\n", name, rootDir)
+			}
+		}
+	}()
+
+	app := newServer(envOr("THUNDER_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"))
+	// Local only by default; put a TLS reverse proxy in front to publish it.
+	addr := envOr("THUNDER_API_ADDR", "127.0.0.1:5050")
+	fmt.Printf("🚀 Golang Fiber API Server listening on %s\n", addr)
+	if err := app.Listen(addr); err != nil {
 		fmt.Printf("Startup error: %v\n", err)
 	}
 }

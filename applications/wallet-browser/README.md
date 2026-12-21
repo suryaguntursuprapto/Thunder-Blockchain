@@ -1,50 +1,50 @@
-# React + TypeScript + Vite
+# Thunder Wallet (browser extension)
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+Self-custody wallet for the Thunder Network. Keys are created, encrypted and
+used for signing on this device; no key or seed phrase is sent to any server.
 
-Currently, two official plugins are available:
+## Build
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react/README.md) uses [Babel](https://babeljs.io/) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
+The wallet compiles its signing code from `Core-Engine/thunder-sdk`, so install
+both:
 
-## Expanding the ESLint configuration
-
-If you are developing a production application, we recommend updating the configuration to enable type aware lint rules:
-
-- Configure the top-level `parserOptions` property like this:
-
-```js
-export default tseslint.config({
-  languageOptions: {
-    // other options...
-    parserOptions: {
-      project: ['./tsconfig.node.json', './tsconfig.app.json'],
-      tsconfigRootDir: import.meta.dirname,
-    },
-  },
-})
+```sh
+(cd ../../Core-Engine/thunder-sdk && npm install)
+npm install
+npm run build
 ```
 
-- Replace `tseslint.configs.recommended` to `tseslint.configs.recommendedTypeChecked` or `tseslint.configs.strictTypeChecked`
-- Optionally add `...tseslint.configs.stylisticTypeChecked`
-- Install [eslint-plugin-react](https://github.com/jsx-eslint/eslint-plugin-react) and update the config:
+Then open `chrome://extensions`, turn on Developer mode, choose "Load unpacked"
+and select `dist/`. Chrome 111 or newer is required.
 
-```js
-// eslint.config.js
-import react from 'eslint-plugin-react'
+## Tests
 
-export default tseslint.config({
-  // Set the react version
-  settings: { react: { version: '18.3' } },
-  plugins: {
-    // Add the react plugin
-    react,
-  },
-  rules: {
-    // other rules...
-    // Enable its recommended rules
-    ...react.configs.recommended.rules,
-    ...react.configs['jsx-runtime'].rules,
-  },
-})
+```sh
+npm test
+# Also run against a live node on 127.0.0.1:8080, with a funded key:
+THUNDER_E2E_SECRET=<hex key> npm test
 ```
+
+## Security model
+
+- The vault is encrypted with AES-256-GCM. Its key is derived from the password
+  with scrypt (N=2^17, r=8, p=1). There is no password recovery, only the seed phrase.
+- While unlocked, the vault key is kept in `chrome.storage.session` (memory
+  only). It is wiped by the lock button or after 15 idle minutes.
+- Keys that older versions stored unencrypted are moved into the vault, checked,
+  and then erased the first time a password is set.
+- The chain id is fixed in `src/lib/chain.ts`, not taken from the node.
+
+## For websites
+
+`window.thunder.request({ method, params })` supports:
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `thunder_requestAccounts` | none | `[address]` after the user connects the site |
+| `thunder_accounts` | none | `[address]`, or `[]` if not connected or locked |
+| `thunder_sendTransaction` | `{ to, value, function? }` | transaction hash |
+
+`value` is a decimal string in nano-THDR (1 THDR = 10^9). `function` names a
+contract function to call. The user approves every transaction in a separate
+window, and each site can have one request waiting at a time.

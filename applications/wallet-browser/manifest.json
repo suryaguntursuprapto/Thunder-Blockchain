@@ -1,8 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Thunder Wallet",
-  "version": "1.0.0",
-  "description": "Multi-chain Web3 Wallet built for the Thunder Network.",
+  "version": "1.1.0",
+  "description": "Self-custody wallet for the Thunder Network.",
+  "minimum_chrome_version": "111",
   "action": {
     "default_popup": "index.html"
   },
@@ -12,16 +13,17 @@
   },
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
-      "js": ["assets/content.js"]
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["assets/content.js"],
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["assets/inject.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
     }
   ],
-  "permissions": ["storage", "activeTab", "scripting"],
-  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
-  "web_accessible_resources": [
-    {
-      "resources": ["assets/inject.js"],
-      "matches": ["<all_urls>"]
-    }
-  ]
+  "permissions": ["storage", "alarms"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"]
 }
