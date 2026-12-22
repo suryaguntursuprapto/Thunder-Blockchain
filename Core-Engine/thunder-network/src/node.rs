@@ -111,6 +111,9 @@ pub struct Node {
     executed_round: u64,
     /// Number of events of this epoch in the database.
     stored_events: u64,
+    /// Where each event of this epoch is in the database, so decided events
+    /// need not stay in memory to be sent to peers.
+    event_index: HashMap<Hash, u64>,
     /// Events were added since consensus last ran.
     has_new_events: bool,
     /// Committee of the last epoch, whose block signatures may still arrive.
@@ -165,11 +168,14 @@ impl Node {
         consensus.set_previous_committee(meta.previous_committee.clone());
         let events = state.storage().scan_prefix(&event_prefix(meta.epoch));
         let stored_events = events.len() as u64;
-        for (_, bytes) in events {
-            bincode::deserialize::<Event>(&bytes)
-                .ok()
-                .and_then(|event| consensus.add_event(event).ok())
-                .ok_or(NodeError::CorruptState)?;
+        let mut event_index = HashMap::new();
+        for (seq, (_, bytes)) in events.into_iter().enumerate() {
+            let event =
+                bincode::deserialize::<Event>(&bytes).map_err(|_| NodeError::CorruptState)?;
+            event_index.insert(event.hash, seq as u64);
+            consensus
+                .add_event(event)
+                .map_err(|_| NodeError::CorruptState)?;
         }
 
         Ok(Self {
@@ -186,6 +192,7 @@ impl Node {
             locked_stake: meta.locked_stake,
             executed_round: meta.executed_round,
             stored_events,
+            event_index,
             has_new_events: true,
             previous_committee: meta.previous_committee,
             early_signatures: BTreeMap::new(),
@@ -502,8 +509,8 @@ impl Node {
     /// writes reach the disk in order, so our event never outlives its parents.
     fn store_event(&mut self, event: &Event, own: bool) {
         self.has_new_events = true;
-        let mut key = event_prefix(event.epoch);
-        key.extend_from_slice(&self.stored_events.to_be_bytes());
+        let key = event_key(event.epoch, self.stored_events);
+        self.event_index.insert(event.hash, self.stored_events);
         self.stored_events += 1;
         let state = self.state.read().unwrap();
         if own {
@@ -511,6 +518,27 @@ impl Node {
         } else {
             state.storage().put(&key, &encode(event));
         }
+    }
+
+    /// The full events of this epoch not in the past of `known`, oldest first,
+    /// up to about `max_bytes`: what a peer that has `known` is missing.
+    pub fn events_after(&self, known: &[Hash], max_bytes: usize) -> Vec<Event> {
+        let hashes = self.consensus.dag.events_after(known, max_bytes);
+        let state = self.state.read().unwrap();
+        hashes
+            .iter()
+            .filter_map(|hash| {
+                let entry = self.consensus.dag.get(hash)?;
+                if !entry.released {
+                    return Some(entry.event.clone());
+                }
+                let seq = self.event_index.get(hash)?;
+                let bytes = state
+                    .storage()
+                    .get(&event_key(self.consensus.epoch, *seq))?;
+                bincode::deserialize(&bytes).ok()
+            })
+            .collect()
     }
 
     /// Turn every newly decided round into a block. Returns the new blocks.
@@ -542,6 +570,8 @@ impl Node {
                 self.state.read().unwrap().storage().write_batch(&[meta]);
             }
         }
+        // Decided events are on disk; their transactions are in blocks now.
+        self.consensus.release_decided_payloads();
         self.revalidate_mempool();
         blocks
     }
@@ -840,6 +870,7 @@ impl Node {
                 .retain(|_, p| p.epoch() + 1 >= current);
             self.executed_round = 0;
             self.stored_events = 0;
+            self.event_index.clear();
         }
         let tombstoned = &self.tombstoned;
         self.pending_evidence
@@ -1014,6 +1045,10 @@ fn load_block(storage: &thunder_core::storage::Storage, height: u64) -> Option<B
 
 fn event_prefix(epoch: u64) -> Vec<u8> {
     [b"event:".as_slice(), &epoch.to_be_bytes(), b":"].concat()
+}
+
+fn event_key(epoch: u64, seq: u64) -> Vec<u8> {
+    [event_prefix(epoch).as_slice(), &seq.to_be_bytes()].concat()
 }
 
 /// Mint a block reward and record it in StakingPool's public counters.
@@ -1426,11 +1461,9 @@ mod tests {
                 let from = (to + 1) % self.nodes.len();
                 if self.nodes[from].consensus.epoch == self.nodes[to].consensus.epoch {
                     let missing: Vec<Event> = self.nodes[from]
-                        .consensus
-                        .dag
-                        .events()
-                        .filter(|e| self.nodes[to].consensus.dag.get(&e.event.hash).is_none())
-                        .map(|e| e.event.clone())
+                        .events_after(&[], usize::MAX)
+                        .into_iter()
+                        .filter(|e| self.nodes[to].consensus.dag.get(&e.hash).is_none())
                         .collect();
                     for event in missing {
                         self.nodes[to].add_event(event).unwrap();
@@ -1740,6 +1773,107 @@ mod tests {
             .max()
             .unwrap();
         assert!(most <= budget && most > budget / 2, "{most} of {budget}");
+    }
+
+    #[test]
+    fn test_decided_events_leave_memory_but_still_sync() {
+        let mut net = Network::new(3);
+        let sender = net.keys[0].clone();
+        for nonce in 0..3 {
+            let mut tx = Transaction::new_call(
+                DEFAULT_CHAIN_ID,
+                nonce,
+                sender.address(),
+                [9; 32],
+                0,
+                vec![b'x'; 50_000],
+                100_000,
+                1,
+            );
+            tx.sign(&sender);
+            net.nodes[0].add_transaction(tx).unwrap();
+        }
+        for _ in 0..12 {
+            net.step();
+        }
+        let node = &net.nodes[0];
+        assert_eq!(
+            node.state
+                .read()
+                .unwrap()
+                .get_account(&sender.address())
+                .nonce,
+            3
+        );
+        let released: Vec<Hash> = node
+            .consensus
+            .dag
+            .events()
+            .filter(|e| e.released)
+            .map(|e| e.event.hash)
+            .collect();
+        assert!(!released.is_empty());
+        let in_memory: usize = node
+            .consensus
+            .dag
+            .events()
+            .map(|e| e.event.data_bytes())
+            .sum();
+        assert!(
+            in_memory < 50_000,
+            "{in_memory} bytes of payload still held"
+        );
+
+        // A newcomer gets every event in full, from disk where needed, and
+        // accepts them: their hashes still match what was signed.
+        let check = |node: &Node| {
+            let mut fresh = AbftConsensus::new(
+                node.network_id(),
+                node.consensus.epoch,
+                node.consensus.committee().clone(),
+            );
+            let events = node.events_after(&[], usize::MAX);
+            assert_eq!(events.len(), node.consensus.dag.len());
+            let carried: usize = events.iter().map(|e| e.payload.len()).sum();
+            assert!(carried >= 3, "the transactions travel with the events");
+            for event in events {
+                fresh.add_event(event).unwrap();
+            }
+        };
+        check(node);
+
+        // Headers stay, so a fork can still be proven after release.
+        let entry = node_entry(&net.nodes[0], &released[0]);
+        assert_eq!(
+            entry.header.hash(&net.nodes[0].network_id()),
+            entry.event.hash
+        );
+    }
+
+    fn node_entry<'a>(node: &'a Node, hash: &Hash) -> &'a thunder_consensus::dag::DagEntry {
+        node.consensus.dag.get(hash).unwrap()
+    }
+
+    #[test]
+    fn test_released_events_are_served_after_a_restart() {
+        let dir = temp_dir();
+        let me = KeyPair::generate();
+        let genesis = test_genesis(&[&me]);
+        let mut node = open(&dir, &me, &genesis).unwrap();
+        node.add_transaction(transfer(&me, 0, [9; 32], 5)).unwrap();
+        produce_blocks(&mut node);
+        let before = node.events_after(&[], usize::MAX);
+        assert!(node.consensus.dag.events().any(|e| e.released));
+        drop(node);
+        let mut node = open(&dir, &me, &genesis).unwrap();
+        node.process_consensus();
+        let after = node.events_after(&[], usize::MAX);
+        let hashes = |events: &[Event]| events.iter().map(|e| e.hash).collect::<Vec<_>>();
+        assert_eq!(hashes(&before), hashes(&after));
+        assert_eq!(
+            before.iter().map(|e| e.payload.len()).sum::<usize>(),
+            after.iter().map(|e| e.payload.len()).sum::<usize>()
+        );
     }
 
     #[test]

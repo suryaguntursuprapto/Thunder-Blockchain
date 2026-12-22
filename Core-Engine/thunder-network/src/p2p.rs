@@ -383,7 +383,7 @@ impl P2p {
             NetworkMessage::GetEvents { epoch, known } => {
                 let node = self.read_node()?;
                 if epoch == node.consensus.epoch {
-                    let events = node.consensus.dag.events_after(&known, MAX_SYNC_BYTES);
+                    let events = node.events_after(&known, MAX_SYNC_BYTES);
                     if !events.is_empty() {
                         self.send(&from, NetworkMessage::Events(events));
                     }

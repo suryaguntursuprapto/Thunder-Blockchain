@@ -53,6 +53,8 @@ pub struct AbftConsensus {
     committee: ValidatorSet,
     /// Committee of the epoch before, to check proofs of forks made there.
     previous_committee: Option<ValidatorSet>,
+    /// Decided events whose transactions may be dropped from memory.
+    decided: Vec<Hash>,
     /// Ids of proofs already found valid, so repeats cost no signature checks.
     verified_evidence: HashSet<Hash>,
     witnesses: BTreeMap<u64, Vec<Hash>>,
@@ -70,6 +72,7 @@ impl AbftConsensus {
             committee,
             previous_committee: None,
             verified_evidence: HashSet::new(),
+            decided: Vec::new(),
             witnesses: BTreeMap::new(),
             unordered: Vec::new(),
             last_decided_round: 0,
@@ -97,13 +100,22 @@ impl AbftConsensus {
         }
     }
 
+    /// Drop the transactions and proofs of every decided event from memory.
+    /// They were returned by `process`; whoever needs the full events again
+    /// (to send them to a peer) must have stored them.
+    pub fn release_decided_payloads(&mut self) {
+        for hash in std::mem::take(&mut self.decided) {
+            self.dag.release(&hash);
+        }
+    }
+
     /// Proof of a fork by `offender` seen in this epoch's graph.
     pub fn equivocation_proof(&self, offender: &Address) -> Option<EquivocationProof> {
         let (a, b) = self.dag.forkers().get(offender)?;
         let (a, b) = (self.dag.get(a)?, self.dag.get(b)?);
         Some(EquivocationProof::new(
-            a.event.header(),
-            b.event.header(),
+            a.header.clone(),
+            b.header.clone(),
             &self.network_id,
         ))
     }
@@ -230,7 +242,8 @@ impl AbftConsensus {
         {
             return Err(EventError::TooLarge);
         }
-        if event.hash != crypto::hash_sha3_256(&event.signable_bytes(&self.network_id)) {
+        let header = event.header();
+        if event.hash != header.hash(&self.network_id) {
             return Err(EventError::WrongHash);
         }
         if !crypto::verify_signature(public_key, &event.hash, &event.signature) {
@@ -264,7 +277,7 @@ impl AbftConsensus {
         }
 
         let hash = event.hash;
-        self.dag.insert(event)?;
+        self.dag.insert_with_header(event, header)?;
         self.assign_round(&hash);
         self.unordered.push(hash);
         Ok(())
@@ -417,6 +430,7 @@ impl AbftConsensus {
             .into_iter()
             .partition(|x| famous.iter().all(|w| self.dag.is_ancestor(x, w)));
         self.unordered = rest;
+        self.decided.extend(received.iter().copied());
 
         // Ties are broken with a value nobody knows when creating the event.
         let mut sorted = famous.to_vec();

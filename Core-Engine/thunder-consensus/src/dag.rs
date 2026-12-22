@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use thunder_core::crypto::{Address, Hash};
+use thunder_core::evidence::EventHeader;
 
 use crate::types::Event;
 
@@ -27,7 +28,15 @@ enum Seen {
 /// An event plus the values every node derives identically from its past.
 #[derive(Debug, Clone)]
 pub struct DagEntry {
+    /// The event. Once its round is decided the node may drop its
+    /// transactions and proofs from memory (`released`); `header` still
+    /// proves what was signed.
     pub event: Event,
+    pub header: EventHeader,
+    pub released: bool,
+    /// `Event::data_bytes`, and the size of the whole encoded event.
+    pub data_bytes: usize,
+    pub encoded_bytes: usize,
     /// Position in the creator's own chain (0 = first).
     pub seq: u64,
     /// Longest path to a root. An ancestor's is always smaller.
@@ -64,6 +73,16 @@ impl Dag {
     /// Insert an event whose hash and signature were already verified. Its
     /// round is set afterwards with `set_round`.
     pub fn insert(&mut self, event: Event) -> Result<(), DagError> {
+        let header = event.header();
+        self.insert_with_header(event, header)
+    }
+
+    /// `insert`, with the event's header already computed.
+    pub fn insert_with_header(
+        &mut self,
+        event: Event,
+        header: EventHeader,
+    ) -> Result<(), DagError> {
         if self.entries.contains_key(&event.hash) {
             return Err(DagError::DuplicateEvent);
         }
@@ -116,6 +135,10 @@ impl Dag {
             index_in_round: 0,
             bytes_in_round: 0,
             seen,
+            header,
+            released: false,
+            data_bytes: event.data_bytes(),
+            encoded_bytes: bincode::serialized_size(&event).unwrap_or(u64::MAX) as usize,
             event,
         };
         let (hash, creator) = (entry.event.hash, entry.event.creator);
@@ -144,7 +167,7 @@ impl Dag {
         let Some(entry) = self.entries.get(hash) else {
             return;
         };
-        let own_bytes = entry.event.data_bytes();
+        let own_bytes = entry.data_bytes;
         let (index_in_round, bytes_in_round) = self
             .entries
             .get(&entry.event.self_parent)
@@ -186,7 +209,18 @@ impl Dag {
 
     /// Events that are neither in `known` nor in the past of an event in it,
     /// parents first, up to `max_bytes` (at least one if any is missing).
-    pub fn events_after(&self, known: &[Hash], max_bytes: usize) -> Vec<Event> {
+    /// Drop an event's transactions and proofs from memory.
+    pub(crate) fn release(&mut self, hash: &Hash) {
+        if let Some(entry) = self.entries.get_mut(hash) {
+            entry.event.payload = Vec::new();
+            entry.event.evidence = Vec::new();
+            entry.released = true;
+        }
+    }
+
+    /// Hashes of the events not in the past of `known`, in insertion order,
+    /// until their encoded size reaches `max_bytes` (at least one).
+    pub fn events_after(&self, known: &[Hash], max_bytes: usize) -> Vec<Hash> {
         let mut has = HashSet::new();
         let mut stack: Vec<Hash> = known.to_vec();
         while let Some(hash) = stack.pop() {
@@ -202,10 +236,10 @@ impl Dag {
             .filter(|e| !has.contains(&e.event.hash))
             .take_while(|e| {
                 let fits = bytes == 0 || bytes < max_bytes;
-                bytes += bincode::serialized_size(&e.event).unwrap_or(0) as usize;
+                bytes = bytes.saturating_add(e.encoded_bytes);
                 fits
             })
-            .map(|e| e.event.clone())
+            .map(|e| e.event.hash)
             .collect()
     }
 
