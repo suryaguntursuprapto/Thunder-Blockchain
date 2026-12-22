@@ -51,6 +51,32 @@ impl Storage {
             .collect()
     }
 
+    /// The last `limit` entries whose key starts with `prefix`, newest key
+    /// first. Reads only what it returns.
+    pub fn scan_prefix_rev(&self, prefix: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        // The smallest key above every key with this prefix.
+        let mut end = prefix.to_vec();
+        while let Some(last) = end.pop() {
+            if last < 0xff {
+                end.push(last + 1);
+                break;
+            }
+        }
+        let mode = if end.is_empty() {
+            IteratorMode::End
+        } else {
+            IteratorMode::From(&end, Direction::Reverse)
+        };
+        self.db
+            .iterator(mode)
+            .map(|entry| entry.expect("RocksDB scan failed"))
+            .skip_while(|(key, _)| !key.starts_with(prefix) && key.as_ref() >= prefix)
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .take(limit)
+            .map(|(key, value)| (key.into_vec(), value.into_vec()))
+            .collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.db.iterator(IteratorMode::Start).next().is_none()
     }
@@ -139,6 +165,26 @@ mod tests {
             ]
         );
         assert!(!store.contains(b"b:1"));
+    }
+
+    #[test]
+    fn test_reverse_prefix_scan() {
+        let s = temp_storage();
+        for key in [b"a:1".as_slice(), b"b:1", b"b:2", b"b:3", b"b\xff", b"c:1"] {
+            s.put(key, b"v");
+        }
+        let keys = |prefix: &[u8], limit| -> Vec<Vec<u8>> {
+            s.scan_prefix_rev(prefix, limit)
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect()
+        };
+        assert_eq!(keys(b"b:", 2), vec![b"b:3".to_vec(), b"b:2".to_vec()]);
+        assert_eq!(keys(b"b:", 10).len(), 3);
+        assert_eq!(keys(b"b", 10).len(), 4);
+        assert_eq!(keys(b"c:", 10), vec![b"c:1".to_vec()]);
+        assert!(keys(b"d:", 10).is_empty());
+        assert!(keys(b"b:", 0).is_empty());
     }
 
     #[test]

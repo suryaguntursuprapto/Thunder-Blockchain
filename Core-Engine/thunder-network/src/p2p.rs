@@ -412,7 +412,7 @@ impl P2p {
                 }
             }
             NetworkMessage::GetBlock { height } => {
-                let block = self.read_node()?.get_block(height).cloned().map(Box::new);
+                let block = self.read_node()?.get_block(height).map(Box::new);
                 self.send(&from, NetworkMessage::Block(block));
             }
             NetworkMessage::Block(None) => {}
@@ -707,12 +707,9 @@ mod tests {
         let chains: Vec<Vec<Hash>> = nodes
             .iter()
             .map(|n| {
-                n.node
-                    .read()
-                    .unwrap()
-                    .chain
-                    .iter()
-                    .map(Block::hash)
+                let node = n.node.read().unwrap();
+                (0..=node.height())
+                    .map(|h| node.get_block(h).unwrap().hash())
                     .collect()
             })
             .collect();

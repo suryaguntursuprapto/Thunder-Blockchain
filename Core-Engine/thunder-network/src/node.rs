@@ -67,7 +67,18 @@ struct NodeMeta {
     previous_committee: Option<ValidatorSet>,
     executed_round: u64,
     tombstoned: BTreeSet<Address>,
+    height: u64,
 }
+
+/// What is kept in memory of a block whose certificate may still grow.
+struct RecentBlock {
+    hash: Hash,
+    epoch: u64,
+    signers: BTreeSet<Address>,
+}
+
+/// Most transactions `transactions_of` returns.
+pub const MAX_ADDRESS_HISTORY: usize = 100;
 
 /// A Thunder Blockchain node.
 pub struct Node {
@@ -76,8 +87,13 @@ pub struct Node {
     pub chain_id: u64,
     /// World state (accounts, contracts).
     pub state: Arc<RwLock<WorldState>>,
-    /// The blockchain (ordered list of finalised blocks).
-    pub chain: Vec<Block>,
+    /// Hash of the genesis block: the network id.
+    genesis_hash: Hash,
+    /// The newest block, with its certificate. Older blocks are on disk.
+    latest: Block,
+    /// Blocks of this epoch and the one before, whose certificates can still
+    /// be completed.
+    recent: BTreeMap<u64, RecentBlock>,
     /// Transaction mempool (pending transactions). Each sender's transactions
     /// have consecutive nonces starting at the account's nonce.
     pub mempool: Vec<Transaction>,
@@ -126,20 +142,21 @@ impl Node {
             .get(META_KEY)
             .and_then(|bytes| bincode::deserialize(&bytes).ok())
             .ok_or(NodeError::IncompatibleData)?;
-        let chain = state
-            .storage()
-            .scan_prefix(b"block:")
-            .into_iter()
-            .map(|(_, bytes)| bincode::deserialize(&bytes))
-            .collect::<Result<Vec<Block>, _>>()
-            .map_err(|_| NodeError::IncompatibleData)?;
-        let first = chain.first().ok_or(NodeError::IncompatibleData)?;
+        let first = load_block(state.storage(), 0).ok_or(NodeError::IncompatibleData)?;
         if first.header.prev_hash != genesis.config_hash() {
             return Err(NodeError::WrongGenesis);
         }
-        let last = chain.last().expect("not empty");
-        if last.header.state_root != state.compute_state_root() {
+        let latest = load_block(state.storage(), meta.height).ok_or(NodeError::CorruptState)?;
+        if latest.header.state_root != state.compute_state_root() {
             return Err(NodeError::CorruptState);
+        }
+        let mut recent = BTreeMap::new();
+        for height in (1..=meta.height).rev() {
+            let block = load_block(state.storage(), height).ok_or(NodeError::CorruptState)?;
+            if block.header.epoch + 1 < meta.epoch {
+                break;
+            }
+            recent.insert(height, RecentBlock::of(&block));
         }
 
         // Without the events of the running epoch, a restarted validator would
@@ -159,7 +176,9 @@ impl Node {
             key_pair,
             chain_id: genesis.chain_id,
             state: Arc::new(RwLock::new(state)),
-            chain,
+            genesis_hash: first.hash(),
+            latest,
+            recent,
             mempool: Vec::new(),
             new_transactions: Vec::new(),
             consensus,
@@ -225,22 +244,22 @@ impl Node {
             previous_committee: None,
             executed_round: 0,
             tombstoned: BTreeSet::new(),
+            height: 0,
         };
-        state.commit_with(vec![
-            (META_KEY.to_vec(), Some(encode(&meta))),
-            (block_key(0), Some(encode(&built.block))),
-        ]);
+        let mut writes = block_writes(&built.block, state);
+        writes.push((META_KEY.to_vec(), Some(encode(&meta))));
+        state.commit_with(writes);
         Ok(())
     }
 
     /// Hash of the genesis block: identifies the network.
     pub fn network_id(&self) -> Hash {
-        self.chain[0].hash()
+        self.genesis_hash
     }
 
-    /// Get the latest block in the chain.
+    /// The latest block in the chain.
     pub fn latest_block(&self) -> &Block {
-        self.chain.last().expect("chain should never be empty")
+        &self.latest
     }
 
     /// Current chain height.
@@ -248,9 +267,56 @@ impl Node {
         self.latest_block().header.height
     }
 
-    /// Get a block by height.
-    pub fn get_block(&self, height: u64) -> Option<&Block> {
-        self.chain.get(usize::try_from(height).ok()?)
+    /// A block by height, with its certificate. Read from disk unless it is
+    /// the latest.
+    pub fn get_block(&self, height: u64) -> Option<Block> {
+        if height == self.height() {
+            return Some(self.latest.clone());
+        }
+        load_block(self.state.read().unwrap().storage(), height)
+    }
+
+    /// A finalised transaction and the header of its block, found by hash.
+    pub fn find_transaction(&self, hash: &Hash) -> Option<(Transaction, BlockHeader)> {
+        let state = self.state.read().unwrap();
+        let (height, index): (u64, u32) =
+            bincode::deserialize(&state.storage().get(&tx_key(hash))?).ok()?;
+        let block = load_block_body(state.storage(), height)?;
+        let tx = block.transactions.get(index as usize)?.clone();
+        Some((tx, block.header))
+    }
+
+    /// The newest finalised transactions sent from or to `address` (or that
+    /// deployed it), at most `limit` and never more than MAX_ADDRESS_HISTORY.
+    pub fn transactions_of(
+        &self,
+        address: &Address,
+        limit: usize,
+    ) -> Vec<(Transaction, BlockHeader)> {
+        let state = self.state.read().unwrap();
+        let storage = state.storage();
+        let mut blocks: BTreeMap<u64, Block> = BTreeMap::new();
+        let mut found = Vec::new();
+        for (key, _) in
+            storage.scan_prefix_rev(&address_prefix(address), limit.min(MAX_ADDRESS_HISTORY))
+        {
+            let at = key.len() - 12;
+            let height = u64::from_be_bytes(key[at..at + 8].try_into().unwrap());
+            let index = u32::from_be_bytes(key[at + 8..].try_into().unwrap()) as usize;
+            let block = match blocks.entry(height) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let Some(block) = load_block_body(storage, height) else {
+                        continue;
+                    };
+                    entry.insert(block)
+                }
+            };
+            if let Some(tx) = block.transactions.get(index) {
+                found.push((tx.clone(), block.header.clone()));
+            }
+        }
+        found
     }
 
     /// Whether this node's key is in the current epoch's committee.
@@ -535,23 +601,38 @@ impl Node {
             }
             return false;
         }
-        let Some(block) = self.get_block(height) else {
-            return false;
+        let Some(recent) = self.recent.get(&height) else {
+            return false; // too old to matter, or the genesis block
         };
         let member = self
-            .committee_of(block.header.epoch)
+            .committee_of(recent.epoch)
             .and_then(|committee| committee.get(&signature.validator));
-        let is_new = block
-            .certificate
-            .iter()
-            .all(|s| s.validator != signature.validator);
-        let valid = member
-            .is_some_and(|m| is_new && block.verify_signature(&m.public_key, &signature.signature));
+        let is_new = !recent.signers.contains(&signature.validator);
+        let valid = member.is_some_and(|m| {
+            is_new
+                && thunder_core::block::verify_block_signature(
+                    &recent.hash,
+                    &m.public_key,
+                    &signature.signature,
+                )
+        });
         if valid {
-            let block = &mut self.chain[height as usize];
-            block.certificate.push(signature);
-            let write = (block_key(height), Some(encode(block)));
-            self.state.read().unwrap().storage().write_batch(&[write]);
+            let state = self.state.read().unwrap();
+            let mut certificate: Vec<BlockSignature> = state
+                .storage()
+                .get(&certificate_key(height))
+                .and_then(|bytes| bincode::deserialize(&bytes).ok())
+                .unwrap_or_default();
+            certificate.push(signature.clone());
+            let write = (certificate_key(height), Some(encode(&certificate)));
+            state.storage().write_batch(&[write]);
+            drop(state);
+            if let Some(recent) = self.recent.get_mut(&height) {
+                recent.signers.insert(signature.validator);
+            }
+            if height == self.height() {
+                self.latest.certificate.push(signature);
+            }
         }
         valid
     }
@@ -559,21 +640,20 @@ impl Node {
     /// The oldest block whose certificate is incomplete but can still be
     /// completed. Peers that fell behind need complete certificates.
     pub fn first_uncertified_height(&self) -> Option<u64> {
-        self.chain
+        self.recent
             .iter()
             .rev()
-            .take_while(|b| b.header.height > 0)
-            .map_while(|b| Some((b, self.committee_of(b.header.epoch)?)))
-            .filter(|(block, committee)| {
+            .map_while(|(height, b)| Some((height, b, self.committee_of(b.epoch)?)))
+            .filter(|(_, block, committee)| {
                 let stake = block
-                    .certificate
+                    .signers
                     .iter()
-                    .filter_map(|s| committee.get(&s.validator))
+                    .filter_map(|s| committee.get(s))
                     .map(|m| m.stake)
                     .sum();
                 !committee.is_supermajority(stake) // signatures checked on arrival
             })
-            .map(|(block, _)| block.header.height)
+            .map(|(height, _, _)| *height)
             .last()
     }
 
@@ -724,7 +804,7 @@ impl Node {
     /// Make a block and the state it produced permanent, and start the next
     /// epoch if this was the last round.
     fn append_block(&mut self, block: Block) {
-        let mut writes = vec![(block_key(block.header.height), Some(encode(&block)))];
+        let mut writes = block_writes(&block, &self.state.read().unwrap());
         self.executed_round = block.header.round;
         if block.header.round == EPOCH_ROUNDS {
             let finished = event_prefix(self.consensus.epoch);
@@ -742,6 +822,8 @@ impl Node {
             self.consensus
                 .set_previous_committee(self.previous_committee.clone());
             self.reported_evidence.clear();
+            let current = self.consensus.epoch;
+            self.recent.retain(|_, b| b.epoch + 1 >= current);
             // Forks of two epochs ago can no longer be checked.
             let current = self.consensus.epoch;
             self.pending_evidence
@@ -752,10 +834,11 @@ impl Node {
         let tombstoned = &self.tombstoned;
         self.pending_evidence
             .retain(|offender, _| !tombstoned.contains(offender));
+        let height = block.header.height;
+        self.recent.insert(height, RecentBlock::of(&block));
+        self.latest = block;
         writes.push((META_KEY.to_vec(), Some(self.encode_meta())));
         self.state.write().unwrap().commit_with(writes);
-        let height = block.header.height;
-        self.chain.push(block);
         for signature in self.early_signatures.remove(&height).unwrap_or_default() {
             self.add_block_signature(height, signature);
         }
@@ -771,6 +854,7 @@ impl Node {
             previous_committee: self.previous_committee.clone(),
             executed_round: self.executed_round,
             tombstoned: self.tombstoned.clone(),
+            height: self.latest.header.height,
         })
     }
 
@@ -844,9 +928,78 @@ fn encode<T: Serialize>(value: &T) -> Vec<u8> {
     bincode::serialize(value).expect("serialize node data")
 }
 
+impl RecentBlock {
+    fn of(block: &Block) -> Self {
+        Self {
+            hash: block.hash(),
+            epoch: block.header.epoch,
+            signers: block.certificate.iter().map(|s| s.validator).collect(),
+        }
+    }
+}
+
 // Big-endian, so that database order is numeric order.
 fn block_key(height: u64) -> Vec<u8> {
     [b"block:".as_slice(), &height.to_be_bytes()].concat()
+}
+
+/// The certificate lives apart from the block, so adding a signature does not
+/// rewrite the whole block.
+fn certificate_key(height: u64) -> Vec<u8> {
+    [b"cert:".as_slice(), &height.to_be_bytes()].concat()
+}
+
+fn tx_key(hash: &Hash) -> Vec<u8> {
+    [b"tx:".as_slice(), hash].concat()
+}
+
+fn address_prefix(address: &Address) -> Vec<u8> {
+    [b"addr:".as_slice(), address].concat()
+}
+
+/// Database writes that store a block: its body, certificate and the indexes
+/// that find its transactions by hash and by address.
+fn block_writes(block: &Block, state: &WorldState) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    let height = block.header.height;
+    let body = Block {
+        certificate: Vec::new(),
+        ..block.clone()
+    };
+    let mut writes = vec![
+        (block_key(height), Some(encode(&body))),
+        (certificate_key(height), Some(encode(&block.certificate))),
+    ];
+    for (index, tx) in block.transactions.iter().enumerate() {
+        let index = index as u32;
+        writes.push((tx_key(&tx.hash()), Some(encode(&(height, index)))));
+        let mut parties = BTreeSet::from([tx.from, tx.to]);
+        if tx.kind == TransactionKind::ContractDeploy {
+            parties.insert(state.derive_contract_address(&tx.from, tx.nonce));
+        }
+        parties.remove(&[0u8; 32]);
+        for party in parties {
+            let key = [
+                address_prefix(&party).as_slice(),
+                &height.to_be_bytes(),
+                &index.to_be_bytes(),
+            ]
+            .concat();
+            writes.push((key, Some(Vec::new())));
+        }
+    }
+    writes
+}
+
+/// A stored block without its certificate.
+fn load_block_body(storage: &thunder_core::storage::Storage, height: u64) -> Option<Block> {
+    bincode::deserialize(&storage.get(&block_key(height))?).ok()
+}
+
+/// A stored block with its certificate.
+fn load_block(storage: &thunder_core::storage::Storage, height: u64) -> Option<Block> {
+    let mut block = load_block_body(storage, height)?;
+    block.certificate = bincode::deserialize(&storage.get(&certificate_key(height))?).ok()?;
+    Some(block)
 }
 
 fn event_prefix(epoch: u64) -> Vec<u8> {
@@ -1443,6 +1596,91 @@ mod tests {
         let mut node = node;
         node.update_validator_set(&stake_tx(&node, &cheater, 0, 50_000));
         assert!(node.validator_set.get(&cheater.address()).is_none());
+    }
+
+    #[test]
+    fn test_blocks_live_on_disk_and_transactions_are_indexed() {
+        let dir = temp_dir();
+        let me = KeyPair::generate();
+        let genesis = test_genesis(&[&me]);
+        let mut node = open(&dir, &me, &genesis).unwrap();
+        let (alice, bob) = ([0xa1; 32], [0xb0; 32]);
+        let mut sent = Vec::new();
+        for nonce in 0..5 {
+            let to = if nonce % 2 == 0 { alice } else { bob };
+            let tx = transfer(&me, nonce, to, 10 + nonce);
+            sent.push(tx.clone());
+            node.add_transaction(tx).unwrap();
+            produce_blocks(&mut node);
+        }
+        let height = node.height();
+        assert!(height >= 5);
+
+        let check = |node: &Node| {
+            for tx in &sent {
+                let (found, header) = node.find_transaction(&tx.hash()).expect("indexed");
+                assert_eq!(&found, tx);
+                assert_eq!(
+                    node.get_block(header.height).unwrap().transactions[0],
+                    found
+                );
+            }
+            assert!(node.find_transaction(&[0x55; 32]).is_none());
+            // Newest first, only the address's own transactions.
+            let history = node.transactions_of(&alice, 10);
+            let values: Vec<u64> = history.iter().map(|(tx, _)| tx.value).collect();
+            assert_eq!(values, vec![14, 12, 10]);
+            assert_eq!(node.transactions_of(&alice, 2).len(), 2);
+            // Its transfers, plus its genesis stake and the block rewards it got.
+            let own = node.transactions_of(&me.address(), 1_000);
+            let kinds = |kind| own.iter().filter(|(tx, _)| tx.kind == kind).count();
+            assert_eq!(kinds(TransactionKind::Transfer), 5);
+            assert_eq!(kinds(TransactionKind::Stake), 1);
+            assert_eq!(kinds(TransactionKind::SystemReward), height as usize);
+            assert!(node.transactions_of(&[0x77; 32], 10).is_empty());
+        };
+        check(&node);
+
+        // A signature arriving after a restart still completes the certificate.
+        let other = KeyPair::generate();
+        let block = node.get_block(height).unwrap();
+        assert_eq!(block.certificate.len(), 1);
+        drop(node);
+        let mut node = open(&dir, &me, &genesis).unwrap();
+        check(&node);
+        assert_eq!(node.get_block(height).unwrap().hash(), block.hash());
+        assert_eq!(node.get_block(height).unwrap().certificate.len(), 1);
+        assert!(node.first_uncertified_height().is_none());
+        let mut copy = block.clone();
+        copy.sign(&other);
+        let foreign = copy.certificate.pop().unwrap();
+        assert!(!node.add_block_signature(height, foreign), "not a member");
+        let own = node.get_block(height - 1).unwrap().certificate[0].clone();
+        assert!(
+            !node.add_block_signature(height - 1, own),
+            "already counted"
+        );
+        assert!(node.get_block(height + 1).is_none());
+    }
+
+    #[test]
+    fn test_only_two_epochs_of_blocks_stay_in_memory() {
+        let mut node = temp_node();
+        while node.consensus.epoch < 3 {
+            node.create_event().unwrap();
+            node.process_consensus();
+        }
+        let me = node.key_pair.clone();
+        node.add_transaction(transfer(&me, 0, [9; 32], 5)).unwrap();
+        produce_blocks(&mut node);
+        assert!(node
+            .recent
+            .values()
+            .all(|b| b.epoch + 1 >= node.consensus.epoch));
+        assert!(node.recent.len() <= 2 * EPOCH_ROUNDS as usize);
+        // Older blocks are still served, from disk.
+        assert_eq!(node.get_block(1).unwrap().header.epoch, 0);
+        assert!(!node.recent.contains_key(&1));
     }
 
     #[test]

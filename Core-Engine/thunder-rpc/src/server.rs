@@ -536,33 +536,25 @@ impl RpcHandler {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
 
+                let Some(hash) = tx_hash_str
+                    .strip_prefix("0x")
+                    .and_then(|h| hex::decode(h).ok())
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                else {
+                    return JsonRpcResponse::error(request.id, -32602, "invalid transaction hash");
+                };
+
                 let node = context.node.read().unwrap();
-                let mut found_tx = None;
-
-                // Check Mempool First
-                for tx in &node.mempool {
-                    if format!("0x{}", thunder_core::crypto::hash_to_hex(&tx.hash())) == tx_hash_str
-                    {
-                        found_tx = Some((tx.clone(), None));
-                        break;
-                    }
-                }
-
-                // Check Historical Blocks
-                if found_tx.is_none() {
-                    for block in node.chain.iter().rev() {
-                        if let Some(tx) = block.transactions.iter().find(|t| {
-                            format!("0x{}", thunder_core::crypto::hash_to_hex(&t.hash()))
-                                == tx_hash_str
-                        }) {
-                            found_tx = Some((
-                                tx.clone(),
-                                Some((block.header.height, block.header.timestamp)),
-                            ));
-                            break;
-                        }
-                    }
-                }
+                let found_tx = node
+                    .mempool
+                    .iter()
+                    .find(|tx| tx.hash() == hash)
+                    .map(|tx| (tx.clone(), None))
+                    .or_else(|| {
+                        node.find_transaction(&hash)
+                            .map(|(tx, header)| (tx, Some((header.height, header.timestamp))))
+                    });
+                drop(node);
 
                 if let Some((tx, height_opt)) = found_tx {
                     let mut payload = serde_json::json!({
@@ -618,52 +610,43 @@ impl RpcHandler {
                     .and_then(|v| v.as_str())
                     .unwrap_or("0x0");
 
-                let node = context.node.read().unwrap();
+                let Ok(address) = thunder_core::crypto::address_from_hex(address_str) else {
+                    return JsonRpcResponse::error(request.id, -32602, "invalid address");
+                };
+                let limit = request
+                    .params
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map_or(thunder_network::node::MAX_ADDRESS_HISTORY, |l| l as usize);
+
+                let found = context
+                    .node
+                    .read()
+                    .unwrap()
+                    .transactions_of(&address, limit);
                 let mut txs = Vec::new();
-
-                for (i, block) in node.chain.iter().rev().enumerate() {
-                    if i > 100 {
-                        break;
-                    } // Limit deep historical scans temporarily
-                    for tx in block.transactions.iter().rev() {
-                        let from_hex = thunder_core::crypto::address_to_hex(&tx.from);
-                        let to_hex = thunder_core::crypto::address_to_hex(&tx.to);
-
-                        let contract_addr = if tx.kind
-                            == thunder_core::transaction::TransactionKind::ContractDeploy
-                        {
+                for (tx, header) in found {
+                    let from_hex = thunder_core::crypto::address_to_hex(&tx.from);
+                    let to_hex = thunder_core::crypto::address_to_hex(&tx.to);
+                    let contract_addr =
+                        if tx.kind == thunder_core::transaction::TransactionKind::ContractDeploy {
                             Some(derive_contract_address(&tx.from, tx.nonce))
                         } else {
                             None
                         };
-
-                        if from_hex == address_str
-                            || to_hex == address_str
-                            || (contract_addr.is_some()
-                                && contract_addr.as_ref().unwrap() == address_str)
-                        {
-                            txs.push(serde_json::json!({
-                                "hash": format!("0x{}", thunder_core::crypto::hash_to_hex(&tx.hash())),
-                                "from": from_hex,
-                                "to": to_hex,
-                                "value": tx.value,
-                                "gas_limit": tx.gas_limit,
-                                "gas_price": tx.gas_price,
-                                                            "kind": match tx.kind {
-                                thunder_core::transaction::TransactionKind::Transfer => "Transfer".to_string(),
-                                thunder_core::transaction::TransactionKind::ContractDeploy => "ContractDeploy".to_string(),
-                                thunder_core::transaction::TransactionKind::ContractCall => "ContractCall".to_string(),
-                                thunder_core::transaction::TransactionKind::Stake => "Stake".to_string(),
-                                thunder_core::transaction::TransactionKind::Unstake => "Unstake".to_string(),
-                                thunder_core::transaction::TransactionKind::SystemReward => "SystemReward".to_string(),
-                            },
-                            "contract_address": contract_addr,
-                                "time": 0,
-                                "timestamp": block.header.timestamp,
-                                "block_height": block.header.height
-                            }));
-                        }
-                    }
+                    txs.push(serde_json::json!({
+                        "hash": format!("0x{}", thunder_core::crypto::hash_to_hex(&tx.hash())),
+                        "from": from_hex,
+                        "to": to_hex,
+                        "value": tx.value,
+                        "gas_limit": tx.gas_limit,
+                        "gas_price": tx.gas_price,
+                        "kind": format!("{:?}", tx.kind),
+                        "contract_address": contract_addr,
+                        "time": 0,
+                        "timestamp": header.timestamp,
+                        "block_height": header.height
+                    }));
                 }
                 JsonRpcResponse::success(request.id, serde_json::json!({ "transactions": txs }))
             }

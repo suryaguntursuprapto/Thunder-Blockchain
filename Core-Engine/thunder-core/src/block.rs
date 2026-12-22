@@ -132,13 +132,18 @@ impl Block {
 
     /// Whether `signature` is `public_key`'s confirmation of this block.
     pub fn verify_signature(&self, public_key: &PublicKey, signature: &Signature) -> bool {
-        crypto::verify_signature(public_key, &signing_message(&self.hash()), signature)
+        verify_block_signature(&self.hash(), public_key, signature)
     }
 
     /// The block hash (same as header hash).
     pub fn hash(&self) -> Hash {
         self.header.hash()
     }
+}
+
+/// Whether `signature` is `public_key`'s confirmation of the block `hash`.
+pub fn verify_block_signature(hash: &Hash, public_key: &PublicKey, signature: &Signature) -> bool {
+    crypto::verify_signature(public_key, &signing_message(hash), signature)
 }
 
 /// Domain-separated, so a block signature cannot double as a signature on a
