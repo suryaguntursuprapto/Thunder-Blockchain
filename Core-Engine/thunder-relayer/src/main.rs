@@ -5,8 +5,8 @@
 //  networks to the Thunder Blockchain natively via API.
 // ---------------------------------------------------------------------------
 
-use ethers::prelude::*;
 use serde_json::json;
+use sha3::{Digest, Keccak256};
 use std::error::Error;
 use std::time::Duration;
 use thunder_core::crypto::KeyPair;
@@ -57,11 +57,14 @@ async fn poll_external_chains(_oracle_key: &KeyPair) -> Result<(), Box<dyn Error
         ETHEREUM_RPC
     );
 
-    let vault_address: Address = VAULT_ADDRESS.parse()?;
-
-    let _filter = Filter::new()
-        .address(vault_address)
-        .event("Deposit(address,uint256,bytes32)");
+    let vault_address = parse_evm_address(VAULT_ADDRESS)?;
+    // topic0 of the event, as an eth_subscribe "logs" filter would use it.
+    let deposit_topic = Keccak256::digest(b"Deposit(address,uint256,bytes32)");
+    info!(
+        "Vault 0x{} · Deposit topic 0x{}",
+        hex::encode(vault_address),
+        hex::encode(deposit_topic)
+    );
 
     info!("👂 Subscribed to Vault.sol `Deposit` events on EVM...");
 
@@ -83,13 +86,23 @@ async fn poll_external_chains(_oracle_key: &KeyPair) -> Result<(), Box<dyn Error
     }
 }
 
+/// A 20-byte EVM address from its 0x-prefixed hex form.
+fn parse_evm_address(s: &str) -> Result<[u8; 20], Box<dyn Error>> {
+    let hex_part = s
+        .strip_prefix("0x")
+        .ok_or("EVM address must start with 0x")?;
+    let bytes = hex::decode(hex_part)?;
+    bytes
+        .try_into()
+        .map_err(|_| "EVM address must be 20 bytes".into())
+}
+
 #[allow(dead_code)]
 async fn submit_mint_to_thunder(
     payload: &str,
     sig: Vec<u8>,
     pubkey: Vec<u8>,
 ) -> Result<(), Box<dyn Error>> {
-    let _client = reqwest::Client::new();
     let _rpc_body = json!({
         "jsonrpc": "2.0",
         "method": "thunder_bridgeMint",
@@ -104,7 +117,7 @@ async fn submit_mint_to_thunder(
     info!("🚀 Broadcasting Oracle Signature to Thunder Blockchain...");
 
     // In production: execution
-    // let _res = client.post(THUNDER_RPC).json(&rpc_body).send().await?;
+    // let _res = reqwest::Client::new().post(THUNDER_RPC).json(&rpc_body).send().await?;
 
     Ok(())
 }
@@ -117,5 +130,22 @@ async fn poll_thunder_blockchain() -> Result<(), Box<dyn Error>> {
 
     loop {
         sleep(Duration::from_secs(15)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deposit_topic_and_address() {
+        // keccak256("Transfer(address,address,uint256)"), the well-known ERC-20 topic.
+        assert_eq!(
+            hex::encode(Keccak256::digest(b"Transfer(address,address,uint256)")),
+            "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+        );
+        assert_eq!(parse_evm_address(VAULT_ADDRESS).unwrap(), [0u8; 20]);
+        assert!(parse_evm_address("0x1234").is_err());
+        assert!(parse_evm_address("1234567890123456789012345678901234567890").is_err());
     }
 }

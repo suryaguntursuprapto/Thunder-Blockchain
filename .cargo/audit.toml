@@ -1,8 +1,4 @@
 [advisories]
-ignore = [
-    # ethers-rs strict constraints (ring 0.16 and rustls 0.101 vulnerabilities)
-    "RUSTSEC-2025-0009",
-    "RUSTSEC-2026-0098",
-    "RUSTSEC-2026-0099",
-    "RUSTSEC-2026-0104",
-]
+# Keep this list empty unless an advisory cannot be fixed yet; give the
+# reason next to every ID you add.
+ignore = []
