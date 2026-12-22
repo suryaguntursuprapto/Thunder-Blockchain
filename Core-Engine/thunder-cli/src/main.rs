@@ -562,16 +562,17 @@ fn main() {
 
                 // Mount the HTTP JSON-RPC Server
                 let genesis_addr = genesis_addr.clone();
-                rt.block_on(async {
-                    thunder_rpc::start_server(
-                        rpc_ip,
-                        rpc_port,
-                        chain_id,
-                        genesis_addr,
-                        shared_node,
-                    )
-                    .await;
-                });
+                let served = rt.block_on(thunder_rpc::start_server(
+                    rpc_ip,
+                    rpc_port,
+                    chain_id,
+                    genesis_addr,
+                    shared_node,
+                ));
+                if let Err(e) = served {
+                    eprintln!("  ❌ JSON-RPC on {}:{} failed: {}", rpc_ip, rpc_port, e);
+                    std::process::exit(1);
+                }
             }
             NodeCommands::Genesis {
                 validators,

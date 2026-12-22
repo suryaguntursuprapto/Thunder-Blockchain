@@ -801,6 +801,114 @@ impl RpcHandler {
     }
 }
 
+// ── HTTP API Server (axum) ─────────────────────────────────────────────────
+
+use axum::{
+    extract::{DefaultBodyLimit, State},
+    http::{header, HeaderMap, Method, StatusCode},
+    response::{IntoResponse, Response},
+    routing::post,
+    Json, Router,
+};
+use std::net::SocketAddr;
+use std::time::Duration;
+use tower_http::{cors::CorsLayer, timeout::TimeoutLayer};
+
+/// Largest accepted JSON-RPC request body (hex-encoded txs double in size).
+const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+/// Longest time one request may take, body upload included.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Most requests handled at the same time; more wait for a free slot.
+const MAX_CONCURRENT_REQUESTS: usize = 256;
+
+#[derive(Clone)]
+struct ServerState {
+    ctx: Arc<RwLock<RpcContext>>,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+/// One JSON-RPC call: the body is parsed here, so a malformed request gets a
+/// JSON-RPC error instead of a plain-text HTTP rejection.
+async fn rpc_endpoint(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            v.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("application/json")
+        })
+        .unwrap_or(false);
+    if !is_json {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json",
+        )
+            .into_response();
+    }
+    let request: JsonRpcRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            let res = JsonRpcResponse::error(0, -32700, &format!("parse error: {}", e));
+            return (StatusCode::BAD_REQUEST, Json(res)).into_response();
+        }
+    };
+    let Ok(_slot) = state.slots.acquire().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    Json(RpcHandler::handle(&request, state.ctx).await).into_response()
+}
+
+/// The HTTP routes of the JSON-RPC server.
+fn router(context: Arc<RwLock<RpcContext>>) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(tower_http::cors::Any)
+        .allow_methods([Method::POST, Method::OPTIONS])
+        .allow_headers([header::CONTENT_TYPE]);
+    Router::new()
+        .route("/", post(rpc_endpoint))
+        .with_state(ServerState {
+            ctx: context,
+            slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+        })
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            REQUEST_TIMEOUT,
+        ))
+        .layer(cors)
+}
+
+/// Start the JSON-RPC API server. Returns only if it cannot run.
+pub async fn start_server(
+    host: std::net::IpAddr,
+    port: u16,
+    chain_id: u64,
+    genesis_addr: String,
+    shared_node: Arc<std::sync::RwLock<thunder_network::node::Node>>,
+) -> std::io::Result<()> {
+    let context = Arc::new(RwLock::new(RpcContext::new(
+        chain_id,
+        genesis_addr,
+        shared_node,
+    )));
+
+    let addr = SocketAddr::new(host, port);
+    if !host.is_loopback() {
+        tracing::warn!(
+            "JSON-RPC is listening on {} (not loopback): make sure a firewall or reverse proxy protects it",
+            host
+        );
+    }
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("Starting Thunder JSON-RPC node on http://{} ⚡", addr);
+    axum::serve(listener, router(context)).await
+}
+
 // ── Tests ──────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -928,65 +1036,82 @@ mod tests {
         assert!(res.error.is_some());
         assert_eq!(res.error.unwrap().code, -32601);
     }
-}
 
-// ── HTTP API Server (Warp) ─────────────────────────────────────────────────
-
-use std::net::SocketAddr;
-use warp::Filter;
-
-/// Largest accepted JSON-RPC request body (hex-encoded txs double in size).
-const MAX_REQUEST_BODY_BYTES: u64 = 1024 * 1024;
-
-/// Helper to inject context into warp requests
-fn with_context(
-    ctx: Arc<RwLock<RpcContext>>,
-) -> impl Filter<Extract = (Arc<RwLock<RpcContext>>,), Error = std::convert::Infallible> + Clone {
-    warp::any().map(move || ctx.clone())
-}
-
-/// Start the JSON-RPC API Server asynchronously (The Infura node).
-/// Start the JSON-RPC API Server asynchronously (The Infura node).
-pub async fn start_server(
-    host: std::net::IpAddr,
-    port: u16,
-    chain_id: u64,
-    genesis_addr: String,
-    shared_node: Arc<std::sync::RwLock<thunder_network::node::Node>>,
-) {
-    let context = Arc::new(RwLock::new(RpcContext::new(
-        chain_id,
-        genesis_addr,
-        shared_node,
-    )));
-
-    let cors = warp::cors()
-        .allow_any_origin()
-        .allow_methods(vec!["POST", "OPTIONS"])
-        .allow_headers(vec!["content-type"]);
-
-    let route = warp::post()
-        .and(warp::body::content_length_limit(MAX_REQUEST_BODY_BYTES))
-        .and(warp::body::json())
-        .and(with_context(context))
-        .then(
-            |req: JsonRpcRequest, ctx: Arc<RwLock<RpcContext>>| async move {
-                let res = RpcHandler::handle(&req, ctx).await;
-                warp::reply::json(&res)
-            },
-        )
-        .with(cors);
-
-    let addr = SocketAddr::new(host, port);
-    if !host.is_loopback() {
-        tracing::warn!(
-            "JSON-RPC is listening on {} (not loopback): make sure a firewall or reverse proxy protects it",
-            host
-        );
+    /// Send one raw HTTP/1.1 request to a running server; returns the status
+    /// code and body.
+    async fn http(addr: SocketAddr, raw: String) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        conn.write_all(raw.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        conn.read_to_end(&mut out).await.unwrap();
+        let text = String::from_utf8_lossy(&out).to_string();
+        let status = text[9..12].parse().unwrap();
+        let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+        (status, body)
     }
-    tracing::info!(
-        "Starting Thunder JSON-RPC Testnet Node on http://{} ⚡",
+
+    fn post(content_type: &str, body: &str) -> String {
+        format!(
+            "POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n{}",
+            content_type,
+            body.len(),
+            body
+        )
+    }
+
+    async fn serve() -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(get_ctx().await);
+        tokio::spawn(async move { axum::serve(listener, app).await });
         addr
-    );
-    warp::serve(route).run(addr).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_http_server() {
+        let addr = serve().await;
+
+        let call = r#"{"jsonrpc":"2.0","method":"thunder_chainId","params":{},"id":7}"#;
+        let (status, body) = http(addr, post("application/json", call)).await;
+        assert_eq!(status, 200);
+        let res: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(res["id"], 7);
+        assert!(res.get("result").is_some(), "{}", body);
+
+        let (status, body) = http(addr, post("application/json", "{not json")).await;
+        assert_eq!(status, 400);
+        let res: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(res["error"]["code"], -32700);
+
+        let (status, _) = http(addr, post("text/plain", call)).await;
+        assert_eq!(status, 415);
+
+        // Deeply nested input must be refused, not crash the server.
+        let nested = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        let (status, _) = http(addr, post("application/json", &nested)).await;
+        assert_eq!(status, 400);
+
+        let big = format!("\"{}\"", "a".repeat(MAX_REQUEST_BODY_BYTES + 1));
+        let (status, _) = http(addr, post("application/json", &big)).await;
+        assert_eq!(status, 413);
+
+        let (status, _) = http(
+            addr,
+            "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".to_string(),
+        )
+        .await;
+        assert_eq!(status, 405);
+
+        let (status, _) = http(
+            addr,
+            "OPTIONS / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nOrigin: http://a.example\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type\r\n\r\n".to_string(),
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        // The server still answers after all of the above.
+        let (status, _) = http(addr, post("application/json", call)).await;
+        assert_eq!(status, 200);
+    }
 }
