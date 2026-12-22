@@ -813,9 +813,11 @@ impl Node {
             .cloned()
             .expect("a round is only decided by a committee");
         credit_reward(&mut self.state.write().unwrap(), &proposer.address, reward);
+        // The height as nonce gives every reward its own hash, so the
+        // transaction index can find each of them.
         transactions.push(Transaction::new_system_reward(
             self.chain_id,
-            0,
+            height,
             proposer.address,
             reward,
         ));
@@ -1680,6 +1682,14 @@ mod tests {
             assert_eq!(kinds(TransactionKind::Transfer), 5);
             assert_eq!(kinds(TransactionKind::Stake), 1);
             assert_eq!(kinds(TransactionKind::SystemReward), height as usize);
+            // Every reward has its own hash, and the index finds each one.
+            for (tx, header) in own
+                .iter()
+                .filter(|(tx, _)| tx.kind == TransactionKind::SystemReward)
+            {
+                let (_, found) = node.find_transaction(&tx.hash()).unwrap();
+                assert_eq!(found.height, header.height);
+            }
             assert!(node.transactions_of(&[0x77; 32], 10).is_empty());
         };
         check(&node);
