@@ -11,5 +11,6 @@ pub mod block;
 pub mod crypto;
 pub mod merkle;
 pub mod state;
+pub mod state_hash;
 pub mod storage;
 pub mod transaction;

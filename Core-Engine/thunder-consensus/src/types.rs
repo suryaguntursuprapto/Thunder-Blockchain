@@ -6,7 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use thunder_core::crypto::{Address, Hash, PublicKey, Signature};
+use thunder_core::crypto::{self, Address, Hash, KeyPair, PublicKey, Signature};
+use thunder_core::transaction::Transaction;
 
 // ── Validator ──────────────────────────────────────────────────────────────
 
@@ -24,7 +25,7 @@ pub struct Validator {
     /// Duration of the staking pool (in days, 0 = flexible).
     pub pool_duration: u32,
     /// Address mappings of Retail Delegators to their absolute staked THDR pools.
-    pub delegators: std::collections::HashMap<Address, u64>,
+    pub delegators: std::collections::BTreeMap<Address, u64>,
     /// Whether this validator is currently active.
     pub is_active: bool,
 }
@@ -43,7 +44,7 @@ impl Validator {
             stake,
             commission_rate,
             pool_duration,
-            delegators: std::collections::HashMap::new(),
+            delegators: std::collections::BTreeMap::new(),
             is_active: true,
         }
     }
@@ -51,89 +52,97 @@ impl Validator {
 
 // ── DAG Event ──────────────────────────────────────────────────────────────
 
-/// A single event in the aBFT Directed Acyclic Graph.
+/// Most transactions one event may carry.
+pub const MAX_EVENT_TXS: usize = 500;
+/// Largest total size of the transactions in one event.
+pub const MAX_EVENT_BYTES: usize = 1024 * 1024;
+
+/// A signed node of the aBFT hashgraph.
 ///
-/// Each event references two parents (self-parent from the same creator and
-/// an other-parent from a different creator) and optionally carries
-/// transaction payloads.
+/// It carries whole transactions, not hashes: a validator could otherwise get
+/// a hash ordered whose transaction nobody else can obtain. Rounds, fame and
+/// order are never part of an event; every node derives them itself.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
-    /// Unique hash identifying this event.
+    /// SHA3-256 of `signable_bytes`.
     pub hash: Hash,
-    /// Address of the validator who created this event.
+    /// Validator that created this event.
     pub creator: Address,
-    /// Hash of the creator's previous event (self-parent).  Zero for the
-    /// first event by this creator.
+    /// Validator epoch this event belongs to.
+    pub epoch: u64,
+    /// The creator's previous event in this epoch; zero for its first.
     pub self_parent: Hash,
-    /// Hash of an event from another validator (other-parent).  Zero for
-    /// the very first event in the DAG.
+    /// Latest event known from another validator; zero if none.
     pub other_parent: Hash,
-    /// Transaction hashes bundled into this event.
-    pub payload: Vec<Hash>,
-    /// Consensus round number (computed by `divide_rounds`).
-    pub round: u64,
-    /// Whether this event is a *witness* (first event by its creator in its
-    /// round).
-    pub is_witness: bool,
-    /// Fame status: `None` = undecided, `Some(true)` = famous,
-    /// `Some(false)` = not famous.
-    pub is_famous: Option<bool>,
-    /// Consensus timestamp once ordering is finalised.
-    pub consensus_timestamp: u64,
-    /// The real-world timestamp when the event was created.
+    pub payload: Vec<Transaction>,
+    /// Creator's clock in Unix seconds. Untrusted: only medians are used.
     pub timestamp: u64,
     /// Hybrid Ed25519 + ML-DSA-65 signature over the event hash.
     pub signature: Signature,
-    /// Topological round-received (set during `find_order`).
-    pub round_received: Option<u64>,
 }
 
 impl Event {
-    /// Create a new event (hash and signature are computed externally).
-    pub fn new(
-        creator: Address,
+    /// Create and sign an event. `network_id` is the genesis block hash, which
+    /// keeps events of one network from being replayed on another.
+    pub fn new_signed(
+        key_pair: &KeyPair,
+        network_id: &Hash,
+        epoch: u64,
         self_parent: Hash,
         other_parent: Hash,
-        payload: Vec<Hash>,
+        payload: Vec<Transaction>,
         timestamp: u64,
     ) -> Self {
-        Self {
-            hash: [0u8; 32], // filled in later
-            creator,
+        let mut event = Self {
+            hash: [0u8; 32],
+            creator: key_pair.address(),
+            epoch,
             self_parent,
             other_parent,
             payload,
-            round: 0,
-            is_witness: false,
-            is_famous: None,
-            consensus_timestamp: 0,
             timestamp,
             signature: Vec::new(),
-            round_received: None,
-        }
+        };
+        event.hash = crypto::hash_sha3_256(&event.signable_bytes(network_id));
+        event.signature = key_pair.sign(&event.hash);
+        event
     }
 
-    /// Compute the bytes to be hashed / signed.
-    pub fn signable_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::new();
+    /// The bytes that are hashed and signed.
+    pub fn signable_bytes(&self, network_id: &Hash) -> Vec<u8> {
+        let mut buf = b"thunder-event-v1".to_vec();
+        buf.extend_from_slice(network_id);
+        buf.extend_from_slice(&self.epoch.to_le_bytes());
         buf.extend_from_slice(&self.creator);
         buf.extend_from_slice(&self.self_parent);
         buf.extend_from_slice(&self.other_parent);
-        for h in &self.payload {
-            buf.extend_from_slice(h);
-        }
         buf.extend_from_slice(&self.timestamp.to_le_bytes());
+        buf.extend_from_slice(&(self.payload.len() as u64).to_le_bytes());
+        for tx in &self.payload {
+            // Hash the full encoding: `tx.hash()` leaves out the signature, so
+            // two nodes could hold different bodies under one event hash.
+            let bytes = bincode::serialize(tx).expect("serialize transaction");
+            buf.extend_from_slice(&crypto::hash_sha3_256(&bytes));
+        }
         buf
+    }
+
+    pub fn payload_bytes(&self) -> usize {
+        self.payload
+            .iter()
+            .map(|tx| bincode::serialized_size(tx).unwrap_or(u64::MAX) as usize)
+            .fold(0, usize::saturating_add)
     }
 }
 
 // ── Consensus Result ───────────────────────────────────────────────────────
 
-/// The output of the consensus engine after processing events.
-#[derive(Debug, Clone)]
-pub struct ConsensusOutput {
-    /// Transaction hashes in the finalised total order.
-    pub ordered_tx_hashes: Vec<Hash>,
-    /// The consensus round that was just decided.
-    pub round_decided: u64,
+/// Everything finalised by one decided round, identical on every node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoundOutput {
+    pub round: u64,
+    /// Stake-weighted median clock of the round's famous witnesses.
+    pub timestamp: u64,
+    /// Transactions in final order. They are ordered but not yet validated.
+    pub transactions: Vec<Transaction>,
 }

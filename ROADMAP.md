@@ -27,7 +27,7 @@ This document outlines the strategic and technical phases intended for the futur
 ---
 
 ## ✅ Phase 4: Network Maturation & Testnet (v1.1.5)
-- **Bootnode Infrastructure**: Implemented hardcoded bootnodes to allow dynamic peer discovery. 
+- **Bootnode Infrastructure**: Nodes connect to the peers listed with `--bootnode`; automatic peer discovery is not implemented yet.
 - **Multi-Node Live Testnet**: Deployed a fully isolated 3-validator distributed topological matrix via Docker Compose to simulate high-latency conditions.
 - **Caching Pipelines**: Eliminated heavy `rust:slim` CI/CD compilation caches via precision `.dockerignore` overrides.
 

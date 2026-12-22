@@ -12,7 +12,7 @@ Traditional blockchains often struggle with throughput due to synchronous block 
 The Thunder Blockchain is logically divided into seven decoupled Rust crates to ensure modularity and maintainability:
 - **`thunder-core`**: The foundational component handling cryptographic primitives (SHA-256 for hashing, Ed25519 for signatures), core data structures (`Transaction`, `Block`), Merkle trees, and persistent storage via LevelDB.
 - **`thunder-consensus`**: Implements the aBFT consensus engine and Proof of Stake sybil resistance (discussed deeply in Section 3).
-- **`thunder-network`**: A libp2p-based P2P networking layer handling peer discovery (Kademlia DHT) and transaction/event propagation (Gossipsub).
+- **`thunder-network`**: The P2P layer: encrypted connections with a hybrid post-quantum handshake, event gossip, and block synchronisation between configured peers.
 - **`thunder-vm`**: A stack-based deterministic virtual machine with strict gas metering.
 - **`thunder-lang`**: The full compiler toolchain (Lexer, Parser, Compiler) for ThunderScript.
 - **`thunder-rpc`**: JSON-RPC 2.0 API server for external interaction.
@@ -40,7 +40,7 @@ Because the DAG records exactly *who* knew *what* and *when*, nodes do not need 
 ### 3.3 Sybil Resistance & Slashing
 To prevent Sybil attacks, Thunder Blockchain uses Proof of Stake. Validators must lock a minimum amount of `THDR` tokens to participate. 
 - Voting power is proportional to stake.
-- Validators proven to have double-signed (created two conflicting events with the same self-parent) are immediately slashed and ejected from the validator set.
+- Validators proven to have double-signed (created two conflicting events with the same self-parent) are detected, and nodes that have seen the conflict ignore their votes. Automatic slashing of their stake is planned but not implemented yet.
 
 ## 4. Smart Contracts: ThunderScript & ThunderVM
 Execution on Thunder Blockchain is governed by the ThunderVM, optimized for security, determinism, and execution speed.

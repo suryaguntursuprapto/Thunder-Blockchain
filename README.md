@@ -53,18 +53,18 @@ This project uses dual licensing and is being structured into the following modu
 
 ### 🏛️ Directed Acyclic Graph (DAG) aBFT Consensus
 - **Virtual Voting**: Nodes do not need to send voting messages across the network. By gossiping "Events" containing 2 hashes (Self-Parent & Other-Parent), every node can mathematically calculate what everyone else would vote for.
-- **Leaderless**: No block producers or leaders to attack. All nodes produce events continually.
-- **Absolute Finality**: Transactions reach 100% mathematical finality without probabilistic rollbacks.
+- **Leaderless ordering**: Every validator creates events; each node derives the same blocks from them.
+- **Finality**: A block is final once validators holding more than 2/3 of the stake have signed it. This is safe while less than 1/3 of the stake is dishonest. If 1/3 or more is offline, the chain stops until it returns; it does not split.
 
 ### 🔐 Cryptography & Storage
-- **Ed25519 Signatures**: Ultra-fast signature verification using `ed25519-dalek`.
-- **SHA-256 State Roots**: Strong 256-bit cryptographic Merkle Trees for state validation.
+- **Hybrid signatures**: Ed25519 together with ML-DSA-65; both must be valid.
+- **State roots**: Each block commits to the entire state with an incremental lattice hash (LtHash over SHAKE256).
 - **RocksDB State**: High-performance multithreaded raw block and world-state persistent storage (`rust-rocksdb`) built natively via C++ bindings for blazing fast disk I/O.
 
 ### 🌐 Peer-to-Peer Network
-- **LibP2P Integration**: Secure and modular networking via `libp2p`.
-- **GossipSub Integration**: Decentralized event propagation with mesh networking.
-- **Kademlia DHT**: Node discovery without centralized bootstrap servers.
+- **Encrypted links**: Every connection starts with a hybrid (classical + post-quantum) handshake in which both sides prove their node key. Nodes of a different network are refused.
+- **Event gossip**: Nodes send each other the consensus events the other side lacks; blocks and their certificates are synced the same way.
+- **Configured peers**: A node connects to the addresses passed with `--bootnode`. There is no automatic peer discovery yet.
 
 ---
 
@@ -115,10 +115,34 @@ chmod 600 secrets/node_secret
 
 # 2. Start a node with the CLI (JSON-RPC binds to 127.0.0.1:8080 by default)
 cargo run -p thunder-cli -- node start --port 9000 --secret-file secrets/node_secret
-
-# Start a JSON-RPC Server
-cargo run -p thunder-rpc
 ```
+
+Without `--genesis` the node starts a network of its own, with itself as the only
+validator.
+
+### Running a Network of Several Nodes
+All nodes must use the same genesis file. It lists the first validators by public
+key (printed by `wallet create`); nobody has to share a secret key.
+
+```bash
+# 1. Once, on any machine; then copy genesis.json to every node
+thunder-cli node genesis --out genesis.json \
+  --validator <public-key-1> --validator <public-key-2> \
+  --validator <public-key-3> --validator <public-key-4>
+
+# 2. On every node, listing the addresses of some others
+thunder-cli node start --genesis genesis.json --secret-file secrets/node_secret \
+  --p2p-host 0.0.0.0 --port 9000 --bootnode 203.0.113.10:9000
+```
+
+- Use at least 4 validators with equal stake: that is the smallest network that
+  keeps running when one of them fails.
+- P2P listens on `127.0.0.1` unless `--p2p-host` says otherwise.
+- A node whose key is not a validator follows the chain. It becomes a validator by
+  staking at least 1,000 THDR, which takes effect in the next epoch.
+- Never run two nodes with the same key: it makes them sign conflicting events.
+- Data directories from versions before the shared genesis are refused. They are not
+  deleted; pass a new `--data-dir`.
 
 ---
 
@@ -133,27 +157,14 @@ hour per address.
 ```json
 {
   "jsonrpc": "2.0",
-  "method": "get_balance",
-  "params": ["<address>"],
+  "method": "thunder_getBalance",
+  "params": { "address": "<address>" },
   "id": 1
 }
 ```
 
-**Send Transaction:**
-```json
-{
-  "jsonrpc": "2.0",
-  "method": "send_transaction",
-  "params": [{
-    "sender": "<address>",
-    "recipient": "<address>",
-    "amount": 1000,
-    "nonce": 1,
-    "signature": "<hex_signature>"
-  }],
-  "id": 2
-}
-```
+**Send Transaction:** transactions are signed on the client with both key types; use
+the SDK in `Core-Engine/thunder-sdk` to build and submit them.
 
 ---
 

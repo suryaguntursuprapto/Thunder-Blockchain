@@ -7,11 +7,13 @@
 
 use clap::{Parser, Subcommand};
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use thunder_core::crypto::{address_to_hex, KeyPair, SerializableKeyPair};
 use thunder_lang::compiler::compile_source;
+use thunder_network::genesis::{Genesis, DEFAULT_CHAIN_ID};
 use thunder_network::node::{Node, NodeConfig};
+use thunder_network::p2p::{P2p, P2pConfig};
 use thunder_vm::opcode::Instruction;
 use thunder_vm::vm::{ExecutionContext, ThunderVm};
 
@@ -63,8 +65,16 @@ enum NodeCommands {
         data_dir: String,
         #[arg(short, long, default_value_t = 30303)]
         port: u16,
+        /// Interface for P2P connections. Use 0.0.0.0 to accept other nodes.
+        #[arg(long, default_value = "127.0.0.1")]
+        p2p_host: String,
+        /// Peer to connect to, as host:port. Can be repeated.
         #[arg(long)]
-        bootnode: Option<String>,
+        bootnode: Vec<String>,
+        /// Genesis file of the network (see `node genesis`). Without it the
+        /// node runs a private network of its own, as the only validator.
+        #[arg(long)]
+        genesis: Option<String>,
         /// Node secret (hex or seed phrase). Prefer --secret-file or the
         /// THUNDER_NODE_SECRET environment variable: command-line arguments
         /// are visible to other users via `ps` and shell history.
@@ -79,6 +89,17 @@ enum NodeCommands {
         /// firewall or reverse proxy.
         #[arg(long, default_value = "127.0.0.1")]
         rpc_host: String,
+    },
+    /// Create a genesis file. Every node of the network must use the same one.
+    Genesis {
+        /// Public key (hex) of an initial validator. Can be repeated; the
+        /// initial supply is split equally between them.
+        #[arg(long = "validator", required = true)]
+        validators: Vec<String>,
+        #[arg(long, default_value_t = DEFAULT_CHAIN_ID)]
+        chain_id: u64,
+        #[arg(long, default_value = "genesis.json")]
+        out: String,
     },
     /// Show node status.
     Status,
@@ -226,6 +247,12 @@ fn load_node_secret(secret: Option<String>, secret_file: Option<String>) -> Resu
         }
     }
     Err("No node secret provided.".to_string())
+}
+
+fn read_genesis(path: &str) -> Result<Genesis, String> {
+    let json = std::fs::read_to_string(path)
+        .map_err(|e| format!("Cannot read genesis {}: {}", path, e))?;
+    serde_json::from_str(&json).map_err(|e| format!("Invalid genesis {}: {}", path, e))
 }
 
 /// Parse a node secret given as a seed phrase or a 32-byte hex key.
@@ -385,7 +412,9 @@ fn main() {
             NodeCommands::Start {
                 data_dir,
                 port,
+                p2p_host,
                 bootnode,
+                genesis,
                 secret,
                 secret_file,
                 rpc_port,
@@ -404,6 +433,22 @@ fn main() {
                         std::process::exit(1);
                     }
                 };
+
+                let p2p_ip: std::net::IpAddr = match p2p_host.parse() {
+                    Ok(ip) => ip,
+                    Err(_) => {
+                        eprintln!(
+                            "  ❌ Invalid --p2p-host '{}': must be an IP address.",
+                            p2p_host
+                        );
+                        std::process::exit(1);
+                    }
+                };
+                if genesis.is_none() && !bootnode.is_empty() {
+                    eprintln!("  ❌ --bootnode needs --genesis: nodes can only connect if they");
+                    eprintln!("     share the same genesis file.");
+                    std::process::exit(1);
+                }
 
                 let secret = match load_node_secret(secret, secret_file) {
                     Ok(s) => s,
@@ -427,76 +472,84 @@ fn main() {
                 println!("  Node Address : {}", genesis_addr);
                 println!("  Data Dir     : {}", data_dir);
                 println!("  Listen Port  : {}", port);
-                if let Some(bn) = &bootnode {
+                for bn in &bootnode {
                     println!("  Bootnode     : {}", bn);
                 }
                 println!("  Consensus    : PoS aBFT (Hashgraph)");
                 println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 
+                let genesis = match genesis.map(|path| read_genesis(&path)) {
+                    None => Genesis::single(&key_pair),
+                    Some(Ok(genesis)) => genesis,
+                    Some(Err(e)) => {
+                        eprintln!("  ❌ {}", e);
+                        std::process::exit(1);
+                    }
+                };
                 let config = NodeConfig {
                     data_dir: data_dir.clone(),
-                    listen_port: port,
-                    ..Default::default()
                 };
-                let mut node = Node::new(key_pair, config);
+                let node = match Node::open(key_pair, config, &genesis) {
+                    Ok(node) => node,
+                    Err(e) => {
+                        eprintln!("  ❌ Cannot open {}: {}", data_dir, e);
+                        std::process::exit(1);
+                    }
+                };
 
-                // Register as validator with genesis stake.
-                node.register_as_validator(200_000_000_000_000_000)
-                    .expect("failed to register as validator");
-
-                // Give the node's account some initial coins.
-                // Keep the account nonce: resetting it would let old signed txs be
-                // replayed and new deploys overwrite existing contract addresses.
-                {
-                    let mut state = node.state.write().unwrap();
-                    let addr = node.key_pair.address();
-                    let mut account = state.get_account(&addr);
-                    account.balance = 1_000_000_000_000_000_000; // 1 Billion THDR scaled by 1e9 (Nano-THDR)
-                    state.set_account(&addr, account);
-                }
-
-                println!("  Status       : ✅ Node initialised (genesis block created)");
+                println!("  Status       : ✅ Node ready");
+                println!(
+                    "  Network      : 0x{}",
+                    &hex::encode(node.network_id())[..16]
+                );
+                println!(
+                    "  Role         : {}",
+                    if node.is_validator() {
+                        "validator"
+                    } else {
+                        "observer (not in the current validator committee)"
+                    }
+                );
                 println!("  Validators   : {}", node.validator_set.active_count());
                 println!("  Chain Height : {}", node.height());
                 println!();
-                println!("  Node is ready. In a full deployment, the P2P event");
-                println!("  loop would start here using libp2p + tokio.");
 
-                let chain_id = node.config.chain_id;
+                let chain_id = node.chain_id;
                 let shared_node = std::sync::Arc::new(std::sync::RwLock::new(node));
                 let rt = tokio::runtime::Runtime::new().unwrap();
 
-                // Mount Automated Block Forger (Auto-Mining Loop)
-                let forger_node = std::sync::Arc::clone(&shared_node);
+                let p2p_config = P2pConfig {
+                    listen: std::net::SocketAddr::new(p2p_ip, port),
+                    bootnodes: bootnode,
+                    max_peers: 50,
+                };
+                let p2p = match rt.block_on(P2p::start(shared_node.clone(), p2p_config)) {
+                    Ok((p2p, address)) => {
+                        println!("  P2P listening on {}", address);
+                        p2p
+                    }
+                    Err(e) => {
+                        eprintln!("  ❌ Cannot listen on P2P port {}: {}", port, e);
+                        std::process::exit(1);
+                    }
+                };
+
+                // Consensus loop. `drive` panics if an earlier panic left the node
+                // state unusable; the supervisor below then stops the process.
                 let forger = rt.spawn(async move {
                     let mut interval =
                         tokio::time::interval(tokio::time::Duration::from_millis(50));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
                         interval.tick().await;
-                        // Fail-stop: if any thread panicked while holding the node
-                        // lock, its state can no longer be trusted. Exit so the
-                        // supervisor restarts us instead of serving errors forever.
-                        let Ok(mut n) = forger_node.write() else {
-                            eprintln!("  ❌ Node state lock is poisoned by an earlier panic; shutting down.");
-                            std::process::exit(1);
-                        };
-
-                        // Prevent spamming empty blocks if there's no tx
-                        if n.mempool.is_empty() {
-                            continue;
-                        }
-
-                        // Bundle pending txns into DAG Event
-                        if n.create_event().is_ok() {
-                            // Automatically process round & forge
-                            if let Some(block) = n.try_produce_block() {
-                                println!(
-                                    "\n  🔨 FORGED BLOCK #{} | {} txns | Hash: 0x{}",
-                                    block.header.height,
-                                    block.transactions.len(),
-                                    &hex::encode(block.hash())[0..10]
-                                );
-                            }
+                        for block in tokio::task::block_in_place(|| p2p.drive()) {
+                            println!(
+                                "\n  🔨 BLOCK #{} | {} txns | Hash: 0x{} | {} peers",
+                                block.header.height,
+                                block.transactions.len(),
+                                &hex::encode(block.hash())[0..10],
+                                p2p.peer_count()
+                            );
                         }
                     }
                 });
@@ -519,6 +572,27 @@ fn main() {
                     )
                     .await;
                 });
+            }
+            NodeCommands::Genesis {
+                validators,
+                chain_id,
+                out,
+            } => {
+                let genesis = Genesis::new(chain_id, validators);
+                let json = serde_json::to_string_pretty(&genesis).expect("serialize genesis");
+                // Never overwrite: nodes with the old file would be cut off.
+                let written = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&out)
+                    .and_then(|mut f| std::io::Write::write_all(&mut f, json.as_bytes()));
+                match written {
+                    Ok(()) => println!("✅ Wrote {}. Give the same file to every node.", out),
+                    Err(e) => {
+                        eprintln!("❌ Cannot write {}: {}", out, e);
+                        std::process::exit(1);
+                    }
+                }
             }
             NodeCommands::Status => {
                 println!("⚡ Thunder Blockchain — Node Status");
@@ -594,7 +668,7 @@ fn main() {
                     println!("  [1] Check Balance");
                     println!("  [2] Request Testnet THDR (Faucet)");
                     println!("  [3] Send THDR");
-                    println!("  [4] Stake THDR & Launch Validator Node");
+                    println!("  [4] Stake 1,000 THDR (become a validator)");
                     println!("  [5] Exit");
                     print!("  > Choose an option (1-5): ");
                     std::io::Write::flush(&mut std::io::stdout()).unwrap();
@@ -757,12 +831,6 @@ fn main() {
                         }
 
                         "4" => {
-                            print!("  [🔑] Enter local port for your Validator (e.g., 9001): ");
-                            std::io::Write::flush(&mut std::io::stdout()).unwrap();
-                            let mut port_str = String::new();
-                            std::io::stdin().read_line(&mut port_str).unwrap();
-                            let local_port = port_str.trim().parse::<u16>().unwrap_or(9001);
-
                             println!(
                                 "  ⏳ Submitting a signed Stake transaction for 1,000 THDR..."
                             );
@@ -777,41 +845,14 @@ fn main() {
                             ) {
                                 Ok(tx_hash) => {
                                     println!("  ✅ Stake transaction submitted: {}", tx_hash);
-                                    println!("  🚀 Mutating terminal into Active Block Forger on Port {}...", local_port);
-
-                                    let config = thunder_network::node::NodeConfig {
-                                        data_dir: format!("/tmp/validator_node_{}", local_port),
-                                        listen_port: local_port,
-                                        ..Default::default()
-                                    };
-                                    let mut node =
-                                        thunder_network::node::Node::new(key_pair.clone(), config);
-                                    let _ = node.register_as_validator(1000000000000u64);
-
-                                    let shared_node =
-                                        std::sync::Arc::new(std::sync::RwLock::new(node));
-                                    let forger_node = std::sync::Arc::clone(&shared_node);
-
-                                    println!("  ⚡ Node is fully synced. Terminal is now locked in Forging Mode.");
-                                    loop {
-                                        std::thread::sleep(std::time::Duration::from_millis(50));
-                                        let mut n = forger_node.write().unwrap();
-
-                                        if n.mempool.is_empty() {
-                                            continue;
-                                        }
-
-                                        if n.create_event().is_ok() {
-                                            if let Some(block) = n.try_produce_block() {
-                                                println!(
-                                                    "  🔨 FORGED BLOCK #{} | {} txns | Hash: 0x{}",
-                                                    block.header.height,
-                                                    block.transactions.len(),
-                                                    &hex::encode(block.hash())[0..10]
-                                                );
-                                            }
-                                        }
-                                    }
+                                    println!("  Your key joins the validator committee in the next epoch.");
+                                    println!("  Run it as a node of this network from now on:");
+                                    println!(
+                                        "    thunder-cli node start --secret-file <key file> \\"
+                                    );
+                                    println!(
+                                        "      --genesis <genesis.json> --bootnode <host:port>"
+                                    );
                                 }
                                 Err(e) => println!("  ❌ Staking Failed: {}", e),
                             }
@@ -1393,7 +1434,7 @@ fn main() {
                                     ctx,
                                     10_000_000,
                                     10, // base fee
-                                    HashMap::new(),
+                                    BTreeMap::new(),
                                 );
 
                                 match vm.execute() {

@@ -5,7 +5,7 @@
 //  contract storage, and blockchain context access.
 // ---------------------------------------------------------------------------
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use sha3::{Digest, Sha3_256};
 
@@ -117,7 +117,7 @@ pub struct ThunderVm {
     /// Blockchain context.
     ctx: ExecutionContext,
     /// Persistent contract storage (key → value).
-    pub storage: HashMap<Vec<u8>, Vec<u8>>,
+    pub storage: BTreeMap<Vec<u8>, Vec<u8>>,
     /// Emitted logs.
     pub logs: Vec<LogEntry>,
     /// Linear sandbox memory mapped for the current execution.
@@ -133,7 +133,7 @@ pub struct ThunderVm {
     /// Balances of accounts (simplified — in production this is in WorldState).
     /// Balances known to this execution, by account id (the contract's own
     /// balance plus anything it transferred out during this run).
-    pub balances: HashMap<u64, u64>,
+    pub balances: BTreeMap<u64, u64>,
     /// Transfers requested by the contract, in order.
     pub transfers: Vec<VmTransfer>,
 }
@@ -145,9 +145,9 @@ impl ThunderVm {
         ctx: ExecutionContext,
         gas_limit: u64,
         base_fee: u64,
-        storage: HashMap<Vec<u8>, Vec<u8>>,
+        storage: BTreeMap<Vec<u8>, Vec<u8>>,
     ) -> Self {
-        let mut balances = HashMap::new();
+        let mut balances = BTreeMap::new();
         balances.insert(address_id(&ctx.contract_address), 0);
 
         Self {
@@ -583,7 +583,7 @@ pub struct VmResult {
     pub reverted: bool,
     pub revert_reason: Option<String>,
     pub logs: Vec<LogEntry>,
-    pub storage: HashMap<Vec<u8>, Vec<u8>>,
+    pub storage: BTreeMap<Vec<u8>, Vec<u8>>,
     pub transfers: Vec<VmTransfer>,
 }
 
@@ -622,7 +622,7 @@ mod tests {
     use super::*;
 
     fn run(program: Vec<Instruction>) -> Result<VmResult, VmError> {
-        ThunderVm::new(program, default_ctx(), 10_000_000, 1, HashMap::new()).execute()
+        ThunderVm::new(program, default_ctx(), 10_000_000, 1, BTreeMap::new()).execute()
     }
 
     #[test]
@@ -739,7 +739,7 @@ mod tests {
             Instruction::new(OpCode::Add),
             Instruction::new(OpCode::Halt),
         ];
-        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, HashMap::new());
+        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, BTreeMap::new());
         let result = vm.execute().unwrap();
         assert_eq!(result.return_value, Some(30));
         assert!(!result.reverted);
@@ -755,7 +755,7 @@ mod tests {
             Instruction::new(OpCode::Mul),
             Instruction::new(OpCode::Halt),
         ];
-        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, HashMap::new());
+        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, BTreeMap::new());
         let result = vm.execute().unwrap();
         assert_eq!(result.return_value, Some(60)); // (50-30) * 3
     }
@@ -767,7 +767,7 @@ mod tests {
             Instruction::with_operand(OpCode::Push, 0),
             Instruction::new(OpCode::Div),
         ];
-        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, HashMap::new());
+        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, BTreeMap::new());
         let result = vm.execute();
         assert!(result.is_err());
     }
@@ -780,7 +780,7 @@ mod tests {
             Instruction::new(OpCode::Lt),
             Instruction::new(OpCode::Halt),
         ];
-        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, HashMap::new());
+        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, BTreeMap::new());
         let result = vm.execute().unwrap();
         assert_eq!(result.return_value, Some(1)); // 10 < 20 = true
     }
@@ -795,7 +795,7 @@ mod tests {
             Instruction::with_operand(OpCode::Push, 100), // 3
             Instruction::new(OpCode::Halt),               // 4
         ];
-        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, HashMap::new());
+        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, BTreeMap::new());
         let result = vm.execute().unwrap();
         assert_eq!(result.return_value, Some(100));
     }
@@ -810,7 +810,7 @@ mod tests {
             Instruction::with_operand(OpCode::LoadLocal, 0),
             Instruction::new(OpCode::Halt),
         ];
-        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, HashMap::new());
+        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, BTreeMap::new());
         let result = vm.execute().unwrap();
         assert_eq!(result.return_value, Some(42));
     }
@@ -825,7 +825,7 @@ mod tests {
             Instruction::new(OpCode::SLoad),
             Instruction::new(OpCode::Halt),
         ];
-        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, HashMap::new());
+        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, BTreeMap::new());
         let result = vm.execute().unwrap();
         assert_eq!(result.return_value, Some(999));
     }
@@ -838,7 +838,7 @@ mod tests {
             Instruction::with_operand(OpCode::Push, 42),
             Instruction::new(OpCode::Halt),
         ];
-        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, HashMap::new());
+        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, BTreeMap::new());
         let result = vm.execute().unwrap();
         assert_eq!(result.return_value, Some(42));
         assert!(!result.reverted);
@@ -852,7 +852,7 @@ mod tests {
             Instruction::with_operand(OpCode::Push, 42),
             Instruction::new(OpCode::Halt),
         ];
-        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, HashMap::new());
+        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, BTreeMap::new());
         let result = vm.execute().unwrap();
         assert!(result.reverted);
         assert!(result.revert_reason.is_some());
@@ -866,7 +866,7 @@ mod tests {
             Instruction::new(OpCode::Add),
             Instruction::new(OpCode::Halt),
         ];
-        let mut vm = ThunderVm::new(program, default_ctx(), 3, 10, HashMap::new()); // very low gas
+        let mut vm = ThunderVm::new(program, default_ctx(), 3, 10, BTreeMap::new()); // very low gas
         let result = vm.execute();
         assert!(result.is_err());
     }
@@ -877,7 +877,7 @@ mod tests {
             Instruction::new(OpCode::Timestamp),
             Instruction::new(OpCode::Halt),
         ];
-        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, HashMap::new());
+        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, BTreeMap::new());
         let result = vm.execute().unwrap();
         assert_eq!(result.return_value, Some(1000));
     }
@@ -891,7 +891,7 @@ mod tests {
             Instruction::new(OpCode::Log),
             Instruction::new(OpCode::Halt),
         ];
-        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 1, HashMap::new());
+        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 1, BTreeMap::new());
         let result = vm.execute().unwrap();
         assert_eq!(result.logs.len(), 1);
         assert_eq!(result.logs[0].topics, vec![1001]);

@@ -18,6 +18,8 @@ services:
       - "9000"
       - "--data-dir"
       - "/app/node_data"
+      - "--p2p-host"
+      - "0.0.0.0"
       - "--rpc-host"
       - "0.0.0.0"
       - "--secret-file"

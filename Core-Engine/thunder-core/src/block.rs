@@ -34,12 +34,13 @@ pub struct BlockHeader {
     pub base_fee: u64,
     /// Absolute Total Payout received by the Validator (Base Subsidy + Priority Tips)
     pub reward: u64,
-    /// Validator's hybrid signature over the header hash.
-    pub signature: Signature,
+    /// Validator epoch and consensus round that finalised this block.
+    pub epoch: u64,
+    pub round: u64,
 }
 
 impl BlockHeader {
-    /// Compute the hash of this header (excluding the signature field).
+    /// Compute the hash of this header.
     pub fn hash(&self) -> Hash {
         let mut buf = Vec::new();
         buf.extend_from_slice(&self.height.to_le_bytes());
@@ -51,105 +52,96 @@ impl BlockHeader {
         buf.extend_from_slice(&self.validator_pubkey);
         buf.extend_from_slice(&self.base_fee.to_le_bytes());
         buf.extend_from_slice(&self.reward.to_le_bytes());
+        buf.extend_from_slice(&self.epoch.to_le_bytes());
+        buf.extend_from_slice(&self.round.to_le_bytes());
         crypto::hash_sha3_256(&buf)
     }
 }
 
 // ── Block ──────────────────────────────────────────────────────────────────
 
-/// Fixed genesis timestamp (2025-01-01T00:00:00Z). It must be a constant so
-/// every node derives the same genesis block and hash.
+/// Default genesis timestamp (2025-01-01T00:00:00Z).
 pub const GENESIS_TIMESTAMP: u64 = 1_735_689_600;
+
+/// One validator's confirmation that it derived this exact block.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockSignature {
+    pub validator: Address,
+    pub signature: Signature,
+}
 
 /// A complete block: header + ordered list of transactions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Block {
     pub header: BlockHeader,
     pub transactions: Vec<Transaction>,
+    /// Signatures over the block hash, outside the hash itself: every
+    /// validator derives the same block and then signs it. The block is proven
+    /// final once they hold more than ⅔ of the epoch's stake.
+    pub certificate: Vec<BlockSignature>,
 }
 
 impl Block {
-    /// Create the genesis block (height 0, no predecessor, no transactions).
-    pub fn genesis() -> Self {
-        let header = BlockHeader {
-            height: 0,
-            timestamp: GENESIS_TIMESTAMP,
-            prev_hash: [0u8; 32],
-            state_root: [0u8; 32],
-            tx_root: [0u8; 32],
-            validator: [0u8; 32],
-            validator_pubkey: Vec::new(),
-            base_fee: 1,                // Genesis minimum 1 Gwei Base Fee
-            reward: 50 * 1_000_000_000, // Genesis standard 50 THDR subsidy tracking 9-Decimals natively
-            signature: Vec::new(),
-        };
-        Self {
-            header,
-            transactions: Vec::new(),
-        }
-    }
-
-    /// Create a new block on top of the given previous block.
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        prev_block: &Block,
-        transactions: Vec<Transaction>,
-        state_root: Hash,
-        validator: Address,
-        validator_pubkey: PublicKey,
+    /// Create the genesis block. `config_hash` commits to the genesis file, so
+    /// networks with different rules can never share a chain.
+    pub fn genesis(
+        config_hash: Hash,
         timestamp: u64,
-        base_fee: u64,
-        reward: u64,
+        state_root: Hash,
+        transactions: Vec<Transaction>,
     ) -> Self {
-        let tx_hashes: Vec<Hash> = transactions.iter().map(|tx| tx.hash()).collect();
-        let tx_root = merkle::compute_merkle_root(&tx_hashes);
-
-        let header = BlockHeader {
-            height: prev_block.header.height + 1,
-            timestamp,
-            prev_hash: prev_block.header.hash(),
-            state_root,
-            tx_root,
-            validator,
-            validator_pubkey,
-            base_fee,
-            reward,
-            signature: Vec::new(), // Placeholder — must be signed afterwards.
-        };
-
         Self {
-            header,
+            header: BlockHeader {
+                height: 0,
+                timestamp,
+                prev_hash: config_hash,
+                state_root,
+                tx_root: tx_root(&transactions),
+                validator: [0u8; 32],
+                validator_pubkey: Vec::new(),
+                base_fee: 1,                // Genesis minimum 1 Gwei Base Fee
+                reward: 50 * 1_000_000_000, // Genesis standard 50 THDR subsidy tracking 9-Decimals natively
+                epoch: 0,
+                round: 0,
+            },
             transactions,
+            certificate: Vec::new(),
         }
     }
 
-    /// Sign this block's header in-place with the validator's key pair.
+    /// Add this key's signature to the certificate (at most once).
     pub fn sign(&mut self, key_pair: &crypto::KeyPair) {
-        let hash = self.header.hash();
-        self.header.signature = key_pair.sign(&hash);
+        let validator = key_pair.address();
+        if self.certificate.iter().all(|s| s.validator != validator) {
+            let signature = key_pair.sign(&signing_message(&self.hash()));
+            self.certificate.push(BlockSignature {
+                validator,
+                signature,
+            });
+        }
     }
 
-    /// Verify the block's header signature and validator address binding.
-    pub fn verify_signature(&self) -> bool {
-        if self.header.validator != crypto::address_from_public_key(&self.header.validator_pubkey) {
-            return false;
-        }
-        let hash = self.header.hash();
-        crypto::verify_signature(&self.header.validator_pubkey, &hash, &self.header.signature)
+    /// Whether `signature` is `public_key`'s confirmation of this block.
+    pub fn verify_signature(&self, public_key: &PublicKey, signature: &Signature) -> bool {
+        crypto::verify_signature(public_key, &signing_message(&self.hash()), signature)
     }
 
     /// The block hash (same as header hash).
     pub fn hash(&self) -> Hash {
         self.header.hash()
     }
+}
 
-    /// Verify internal consistency: tx_root matches the transactions.
-    pub fn verify_tx_root(&self) -> bool {
-        let tx_hashes: Vec<Hash> = self.transactions.iter().map(|tx| tx.hash()).collect();
-        let expected = merkle::compute_merkle_root(&tx_hashes);
-        expected == self.header.tx_root
-    }
+/// Domain-separated, so a block signature cannot double as a signature on a
+/// transaction or event.
+fn signing_message(hash: &Hash) -> Vec<u8> {
+    [b"thunder-block-v1".as_slice(), hash].concat()
+}
+
+/// Merkle root of the transaction hashes.
+pub fn tx_root(transactions: &[Transaction]) -> Hash {
+    let hashes: Vec<Hash> = transactions.iter().map(|tx| tx.hash()).collect();
+    merkle::compute_merkle_root(&hashes)
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
@@ -160,71 +152,25 @@ mod tests {
     use crate::crypto::KeyPair;
 
     #[test]
-    fn test_genesis_block() {
-        let genesis = Block::genesis();
-        assert_eq!(genesis.header.height, 0);
-        assert_eq!(genesis.header.prev_hash, [0u8; 32]);
-        assert!(genesis.transactions.is_empty());
+    fn test_genesis_depends_on_config_and_state() {
+        let make = |config, root| Block::genesis([config; 32], 1, [root; 32], vec![]).hash();
+        assert_eq!(make(1, 1), make(1, 1));
+        assert_ne!(make(1, 1), make(2, 1));
+        assert_ne!(make(1, 1), make(1, 2));
     }
 
     #[test]
-    fn test_block_creation_and_signing() {
+    fn test_block_signatures() {
         let validator = KeyPair::generate();
-        let genesis = Block::genesis();
-
-        let mut block = Block::new(
-            &genesis,
-            Vec::new(),
-            [0u8; 32],
-            validator.address(),
-            validator.public_key(),
-            1000,
-            1,
-            5000000,
-        );
+        let mut block = Block::genesis([0; 32], 1, [0; 32], vec![]);
         block.sign(&validator);
+        block.sign(&validator);
+        assert_eq!(block.certificate.len(), 1);
 
-        assert_eq!(block.header.height, 1);
-        assert!(block.verify_signature());
-        assert!(block.verify_tx_root());
-    }
-
-    #[test]
-    fn test_block_hash_deterministic() {
-        let genesis = Block::genesis();
-        assert_eq!(genesis.hash(), genesis.hash());
-    }
-
-    #[test]
-    fn test_block_chain_links() {
-        let validator = KeyPair::generate();
-        let genesis = Block::genesis();
-
-        let mut b1 = Block::new(
-            &genesis,
-            Vec::new(),
-            [0u8; 32],
-            validator.address(),
-            validator.public_key(),
-            100,
-            1,
-            5000000,
-        );
-        b1.sign(&validator);
-
-        let mut b2 = Block::new(
-            &b1,
-            Vec::new(),
-            [0u8; 32],
-            validator.address(),
-            validator.public_key(),
-            200,
-            1,
-            5000000,
-        );
-        b2.sign(&validator);
-
-        assert_eq!(b2.header.prev_hash, b1.hash());
-        assert_eq!(b2.header.height, 2);
+        let signature = block.certificate[0].signature.clone();
+        assert!(block.verify_signature(&validator.public_key(), &signature));
+        assert!(!block.verify_signature(&KeyPair::generate().public_key(), &signature));
+        block.header.reward += 1;
+        assert!(!block.verify_signature(&validator.public_key(), &signature));
     }
 }

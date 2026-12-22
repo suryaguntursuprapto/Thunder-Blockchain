@@ -4,7 +4,7 @@
 //  A thin wrapper around `rocksdb` providing a clean key-value API.
 // ---------------------------------------------------------------------------
 
-use rocksdb::{Options, DB};
+use rocksdb::{Direction, IteratorMode, Options, WriteBatch, WriteOptions, DB};
 
 /// Persistent key-value storage backed by RocksDB.
 pub struct Storage {
@@ -22,6 +22,37 @@ impl Storage {
 
         let db = DB::open(&opts, path).expect("failed to open RocksDB");
         Self { db }
+    }
+
+    /// Apply all writes or none, even if the process or machine dies halfway.
+    /// `None` deletes the key. Returns once the data is on disk.
+    pub fn write_batch(&self, writes: &[(Vec<u8>, Option<Vec<u8>>)]) {
+        let mut batch = WriteBatch::default();
+        for (key, value) in writes {
+            match value {
+                Some(value) => batch.put(key, value),
+                None => batch.delete(key),
+            }
+        }
+        let mut options = WriteOptions::default();
+        options.set_sync(true);
+        self.db
+            .write_opt(batch, &options)
+            .expect("RocksDB batch write failed");
+    }
+
+    /// All entries whose key starts with `prefix`, in key order.
+    pub fn scan_prefix(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.db
+            .iterator(IteratorMode::From(prefix, Direction::Forward))
+            .map(|entry| entry.expect("RocksDB scan failed"))
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .map(|(key, value)| (key.into_vec(), value.into_vec()))
+            .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.db.iterator(IteratorMode::Start).next().is_none()
     }
 
     /// Store a key-value pair.
@@ -88,6 +119,26 @@ mod tests {
         store.put(b"key3", b"old");
         store.put(b"key3", b"new");
         assert_eq!(store.get(b"key3"), Some(b"new".to_vec()));
+    }
+
+    #[test]
+    fn test_batch_and_prefix_scan() {
+        let store = temp_storage();
+        assert!(store.is_empty());
+        store.put(b"b:1", b"old");
+        store.write_batch(&[
+            (b"a:2".to_vec(), Some(b"y".to_vec())),
+            (b"a:1".to_vec(), Some(b"x".to_vec())),
+            (b"b:1".to_vec(), None),
+        ]);
+        assert_eq!(
+            store.scan_prefix(b"a:"),
+            vec![
+                (b"a:1".to_vec(), b"x".to_vec()),
+                (b"a:2".to_vec(), b"y".to_vec())
+            ]
+        );
+        assert!(!store.contains(b"b:1"));
     }
 
     #[test]

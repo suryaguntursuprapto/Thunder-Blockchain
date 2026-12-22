@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y pkg-config libssl-dev cmake build-essen
 COPY . .
 
 # Build the release binary
-RUN cargo build --release --workspace
+RUN cargo build --release --locked --workspace
 
 # Runtime Stage
 FROM debian:bookworm-slim
@@ -20,7 +20,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 
 # Copy the compiled binary from the builder
 COPY --from=builder /app/target/release/thunder-cli /usr/local/bin/thunder-cli
-COPY --from=builder /app/Core-Engine/contracts /app/Core-Engine/contracts
 
 # Run as an unprivileged user; the data directory must be writable by it.
 RUN useradd --system --uid 10001 --home-dir /app thunder \

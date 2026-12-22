@@ -6,9 +6,10 @@
 // ---------------------------------------------------------------------------
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::crypto::{self, Address, Hash};
+use crate::state_hash::StateHash;
 use crate::storage::Storage;
 use crate::transaction::{Transaction, TransactionKind};
 use thunder_vm::{CompiledContract, ExecutionContext, ThunderVm};
@@ -75,8 +76,9 @@ pub struct Account {
     pub code_hash: Hash,
     /// Contract bytecode (empty for plain accounts).
     pub code: Vec<u8>,
-    /// Contract key-value storage.
-    pub storage: HashMap<Vec<u8>, Vec<u8>>,
+    /// Contract key-value storage. Ordered, so that every node serialises (and
+    /// therefore hashes) an account to the same bytes.
+    pub storage: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 impl Account {
@@ -87,7 +89,7 @@ impl Account {
             nonce: 0,
             code_hash: [0u8; 32],
             code: Vec::new(),
-            storage: HashMap::new(),
+            storage: BTreeMap::new(),
         }
     }
 
@@ -119,7 +121,7 @@ pub struct WorldState {
     /// In-memory cache of modified accounts (flushed on commit).
     cache: HashMap<Address, Account>,
     /// Dynamically tracked system contracts (e.g. StakingPool)
-    pub system_contracts: HashMap<String, Address>,
+    pub system_contracts: BTreeMap<String, Address>,
     /// While executing a transaction: the previous cache entry of every
     /// account it modified, so a failed execution can be rolled back.
     journal: Option<HashMap<Address, Option<Account>>>,
@@ -127,16 +129,25 @@ pub struct WorldState {
     id_cache: HashMap<u64, Address>,
     /// Ids registered by the transaction being executed (for rollback).
     id_journal: Option<Vec<u64>>,
+    /// Running hash of everything committed so far.
+    committed_hash: StateHash,
 }
+
+const SYSTEM_CONTRACTS_KEY: &[u8] = b"system_contracts";
+const STATE_HASH_KEY: &[u8] = b"state_hash";
 
 impl WorldState {
     /// Open or create the world state backed by LevelDB at the given path.
     pub fn new(db_path: &str) -> Self {
         let storage = Storage::new(db_path);
-        let system_contracts = match storage.get(b"system_contracts") {
+        let system_contracts = match storage.get(SYSTEM_CONTRACTS_KEY) {
             Some(bytes) => bincode::deserialize(&bytes).unwrap_or_default(),
-            None => HashMap::new(),
+            None => BTreeMap::new(),
         };
+        let committed_hash = storage
+            .get(STATE_HASH_KEY)
+            .and_then(|bytes| StateHash::from_bytes(&bytes))
+            .unwrap_or_default();
         Self {
             storage,
             cache: HashMap::new(),
@@ -144,6 +155,7 @@ impl WorldState {
             journal: None,
             id_cache: HashMap::new(),
             id_journal: None,
+            committed_hash,
         }
     }
 
@@ -605,38 +617,87 @@ impl WorldState {
         Ok(())
     }
 
-    /// Commit the in-memory cache to persistent storage.
-    pub fn commit(&mut self) {
-        for (address, account) in self.cache.drain() {
-            let key = Self::account_key(&address);
-            let value = bincode::serialize(&account).expect("serialize account");
-            self.storage.put(&key, &value);
-        }
-
-        for (id, address) in self.id_cache.drain() {
-            self.storage.put(&Self::id_key(id), &address);
-        }
-
-        let sys_value =
-            bincode::serialize(&self.system_contracts).expect("serialize system contracts");
-        self.storage.put(b"system_contracts", &sys_value);
+    /// Run a genesis transaction. The genesis block is defined by the genesis
+    /// file, not signed by anyone, so signature, nonce and fees do not apply.
+    pub fn apply_genesis(&mut self, tx: &Transaction, block: &BlockContext) -> Result<(), String> {
+        self.execute(tx, block, MAX_TX_GAS)
+            .map(|_| ())
+            .map_err(|failure| failure.reason)
     }
 
-    /// Compute a simple state root (hash of all cached accounts).
+    /// Uncommitted changes as raw key-value writes; unchanged values left out.
+    fn pending_writes(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let accounts = self.cache.iter().map(|(address, account)| {
+            let value = bincode::serialize(account).expect("serialize account");
+            (Self::account_key(address), value)
+        });
+        let ids = self
+            .id_cache
+            .iter()
+            .map(|(id, address)| (Self::id_key(*id), address.to_vec()));
+        let system_contracts = (
+            SYSTEM_CONTRACTS_KEY.to_vec(),
+            bincode::serialize(&self.system_contracts).expect("serialize system contracts"),
+        );
+        accounts
+            .chain(ids)
+            .chain([system_contracts])
+            .filter(|(key, value)| self.storage.get(key).as_ref() != Some(value))
+            .collect()
+    }
+
+    fn hash_with(&self, writes: &BTreeMap<Vec<u8>, Vec<u8>>) -> StateHash {
+        let mut hash = self.committed_hash.clone();
+        for (key, value) in writes {
+            if let Some(previous) = self.storage.get(key) {
+                hash.remove(key, &previous);
+            }
+            hash.add(key, value);
+        }
+        hash
+    }
+
+    /// Hash of the *entire* state including uncommitted changes. Any
+    /// difference in any account changes it.
     pub fn compute_state_root(&self) -> Hash {
-        let mut data = Vec::new();
-        let mut sorted_keys: Vec<&Address> = self.cache.keys().collect();
-        sorted_keys.sort();
-        for addr in sorted_keys {
-            data.extend_from_slice(addr);
-            let account = &self.cache[addr];
-            let serialized = bincode::serialize(account).unwrap_or_default();
-            data.extend_from_slice(&serialized);
-        }
-        if data.is_empty() {
-            return [0u8; 32];
-        }
-        crypto::hash_sha3_256(&data)
+        self.hash_with(&self.pending_writes()).root()
+    }
+
+    /// Persist all changes together with `extra` entries (such as the block
+    /// that caused them) in one atomic write.
+    pub fn commit_with(&mut self, extra: Vec<(Vec<u8>, Option<Vec<u8>>)>) {
+        let writes = self.pending_writes();
+        self.committed_hash = self.hash_with(&writes);
+        let mut batch: Vec<_> = writes.into_iter().map(|(k, v)| (k, Some(v))).collect();
+        batch.push((
+            STATE_HASH_KEY.to_vec(),
+            Some(self.committed_hash.to_bytes()),
+        ));
+        batch.extend(extra);
+        self.storage.write_batch(&batch);
+        self.cache.clear();
+        self.id_cache.clear();
+    }
+
+    /// Commit the in-memory cache to persistent storage.
+    pub fn commit(&mut self) {
+        self.commit_with(Vec::new());
+    }
+
+    /// Throw away every uncommitted change.
+    pub fn discard(&mut self) {
+        self.cache.clear();
+        self.id_cache.clear();
+        self.system_contracts = self
+            .storage
+            .get(SYSTEM_CONTRACTS_KEY)
+            .and_then(|bytes| bincode::deserialize(&bytes).ok())
+            .unwrap_or_default();
+    }
+
+    /// The database, for node data that must stay in step with the state.
+    pub fn storage(&self) -> &Storage {
+        &self.storage
     }
 
     // ── Internal helpers ───────────────────────────────────────────────
@@ -1177,5 +1238,62 @@ mod tests {
             result,
             Err(StateError::InsufficientBalance { .. })
         ));
+    }
+
+    #[test]
+    fn test_state_root_covers_the_whole_state() {
+        let a = [1u8; 32];
+        let b = [2u8; 32];
+        // The same final state must give the same root, however it was built.
+        let mut one = temp_state();
+        one.set_account(&a, Account::with_balance(5));
+        one.set_account(&b, Account::with_balance(7));
+        let uncommitted = one.compute_state_root();
+        one.commit();
+        assert_eq!(one.compute_state_root(), uncommitted);
+
+        let mut two = temp_state();
+        two.set_account(&b, Account::with_balance(99));
+        two.commit();
+        two.set_account(&b, Account::with_balance(7));
+        two.commit();
+        two.set_account(&a, Account::with_balance(5));
+        assert_eq!(two.compute_state_root(), uncommitted);
+
+        // A difference in an account no recent block touched still shows.
+        let mut three = temp_state();
+        three.set_account(&a, Account::with_balance(6));
+        three.commit();
+        three.set_account(&b, Account::with_balance(7));
+        assert_ne!(three.compute_state_root(), uncommitted);
+    }
+
+    #[test]
+    fn test_state_root_ignores_storage_insertion_order() {
+        let root = |keys: &[u8]| {
+            let mut state = temp_state();
+            let mut account = Account::new();
+            for k in keys {
+                account.storage.insert(vec![*k], vec![*k]);
+            }
+            state.set_account(&[1; 32], account);
+            state.compute_state_root()
+        };
+        let forward: Vec<u8> = (0..50).collect();
+        let backward: Vec<u8> = (0..50).rev().collect();
+        assert_eq!(root(&forward), root(&backward));
+    }
+
+    #[test]
+    fn test_discard_restores_the_committed_state() {
+        let mut state = temp_state();
+        state.set_account(&[1; 32], Account::with_balance(5));
+        state.commit();
+        let root = state.compute_state_root();
+        state.set_account(&[1; 32], Account::with_balance(6));
+        state.system_contracts.insert("X".into(), [3; 32]);
+        state.discard();
+        assert_eq!(state.compute_state_root(), root);
+        assert_eq!(state.get_balance(&[1; 32]), 5);
     }
 }

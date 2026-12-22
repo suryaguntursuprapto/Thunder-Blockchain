@@ -32,7 +32,7 @@ pub enum TransactionKind {
 // ── Transaction ────────────────────────────────────────────────────────────
 
 /// A single transaction on the Thunder Blockchain.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Transaction {
     /// Chain ID for replay protection (e.g., 1 = Mainnet, 2 = Testnet)
     pub chain_id: u64,

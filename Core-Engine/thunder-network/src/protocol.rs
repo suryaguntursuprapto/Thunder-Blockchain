@@ -7,42 +7,45 @@
 use serde::{Deserialize, Serialize};
 
 use thunder_consensus::types::Event;
-use thunder_core::block::Block;
+use thunder_core::block::{Block, BlockSignature};
 use thunder_core::crypto::Hash;
 use thunder_core::transaction::Transaction;
 
 /// Messages exchanged between peers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum NetworkMessage {
-    /// A new transaction broadcast.
-    NewTransaction(Transaction),
-
-    /// A consensus event to be added to the DAG.
-    SyncEvent(Event),
-
-    /// Request events that this peer is missing.
-    RequestEvents {
-        /// Hashes of events the requester already has.
-        known_hashes: Vec<Hash>,
+    /// Sent once a second: where the sender is.
+    Status {
+        height: u64,
+        epoch: u64,
+        /// Hash of its latest events; differs if one side misses some.
+        events_digest: Hash,
     },
 
-    /// Response with events the requester was missing.
-    ResponseEvents { events: Vec<Event> },
+    /// A new pending transaction.
+    Transaction(Box<Transaction>),
 
-    /// A new finalised block announcement.
-    NewBlock(Block),
+    /// A new consensus event.
+    Event(Box<Event>),
 
-    /// Request a block by height.
-    RequestBlock { height: u64 },
+    /// Ask for the events of `epoch` that are not in the past of `known`.
+    GetEvents {
+        epoch: u64,
+        known: Vec<Hash>,
+    },
+    Events(Vec<Event>),
 
-    /// Response with the requested block.
-    ResponseBlock { block: Option<Block> },
+    /// A validator confirms the block at `height`.
+    BlockSignature {
+        height: u64,
+        signature: BlockSignature,
+    },
 
-    /// Ping (keepalive).
-    Ping,
-
-    /// Pong (keepalive response).
-    Pong,
+    /// Ask for a finalised block.
+    GetBlock {
+        height: u64,
+    },
+    Block(Option<Box<Block>>),
 }
 
 impl NetworkMessage {

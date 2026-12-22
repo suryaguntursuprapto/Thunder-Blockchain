@@ -833,15 +833,11 @@ mod tests {
                     .as_nanos(),
                 id
             ),
-            listen_port: 3000,
-            max_peers: 5,
-            min_stake: 1000,
-            chain_id: 1,
         };
         let kp = KeyPair::generate();
-        let node = std::sync::Arc::new(std::sync::RwLock::new(thunder_network::node::Node::new(
-            kp, config,
-        )));
+        let genesis = thunder_network::genesis::Genesis::single(&kp);
+        let node = thunder_network::node::Node::open(kp, config, &genesis).unwrap();
+        let node = std::sync::Arc::new(std::sync::RwLock::new(node));
         Arc::new(RwLock::new(RpcContext::new(1, "0x0".to_string(), node)))
     }
 

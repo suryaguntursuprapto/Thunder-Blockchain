@@ -41,16 +41,6 @@ hex = "0.4"
 rocksdb = "0.21.0"
 
 # Networking
-libp2p = { version = "0.56", features = [
-    "tokio",
-    "gossipsub",
-    "kad",
-    "noise",
-    "tcp",
-    "yamux",
-    "identify",
-    "macros",
-] }
 tokio = { version = "1.0", features = ["full"] }
 reqwest = { version = "0.11", features = ["json", "blocking"] }
 
@@ -69,3 +59,13 @@ chrono = { version = "0.4", features = ["serde"] }
 [profile.release]
 # Balances and stakes are plain integers: panic on overflow, never wrap.
 overflow-checks = true
+
+# Signature checks dominate the tests; unoptimised they are ~20x slower.
+[profile.dev.package.fips204]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3

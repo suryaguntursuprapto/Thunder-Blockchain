@@ -17,7 +17,7 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::Sha512;
 use thiserror::Error;
-use thunder_core::crypto::{self, KeyPair, PublicKey, Signature};
+use thunder_core::crypto::{self, Hash, KeyPair, PublicKey, Signature};
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
 
 use crate::protocol::NetworkMessage;
@@ -33,10 +33,8 @@ pub enum TransportError {
     MalformedPayload(String),
     #[error("AEAD encryption failed")]
     EncryptionFailed,
-    #[error("AEAD decryption failed (tampered frame or wrong key)")]
+    #[error("AEAD decryption failed (tampered, replayed or reordered frame)")]
     DecryptionFailed,
-    #[error("nonce replay or out-of-order frame detected")]
-    ReplayDetected,
     #[error("serialization error: {0}")]
     Serialization(String),
 }
@@ -59,23 +57,18 @@ pub struct ServerHello {
     pub signature: Signature,
 }
 
-/// Authenticated, encrypted P2P network frame.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EncryptedFrame {
-    pub seq: u64,
-    pub ciphertext: Vec<u8>,
-}
-
 /// Initiator state for a Hybrid X25519 + ML-KEM-768 handshake.
 pub struct HandshakeInitiator {
     x25519_secret: EphemeralSecret,
     client_hello: ClientHello,
+    network_id: Hash,
     mlkem_dk: ml_kem_768::DecapsKey,
 }
 
 impl HandshakeInitiator {
     /// Start a new authenticated hybrid PQ handshake using the local node's identity `KeyPair`.
-    pub fn new(identity: &KeyPair) -> Result<Self, TransportError> {
+    /// `network_id` is the genesis block hash; peers of other networks are refused.
+    pub fn new(identity: &KeyPair, network_id: Hash) -> Result<Self, TransportError> {
         let x25519_secret = EphemeralSecret::random_from_rng(OsRng);
         let x25519_pk = X25519PublicKey::from(&x25519_secret).to_bytes();
 
@@ -83,7 +76,7 @@ impl HandshakeInitiator {
             ml_kem_768::KG::try_keygen().map_err(|e| TransportError::KemError(e.to_string()))?;
         let mlkem_ek_bytes = mlkem_ek.into_bytes().to_vec();
 
-        let transcript = client_transcript(&x25519_pk, &mlkem_ek_bytes);
+        let transcript = client_transcript(&network_id, &x25519_pk, &mlkem_ek_bytes);
         let signature = identity.sign(&transcript);
 
         let client_hello = ClientHello {
@@ -96,6 +89,7 @@ impl HandshakeInitiator {
         Ok(Self {
             x25519_secret,
             client_hello,
+            network_id,
             mlkem_dk,
         })
     }
@@ -108,10 +102,11 @@ impl HandshakeInitiator {
     /// Complete the handshake upon receiving the peer's `ServerHello`.
     pub fn finish(self, server_hello: &ServerHello) -> Result<SecureSession, TransportError> {
         let server_transcript = server_transcript(
-            &self.client_hello.x25519_pk,
-            &self.client_hello.mlkem_ek,
+            &self.network_id,
+            &self.client_hello,
             &server_hello.x25519_pk,
             &server_hello.mlkem_ct,
+            &server_hello.identity_pk,
         );
         if !crypto::verify_signature(
             &server_hello.identity_pk,
@@ -156,9 +151,11 @@ impl HandshakeResponder {
     /// Verify `ClientHello`, encapsulate a hybrid shared secret, and establish a `SecureSession`.
     pub fn accept(
         identity: &KeyPair,
+        network_id: &Hash,
         client_hello: &ClientHello,
     ) -> Result<(ServerHello, SecureSession), TransportError> {
-        let c_transcript = client_transcript(&client_hello.x25519_pk, &client_hello.mlkem_ek);
+        let c_transcript =
+            client_transcript(network_id, &client_hello.x25519_pk, &client_hello.mlkem_ek);
         if !crypto::verify_signature(
             &client_hello.identity_pk,
             &c_transcript,
@@ -185,10 +182,11 @@ impl HandshakeResponder {
         let x25519_ss = x25519_secret.diffie_hellman(&peer_x25519);
 
         let s_transcript = server_transcript(
-            &client_hello.x25519_pk,
-            &client_hello.mlkem_ek,
+            network_id,
+            client_hello,
             &server_x25519_pk,
             &mlkem_ct_bytes,
+            &identity.public_key(),
         );
         let signature = identity.sign(&s_transcript);
 
@@ -210,57 +208,70 @@ impl HandshakeResponder {
 
 /// An established encrypted P2P session backed by ChaCha20-Poly1305 (256-bit).
 pub struct SecureSession {
-    tx_cipher: ChaCha20Poly1305,
-    rx_cipher: ChaCha20Poly1305,
-    tx_seq: u64,
-    rx_seq_expected: u64,
+    sealer: FrameSealer,
+    opener: FrameOpener,
     pub peer_identity_pk: PublicKey,
+}
+
+/// Encrypting half of a session.
+pub struct FrameSealer {
+    cipher: ChaCha20Poly1305,
+    seq: u64,
+}
+
+/// Decrypting half of a session.
+pub struct FrameOpener {
+    cipher: ChaCha20Poly1305,
+    seq: u64,
 }
 
 impl SecureSession {
     fn new(tx_key: [u8; 32], rx_key: [u8; 32], peer_identity_pk: PublicKey) -> Self {
         Self {
-            tx_cipher: ChaCha20Poly1305::new(Key::from_slice(&tx_key)),
-            rx_cipher: ChaCha20Poly1305::new(Key::from_slice(&rx_key)),
-            tx_seq: 0,
-            rx_seq_expected: 0,
+            sealer: FrameSealer {
+                cipher: ChaCha20Poly1305::new(Key::from_slice(&tx_key)),
+                seq: 0,
+            },
+            opener: FrameOpener {
+                cipher: ChaCha20Poly1305::new(Key::from_slice(&rx_key)),
+                seq: 0,
+            },
             peer_identity_pk,
         }
     }
 
-    /// Encrypt and authenticate a `NetworkMessage` into an `EncryptedFrame`.
-    pub fn seal_message(&mut self, msg: &NetworkMessage) -> Result<EncryptedFrame, TransportError> {
-        let plaintext = msg.to_bytes();
-        let seq = self.tx_seq;
-        self.tx_seq = self
-            .tx_seq
+    /// Separate the directions, so both can be used at the same time.
+    pub fn split(self) -> (FrameSealer, FrameOpener) {
+        (self.sealer, self.opener)
+    }
+}
+
+impl FrameSealer {
+    /// Encrypt and authenticate a message.
+    pub fn seal(&mut self, msg: &NetworkMessage) -> Result<Vec<u8>, TransportError> {
+        let nonce = seq_to_nonce(self.seq);
+        self.seq = self
+            .seq
             .checked_add(1)
             .ok_or(TransportError::EncryptionFailed)?;
-        let nonce = seq_to_nonce(seq);
-        let ciphertext = self
-            .tx_cipher
-            .encrypt(&nonce, plaintext.as_ref())
-            .map_err(|_| TransportError::EncryptionFailed)?;
-        Ok(EncryptedFrame { seq, ciphertext })
+        self.cipher
+            .encrypt(&nonce, msg.to_bytes().as_ref())
+            .map_err(|_| TransportError::EncryptionFailed)
     }
+}
 
-    /// Decrypt and authenticate an `EncryptedFrame` back into a `NetworkMessage`.
-    pub fn open_message(
-        &mut self,
-        frame: &EncryptedFrame,
-    ) -> Result<NetworkMessage, TransportError> {
-        if frame.seq != self.rx_seq_expected {
-            return Err(TransportError::ReplayDetected);
-        }
-        let nonce = seq_to_nonce(frame.seq);
+impl FrameOpener {
+    /// Decrypt the next message. Frames are numbered implicitly, so replayed,
+    /// dropped or reordered frames fail to decrypt.
+    pub fn open(&mut self, frame: &[u8]) -> Result<NetworkMessage, TransportError> {
         let plaintext = self
-            .rx_cipher
-            .decrypt(&nonce, frame.ciphertext.as_ref())
+            .cipher
+            .decrypt(&seq_to_nonce(self.seq), frame)
             .map_err(|_| TransportError::DecryptionFailed)?;
-        self.rx_seq_expected = self
-            .rx_seq_expected
+        self.seq = self
+            .seq
             .checked_add(1)
-            .ok_or(TransportError::ReplayDetected)?;
+            .ok_or(TransportError::DecryptionFailed)?;
         NetworkMessage::from_bytes(&plaintext)
             .map_err(|e| TransportError::Serialization(e.to_string()))
     }
@@ -272,27 +283,36 @@ fn seq_to_nonce(seq: u64) -> Nonce {
     *Nonce::from_slice(&nonce_bytes)
 }
 
-fn client_transcript(x25519_pk: &[u8; 32], mlkem_ek: &[u8]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(64 + mlkem_ek.len());
-    buf.extend_from_slice(b"thunder-pq-kem-v1-client");
-    buf.extend_from_slice(x25519_pk);
-    buf.extend_from_slice(mlkem_ek);
-    buf
+fn client_transcript(network_id: &Hash, x25519_pk: &[u8; 32], mlkem_ek: &[u8]) -> Vec<u8> {
+    [
+        b"thunder-pq-kem-v2-client".as_slice(),
+        network_id,
+        x25519_pk,
+        mlkem_ek,
+    ]
+    .concat()
 }
 
+/// Covers both identities. Otherwise an attacker could put its own identity on
+/// someone else's hello, and the two ends would disagree on who is talking.
 fn server_transcript(
-    client_x25519_pk: &[u8; 32],
-    client_mlkem_ek: &[u8],
+    network_id: &Hash,
+    client_hello: &ClientHello,
     server_x25519_pk: &[u8; 32],
     server_mlkem_ct: &[u8],
+    server_identity: &PublicKey,
 ) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(96 + client_mlkem_ek.len() + server_mlkem_ct.len());
-    buf.extend_from_slice(b"thunder-pq-kem-v1-server");
-    buf.extend_from_slice(client_x25519_pk);
-    buf.extend_from_slice(client_mlkem_ek);
-    buf.extend_from_slice(server_x25519_pk);
-    buf.extend_from_slice(server_mlkem_ct);
-    buf
+    [
+        b"thunder-pq-kem-v2-server".as_slice(),
+        network_id,
+        &client_hello.x25519_pk,
+        &client_hello.mlkem_ek,
+        &client_hello.identity_pk,
+        server_x25519_pk,
+        server_mlkem_ct,
+        server_identity,
+    ]
+    .concat()
 }
 
 fn derive_session_keys(
@@ -320,38 +340,37 @@ fn derive_session_keys(
 mod tests {
     use super::*;
 
+    const NET: Hash = [1; 32];
+
     #[test]
     fn test_hybrid_kem_handshake_and_encrypted_exchange() {
         let client_id = KeyPair::generate();
         let server_id = KeyPair::generate();
 
-        let initiator = HandshakeInitiator::new(&client_id).unwrap();
+        let initiator = HandshakeInitiator::new(&client_id, NET).unwrap();
         let (server_hello, mut server_session) =
-            HandshakeResponder::accept(&server_id, initiator.client_hello()).unwrap();
+            HandshakeResponder::accept(&server_id, &NET, initiator.client_hello()).unwrap();
         let mut client_session = initiator.finish(&server_hello).unwrap();
 
         assert_eq!(client_session.peer_identity_pk, server_id.public_key());
         assert_eq!(server_session.peer_identity_pk, client_id.public_key());
 
-        let msg = NetworkMessage::RequestBlock { height: 42 };
-        let frame = client_session.seal_message(&msg).unwrap();
-        let decrypted = server_session.open_message(&frame).unwrap();
-        assert!(matches!(
-            decrypted,
-            NetworkMessage::RequestBlock { height: 42 }
-        ));
+        let msg = NetworkMessage::GetBlock { height: 42 };
+        let frame = client_session.sealer.seal(&msg).unwrap();
+        let decrypted = server_session.opener.open(&frame).unwrap();
+        assert!(matches!(decrypted, NetworkMessage::GetBlock { height: 42 }));
 
         // Replay of the same frame must fail
         assert!(matches!(
-            server_session.open_message(&frame),
-            Err(TransportError::ReplayDetected)
+            server_session.opener.open(&frame),
+            Err(TransportError::DecryptionFailed)
         ));
 
         // Bidirectional check (server -> client)
-        let pong = NetworkMessage::Pong;
-        let reply_frame = server_session.seal_message(&pong).unwrap();
-        let opened = client_session.open_message(&reply_frame).unwrap();
-        assert!(matches!(opened, NetworkMessage::Pong));
+        let pong = NetworkMessage::Block(None);
+        let reply_frame = server_session.sealer.seal(&pong).unwrap();
+        let opened = client_session.opener.open(&reply_frame).unwrap();
+        assert!(matches!(opened, NetworkMessage::Block(None)));
     }
 
     #[test]
@@ -359,16 +378,44 @@ mod tests {
         let client_id = KeyPair::generate();
         let server_id = KeyPair::generate();
 
-        let initiator = HandshakeInitiator::new(&client_id).unwrap();
+        let initiator = HandshakeInitiator::new(&client_id, NET).unwrap();
         let (server_hello, mut server_session) =
-            HandshakeResponder::accept(&server_id, initiator.client_hello()).unwrap();
+            HandshakeResponder::accept(&server_id, &NET, initiator.client_hello()).unwrap();
         let mut client_session = initiator.finish(&server_hello).unwrap();
 
-        let mut frame = client_session.seal_message(&NetworkMessage::Ping).unwrap();
-        frame.ciphertext[0] ^= 0xff;
+        let mut frame = client_session
+            .sealer
+            .seal(&NetworkMessage::Block(None))
+            .unwrap();
+        frame[0] ^= 0xff;
         assert!(matches!(
-            server_session.open_message(&frame),
+            server_session.opener.open(&frame),
             Err(TransportError::DecryptionFailed)
+        ));
+    }
+
+    #[test]
+    fn test_other_networks_and_swapped_identities_are_refused() {
+        let (client, server, attacker) = (
+            KeyPair::generate(),
+            KeyPair::generate(),
+            KeyPair::generate(),
+        );
+        let initiator = HandshakeInitiator::new(&client, NET).unwrap();
+        assert!(matches!(
+            HandshakeResponder::accept(&server, &[2; 32], initiator.client_hello()),
+            Err(TransportError::InvalidHandshakeSignature)
+        ));
+
+        // The attacker presents the client's keys under its own identity.
+        let mut hello = initiator.client_hello().clone();
+        hello.identity_pk = attacker.public_key();
+        hello.signature =
+            attacker.sign(&client_transcript(&NET, &hello.x25519_pk, &hello.mlkem_ek));
+        let (reply, _) = HandshakeResponder::accept(&server, &NET, &hello).unwrap();
+        assert!(matches!(
+            initiator.finish(&reply),
+            Err(TransportError::InvalidHandshakeSignature)
         ));
     }
 }
