@@ -13,7 +13,6 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use fips203::ml_kem_768;
 use fips203::traits::{Decaps, Encaps, KeyGen as KemKeyGen, SerDes as KemSerDes};
 use hkdf::Hkdf;
-use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::Sha512;
 use thiserror::Error;
@@ -69,7 +68,7 @@ impl HandshakeInitiator {
     /// Start a new authenticated hybrid PQ handshake using the local node's identity `KeyPair`.
     /// `network_id` is the genesis block hash; peers of other networks are refused.
     pub fn new(identity: &KeyPair, network_id: Hash) -> Result<Self, TransportError> {
-        let x25519_secret = EphemeralSecret::random_from_rng(OsRng);
+        let x25519_secret = EphemeralSecret::random();
         let x25519_pk = X25519PublicKey::from(&x25519_secret).to_bytes();
 
         let (mlkem_ek, mlkem_dk) =
@@ -176,7 +175,7 @@ impl HandshakeResponder {
             .map_err(|e| TransportError::KemError(e.to_string()))?;
         let mlkem_ct_bytes = mlkem_ct.into_bytes().to_vec();
 
-        let x25519_secret = EphemeralSecret::random_from_rng(OsRng);
+        let x25519_secret = EphemeralSecret::random();
         let server_x25519_pk = X25519PublicKey::from(&x25519_secret).to_bytes();
         let peer_x25519 = X25519PublicKey::from(client_hello.x25519_pk);
         let x25519_ss = x25519_secret.diffie_hellman(&peer_x25519);

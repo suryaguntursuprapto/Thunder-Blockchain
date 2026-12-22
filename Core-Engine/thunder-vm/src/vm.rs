@@ -479,7 +479,7 @@ impl ThunderVm {
                 self.charge_words(msg_len, HASH_GAS_PER_WORD)?;
                 let msg_ptr = self.pop()? as usize;
 
-                use ed25519_dalek::{Signature as EdSig, Verifier as EdVerifier, VerifyingKey};
+                use ed25519_dalek::{Signature as EdSig, VerifyingKey};
                 use fips204::ml_dsa_65;
                 use fips204::traits::{SerDes, Verifier as PqVerifier};
 
@@ -496,7 +496,10 @@ impl ThunderVm {
                 let pq_sig_arr: [u8; ml_dsa_65::SIG_LEN] = sig_bytes[64..].try_into().unwrap();
 
                 let ed_ok = VerifyingKey::from_bytes(&ed_pk_arr)
-                    .map(|pk| pk.verify(msg, &EdSig::from_bytes(&ed_sig_arr)).is_ok())
+                    .map(|pk| {
+                        pk.verify_strict(msg, &EdSig::from_bytes(&ed_sig_arr))
+                            .is_ok()
+                    })
                     .unwrap_or(false);
 
                 let pq_ok = ml_dsa_65::PublicKey::try_from_bytes(pq_pk_arr)

@@ -7,7 +7,7 @@
 // ---------------------------------------------------------------------------
 
 use bip39::{Language, Mnemonic};
-use ed25519_dalek::{Signer as EdSigner, SigningKey, Verifier as EdVerifier, VerifyingKey};
+use ed25519_dalek::{Signer as EdSigner, SigningKey, VerifyingKey};
 use fips204::ml_dsa_65;
 use fips204::traits::{
     KeyGen as PqKeyGen, SerDes as PqSerDes, Signer as PqSigner, Verifier as PqVerifier,
@@ -194,7 +194,9 @@ pub fn verify_signature(public_key: &PublicKey, message: &[u8], signature: &Sign
     let Ok(ed_sig) = ed25519_dalek::Signature::from_slice(ed_sig_bytes) else {
         return false;
     };
-    if ed_vk.verify(message, &ed_sig).is_err() {
+    // Strict: also refuses small-order keys and R values, so a signature
+    // cannot be valid for more than one message under a weak key.
+    if ed_vk.verify_strict(message, &ed_sig).is_err() {
         return false;
     }
 
@@ -329,6 +331,29 @@ mod tests {
         let mut sig_bad_pq = sig.clone();
         sig_bad_pq[ED25519_SIGNATURE_LEN + 10] ^= 0xff;
         assert!(!verify_signature(&kp.public_key(), msg, &sig_bad_pq));
+    }
+
+    #[test]
+    fn test_rejects_small_order_ed25519_key() {
+        // The identity point as public key with R = identity and s = 0 is a
+        // "signature" for every message under non-strict Ed25519 rules.
+        let kp = KeyPair::generate();
+        let msg = b"any message at all";
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let mut weak_sig = [0u8; 64];
+        weak_sig[0] = 1;
+
+        let weak_vk = VerifyingKey::from_bytes(&identity).unwrap();
+        let weak = ed25519_dalek::Signature::from_bytes(&weak_sig);
+        use ed25519_dalek::Verifier;
+        assert!(weak_vk.verify(msg, &weak).is_ok(), "precondition");
+
+        let mut pk = kp.public_key();
+        pk[..32].copy_from_slice(&identity);
+        let mut sig = kp.sign(msg);
+        sig[..64].copy_from_slice(&weak_sig);
+        assert!(!verify_signature(&pk, msg, &sig));
     }
 
     #[test]
