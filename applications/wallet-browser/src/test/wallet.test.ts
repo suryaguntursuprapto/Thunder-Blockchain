@@ -4,7 +4,7 @@ import { bytesToHex } from '@noble/hashes/utils'
 import { Wallet } from '@thunder-sdk/wallet'
 import { parseJsonExact } from '@thunder-sdk/json'
 import { formatAmount, parseAmount } from '../lib/amount'
-import { signTx, parseAddress } from '../lib/chain'
+import { fetchHistory, signTx, parseAddress, TESTNET } from '../lib/chain'
 import { parseDappTx } from '../lib/dapp'
 import { localKv, sessionKv } from '../lib/kv'
 import { accountFromMnemonic, newMnemonic } from '../lib/keys'
@@ -172,5 +172,25 @@ describe('vault', () => {
     await vault.createVault('correct horse', [a])
     await expect(vault.absorbLegacy()).rejects.toThrow()
     expect(localStorage.getItem('thunder_wallets')).not.toBeNull()
+  })
+})
+
+describe('history', () => {
+  it('reads the node history with exact amounts', async () => {
+    const body = '{"jsonrpc":"2.0","id":1,"result":{"transactions":[' +
+      '{"hash":"0xab","from":"0x01","to":"0x02","value":18446744073709551615,"kind":"Transfer","block_height":7,"timestamp":3}]}}'
+    const fetchMock = vi.fn(async () => new Response(body))
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const history = await fetchHistory(TESTNET, '0x01')
+      expect(history).toHaveLength(1)
+      expect(history[0].value).toBe(18446744073709551615n)
+      expect(formatAmount(history[0].value, 4)).toBe('18,446,744,073.7095')
+      const sent = JSON.parse((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body as string)
+      expect(sent.method).toBe('thunder_getTransactionsByAddress')
+      expect(sent.params).toEqual({ address: '0x01', limit: 50 })
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

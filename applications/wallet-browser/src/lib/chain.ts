@@ -82,3 +82,29 @@ export async function sendTx(network: Network, account: Account, req: TxRequest)
   const res = await rpc<{ tx_hash: string }>(network, 'thunder_sendTransaction', { data: bytesToHex(tx.serialize()) })
   return res.tx_hash
 }
+
+export interface HistoryEntry {
+  hash: string
+  from: string
+  to: string
+  /** nano-THDR */
+  value: bigint
+  kind: string
+  block_height: number
+  timestamp: number
+}
+
+/** Recent transactions of `address`, newest first, as recorded by the node. */
+export async function fetchHistory(network: Network, address: string, limit = 50): Promise<HistoryEntry[]> {
+  type Raw = Record<keyof HistoryEntry, string | number | null | undefined>
+  const result = await rpc<{ transactions?: Raw[] }>(network, 'thunder_getTransactionsByAddress', { address, limit })
+  return (result.transactions ?? []).map(tx => ({
+    hash: String(tx.hash),
+    from: String(tx.from),
+    to: String(tx.to ?? ''),
+    value: BigInt(tx.value ?? 0),
+    kind: String(tx.kind),
+    block_height: Number(tx.block_height),
+    timestamp: Number(tx.timestamp),
+  }))
+}

@@ -22,7 +22,7 @@ This document outlines the strategic and technical phases intended for the futur
 ## ✅ Phase 3: Cross-Chain Bridging & VM Capabilities (v1.1.0)
 - **Linear Memory Sandbox**: Mapped dynamic Byte arrays to VM states enabling unlimited length verification footprints (`MLoad`, `MStore`).
 - **Cryptographic Enclaves**: Deployed direct `Keccak256` hashing and `VerifySig` validation opcodes strictly inside the instruction lifecycle.
-- **Oracle Validator Relayers**: Integrated the asynchronous `thunder-relayer` websocket daemon to seamlessly bridge Sepolia/Ethereum `Vault.sol` deposit events securely into the Thunder environment via JSON-RPC.
+- **Oracle Validator Relayers (not implemented)**: `thunder-relayer` is only a skeleton. It does not watch Ethereum and the node has no endpoint to mint bridged assets, so it refuses to start rather than appear to run.
 
 ---
 

@@ -110,8 +110,11 @@ enum NodeCommands {
         #[arg(long, default_value = "genesis.json")]
         out: String,
     },
-    /// Show node status.
-    Status,
+    /// Show the status of the node running on this machine.
+    Status {
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        rpc_url: String,
+    },
 }
 
 // ── Wallet Subcommands ─────────────────────────────────────────────────────
@@ -146,14 +149,16 @@ enum TxCommands {
     Send {
         #[arg(short, long)]
         to: String,
-        #[arg(short, long)]
+        /// In THDR, e.g. 2.5 (up to 9 decimals).
+        #[arg(short, long, value_parser = parse_thdr)]
         amount: u64,
         #[arg(short, long, default_value_t = 21000)]
         gas_limit: u64,
     },
     /// Stake coins to become a validator.
     Stake {
-        #[arg(short, long)]
+        /// In THDR, e.g. 2.5 (up to 9 decimals).
+        #[arg(short, long, value_parser = parse_thdr)]
         amount: u64,
         #[arg(short, long, default_value_t = 0)]
         duration: u32,
@@ -180,7 +185,8 @@ enum TxCommands {
         to: String,
         #[arg(short, long)]
         function: String,
-        #[arg(short, long, default_value_t = 0)]
+        /// In THDR, e.g. 2.5 (up to 9 decimals).
+        #[arg(short, long, value_parser = parse_thdr, default_value = "0")]
         amount: u64,
         #[arg(short, long, default_value_t = 200_000)]
         gas_limit: u64,
@@ -281,6 +287,47 @@ fn parse_secret(sec: &str) -> Result<KeyPair, String> {
 }
 
 /// Ask the node for the next nonce of `address` (includes pending mempool txs).
+const NANO_PER_THDR: u64 = 1_000_000_000;
+
+/// Parse an amount in THDR ("2.5", "1000", "0.000000001") into nano-THDR,
+/// exactly: no floating point.
+fn parse_thdr(text: &str) -> Result<u64, String> {
+    let text = text.trim();
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(whole) && !(whole.is_empty() && digits(fraction)) {
+        return Err(format!("'{}' is not an amount of THDR", text));
+    }
+    if !fraction.is_empty() && !digits(fraction) {
+        return Err(format!("'{}' is not an amount of THDR", text));
+    }
+    if fraction.len() > 9 {
+        return Err("THDR has at most 9 decimals".to_string());
+    }
+    let whole: u64 = if whole.is_empty() {
+        0
+    } else {
+        whole
+            .parse()
+            .map_err(|_| "amount is too large".to_string())?
+    };
+    let fraction: u64 = format!("{:0<9}", fraction).parse().unwrap_or(0);
+    whole
+        .checked_mul(NANO_PER_THDR)
+        .and_then(|n| n.checked_add(fraction))
+        .ok_or_else(|| "amount is too large".to_string())
+}
+
+/// Format nano-THDR as THDR without trailing zeros: 2_500_000_000 → "2.5".
+fn format_thdr(nano: u64) -> String {
+    let (whole, fraction) = (nano / NANO_PER_THDR, nano % NANO_PER_THDR);
+    if fraction == 0 {
+        return whole.to_string();
+    }
+    let fraction = format!("{:09}", fraction);
+    format!("{}.{}", whole, fraction.trim_end_matches('0'))
+}
+
 fn fetch_next_nonce(
     client: &reqwest::blocking::Client,
     rpc_url: &str,
@@ -547,12 +594,15 @@ fn main() {
 
                 // Consensus loop. `drive` panics if an earlier panic left the node
                 // state unusable; the supervisor below then stops the process.
+                let peer_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let peers_seen = peer_count.clone();
                 let forger = rt.spawn(async move {
                     let mut interval =
                         tokio::time::interval(tokio::time::Duration::from_millis(50));
                     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
                         interval.tick().await;
+                        peers_seen.store(p2p.peer_count(), std::sync::atomic::Ordering::Relaxed);
                         for block in tokio::task::block_in_place(|| p2p.drive()) {
                             println!(
                                 "\n  🔨 BLOCK #{} | {} txns | Hash: 0x{} | {} peers",
@@ -582,6 +632,7 @@ fn main() {
                     thunder_rpc::RpcOptions {
                         faucet,
                         cors_origins: rpc_cors_origins,
+                        peer_count,
                     },
                 ));
                 if let Err(e) = served {
@@ -610,11 +661,58 @@ fn main() {
                     }
                 }
             }
-            NodeCommands::Status => {
+            NodeCommands::Status { rpc_url } => {
+                let payload = serde_json::json!({
+                    "jsonrpc": "2.0", "method": "thunder_nodeStatus", "params": {}, "id": 1
+                });
+                let reply = reqwest::blocking::Client::new()
+                    .post(&rpc_url)
+                    .json(&payload)
+                    .send()
+                    .and_then(|r| r.json::<serde_json::Value>());
+                let status = match reply {
+                    Ok(json) => match json.get("result") {
+                        Some(result) => result.clone(),
+                        None => {
+                            eprintln!(
+                                "❌ The node answered with an error: {:?}",
+                                json.get("error")
+                            );
+                            std::process::exit(1);
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("❌ No node answers at {}: {}", rpc_url, e);
+                        std::process::exit(1);
+                    }
+                };
+                let field = |name: &str| status.get(name).cloned().unwrap_or_default();
                 println!("⚡ Thunder Blockchain — Node Status");
-                println!("  Chain Height : 0 (genesis)");
-                println!("  Peers        : 0");
-                println!("  Mempool      : 0 transactions");
+                println!("  Chain Height : {}", field("height"));
+                println!(
+                    "  Epoch        : {} (round {})",
+                    field("epoch"),
+                    field("round")
+                );
+                println!("  Peers        : {}", field("peers"));
+                println!("  Mempool      : {} transactions", field("mempool"));
+                println!(
+                    "  Role         : {} (committee of {})",
+                    if field("is_validator").as_bool() == Some(true) {
+                        "validator"
+                    } else {
+                        "observer"
+                    },
+                    field("committee_size")
+                );
+                println!(
+                    "  Faucet       : {}",
+                    if field("faucet").as_bool() == Some(true) {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                );
             }
         },
 
@@ -708,8 +806,7 @@ fn main() {
                                         .and_then(|v| v.as_str())
                                         .unwrap_or("0");
                                     let bal_u64: u64 = bal_str.parse().unwrap_or(0);
-                                    let dec_bal = bal_u64 as f64 / 1_000_000_000.0;
-                                    println!("  💰 Balance: {:.9} THDR", dec_bal);
+                                    println!("  💰 Balance: {} THDR", format_thdr(bal_u64));
                                 }
                                 Err(e) => println!("  ❌ RPC Error: {}", e),
                             }
@@ -719,10 +816,17 @@ fn main() {
                             std::io::Write::flush(&mut std::io::stdout()).unwrap();
                             let mut req_am_str = String::new();
                             std::io::stdin().read_line(&mut req_am_str).unwrap();
-                            let requested: f64 = req_am_str.trim().parse().unwrap_or(1000.0);
-                            let nano_requested = (requested * 1_000_000_000.0) as u64;
-
-                            println!("  ↳ Requesting {} THDR from Genesis Faucet...", requested);
+                            let nano_requested = match parse_thdr(&req_am_str) {
+                                Ok(n) => n,
+                                Err(e) => {
+                                    println!("  ❌ {}", e);
+                                    continue;
+                                }
+                            };
+                            println!(
+                                "  ↳ Requesting {} THDR from the faucet...",
+                                format_thdr(nano_requested)
+                            );
 
                             // Dynamic Gas Price Oracles
                             let gas_payload = serde_json::json!({ "jsonrpc": "2.0", "method": "thunder_gasPrice", "id": 1 });
@@ -772,8 +876,13 @@ fn main() {
                             std::io::Write::flush(&mut std::io::stdout()).unwrap();
                             let mut am_str = String::new();
                             std::io::stdin().read_line(&mut am_str).unwrap();
-                            let amount_float: f64 = am_str.trim().parse().unwrap_or(0.0);
-                            let nano_amount = (amount_float * 1_000_000_000.0) as u64;
+                            let nano_amount = match parse_thdr(&am_str) {
+                                Ok(n) => n,
+                                Err(e) => {
+                                    println!("  ❌ {}", e);
+                                    continue;
+                                }
+                            };
 
                             if let Ok(to_addr) = thunder_core::crypto::address_from_hex(to_str) {
                                 let next_nonce = match fetch_next_nonce(
@@ -903,7 +1012,12 @@ fn main() {
                                 .get("balance")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("0");
-                            println!("  ✅ Balance: {} THDR", bal);
+                            match bal.parse::<u64>() {
+                                Ok(nano) => println!("  ✅ Balance: {} THDR", format_thdr(nano)),
+                                Err(_) => {
+                                    println!("  ❌ Unexpected balance from the node: {}", bal)
+                                }
+                            }
                         } else {
                             println!("  ❌ RPC Error: {:?}", json.get("error"));
                         }
@@ -986,7 +1100,7 @@ fn main() {
                                 "  tx_hash : {}",
                                 result.get("tx_hash").and_then(|v| v.as_str()).unwrap_or("")
                             );
-                            println!("  amount  : {} THDR", amount);
+                            println!("  amount  : {} THDR", format_thdr(amount));
                             println!("  gas     : {}", gas_limit);
                         } else {
                             println!("  ❌ RPC Error: {:?}", json.get("error"));
@@ -1097,7 +1211,7 @@ fn main() {
                                 "  tx_hash : {}",
                                 result.get("tx_hash").and_then(|v| v.as_str()).unwrap_or("")
                             );
-                            println!("  amount  : {} THDR", amount);
+                            println!("  amount  : {} THDR", format_thdr(amount));
                             println!("  gas     : {}", gas_limit);
                         } else {
                             println!("  ❌ RPC Error: {:?}", json.get("error"));
@@ -1502,5 +1616,40 @@ fn main() {
                 }
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_thdr_amounts() {
+        for (text, nano) in [
+            ("1", 1_000_000_000),
+            ("2.5", 2_500_000_000),
+            ("0.000000001", 1),
+            (".5", 500_000_000),
+            ("1000", 1_000_000_000_000),
+            ("0", 0),
+        ] {
+            assert_eq!(parse_thdr(text), Ok(nano), "{text}");
+        }
+        for bad in [
+            "",
+            ".",
+            "abc",
+            "1.2.3",
+            "-1",
+            "1e3",
+            "0.0000000001",
+            "18446744074",
+        ] {
+            assert!(parse_thdr(bad).is_err(), "{bad}");
+        }
+        assert_eq!(format_thdr(2_500_000_000), "2.5");
+        assert_eq!(format_thdr(1), "0.000000001");
+        assert_eq!(format_thdr(1_000_000_000_000_000_000), "1000000000");
+        assert_eq!(format_thdr(0), "0");
     }
 }

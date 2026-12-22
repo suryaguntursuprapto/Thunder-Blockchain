@@ -1,15 +1,16 @@
 import { useState, useEffect } from 'react'
 import { Send as SendIcon, ArrowDownToLine, Coins, LayoutGrid, ChevronDown, ArrowLeft, LogOut, Lock, Copy, Check, X, AlertTriangle } from 'lucide-react'
 import Onboarding from './Onboarding'
+import QrCode from './QrCode'
 import { formatAmount, parseAmount } from './lib/amount'
-import { NETWORKS, TESTNET, maxFee, parseAddress, rpc, sendTx, type TxRequest } from './lib/chain'
+import { NETWORKS, TESTNET, fetchHistory, maxFee, parseAddress, rpc, sendTx, type HistoryEntry, type TxRequest } from './lib/chain'
 import { disconnectAddress } from './lib/dapp'
 import type { Account } from './lib/keys'
 import { addAccount, removeAccount } from './lib/vault'
 import './index.css'
 
 type Tab = 'tokens' | 'nfts' | 'activity'
-type View = 'home' | 'send' | 'receive' | 'stake' | 'mint' | 'token_details' | 'onboarding'
+type View = 'home' | 'send' | 'receive' | 'stake' | 'token_details' | 'onboarding'
 
 const ACTIVE_KEY = 'thunder_active_wallet_index'
 
@@ -34,7 +35,7 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
   const [showNetworkDropdown, setShowNetworkDropdown] = useState(false)
   const [balance, setBalance] = useState('0.00')
   const [isLoading, setIsLoading] = useState(false)
-  const [transactions, setTransactions] = useState<any[]>([])
+  const [transactions, setTransactions] = useState<HistoryEntry[]>([])
   const [isLoadingActivity, setIsLoadingActivity] = useState(false)
   const [stakedBalance, setStakedBalance] = useState(0n)
   const [modal, setModal] = useState<{ show: boolean, type: 'success' | 'error' | 'confirm', message: string, onConfirm?: () => void }>({ show: false, type: 'success', message: '' })
@@ -111,15 +112,7 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
       try {
         // Only set loading on first fetch
         if (transactions.length === 0) setIsLoadingActivity(true)
-        const res = await fetch(`http://127.0.0.1:5050/api/account/${wallet.address}`)
-        if (res.ok) {
-          const data = await res.json()
-          if (data.transactions) {
-            setTransactions(data.transactions)
-          } else {
-            setTransactions([])
-          }
-        }
+        setTransactions(await fetchHistory(network, wallet.address))
       } catch (err) {
         console.error('Failed to fetch activity', err)
       } finally {
@@ -140,10 +133,6 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
 
   // Stake Form State
   const [stakeAmount, setStakeAmount] = useState('')
-
-  // Mint Form State
-  const [nftName, setNftName] = useState('')
-  const [nftUrl, setNftUrl] = useState('')
 
   const [copied, setCopied] = useState(false)
 
@@ -198,11 +187,6 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
     } catch (err) {
       setModal({ show: true, type: 'error', message: errorMessage(err) })
     }
-  }
-
-  const handleMint = () => {
-    alert(`Minting NFT: ${nftName}...`)
-    setView('home')
   }
 
   const handleRemoveAccount = () => {
@@ -323,10 +307,7 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
         </header>
         <main className="main-content" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
           <div style={{ padding: 24, background: 'white', borderRadius: 16, marginBottom: 24 }}>
-            {/* Fake QR Code */}
-            <div style={{ width: 200, height: 200, background: '#000', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-              <div style={{ width: 180, height: 180, background: 'repeating-conic-gradient(#000 0% 25%, #fff 0% 50%) 50% / 20px 20px' }}></div>
-            </div>
+            {wallet && <QrCode text={wallet.address} />}
           </div>
           <p style={{ color: 'var(--text-secondary)', fontSize: '0.9rem', marginBottom: 8 }}>Your Wallet Address</p>
           <div
@@ -401,46 +382,6 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
             onClick={handleDepositPool}
             style={{ width: '100%', padding: '14px', borderRadius: 12, background: 'var(--cyan-dim)', border: '1px solid var(--cyan)', color: 'var(--cyan)', fontWeight: 600, cursor: 'pointer' }}>
             Deposit to Pool
-          </button>
-        </main>
-        {renderModal()}
-      </div>
-    )
-  }
-
-  if (view === 'mint') {
-    return (
-      <div className="app-container">
-        <header className="header" style={{ justifyContent: 'flex-start', gap: 16 }}>
-          <ArrowLeft size={20} style={{ cursor: 'pointer' }} onClick={() => setView('home')} />
-          <h2 style={{ fontSize: '1.1rem' }}>Mint NFT</h2>
-        </header>
-        <main className="main-content">
-          <div className="form-group" style={{ marginBottom: 16 }}>
-            <label style={{ display: 'block', fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: 8 }}>NFT Name</label>
-            <input
-              type="text"
-              placeholder="e.g. Thunder Ape #1"
-              value={nftName}
-              onChange={e => setNftName(e.target.value)}
-              style={{ width: '100%', padding: '12px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg-secondary)', color: 'white' }}
-            />
-          </div>
-          <div className="form-group" style={{ marginBottom: 24 }}>
-            <label style={{ display: 'block', fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: 8 }}>Image URL</label>
-            <input
-              type="text"
-              placeholder="ipfs://..."
-              value={nftUrl}
-              onChange={e => setNftUrl(e.target.value)}
-              style={{ width: '100%', padding: '12px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg-secondary)', color: 'white' }}
-            />
-          </div>
-          <button
-            className="btn-outline"
-            onClick={handleMint}
-            style={{ width: '100%', padding: '14px', borderRadius: 12, background: 'rgba(139, 92, 246, 0.2)', border: '1px solid var(--purple)', color: '#b894ff', fontWeight: 600, cursor: 'pointer' }}>
-            Mint NFT
           </button>
         </main>
         {renderModal()}
@@ -594,12 +535,12 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
                 Loading activity...
               </div>
             ) : transactions.length > 0 ? (
-              transactions.map((tx: any, idx: number) => {
+              transactions.map((tx: HistoryEntry, idx: number) => {
                 const isSender = tx.from.toLowerCase() === wallet?.address.toLowerCase();
-                const amount = tx.value ? ((tx.value * 1e-9).toLocaleString('en-US', { maximumFractionDigits: 4 })) : '0'
+                const amount = formatAmount(tx.value, 4)
 
                 return (
-                  <div className="list-item" key={idx}>
+                  <div className="list-item" key={`${tx.hash}-${idx}`}>
                     <div className="list-item-left">
                       <div className="list-item-icon" style={{
                         background: isSender ? 'rgba(255, 77, 79, 0.1)' : 'rgba(0, 229, 255, 0.1)',
@@ -754,12 +695,7 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
               <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '24px 0' }}>
                 <LayoutGrid size={32} style={{ opacity: 0.5, marginBottom: 8 }} />
                 <p>No NFTs found.</p>
-                <button
-                  className="btn-outline"
-                  onClick={() => setView('mint')}
-                  style={{ marginTop: 12, padding: '6px 12px', borderRadius: 8, background: 'transparent', border: '1px solid var(--border)', color: 'white', cursor: 'pointer' }}>
-                  Mint NFT
-                </button>
+                <p style={{ fontSize: '0.8rem', opacity: 0.7 }}>NFTs are not supported by this wallet yet.</p>
               </div>
             )}
 
@@ -770,12 +706,12 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
                     Loading activity...
                   </div>
                 ) : transactions.length > 0 ? (
-                  transactions.map((tx: any, idx: number) => {
+                  transactions.map((tx: HistoryEntry, idx: number) => {
                     const isSender = tx.from.toLowerCase() === wallet?.address.toLowerCase();
-                    const amount = tx.value ? ((tx.value * 1e-9).toLocaleString('en-US', { maximumFractionDigits: 4 })) : '0'
+                    const amount = formatAmount(tx.value, 4)
 
                     return (
-                      <div className="list-item" key={idx}>
+                      <div className="list-item" key={`${tx.hash}-${idx}`}>
                         <div className="list-item-left">
                           <div className="list-item-icon" style={{
                             background: isSender ? 'rgba(255, 77, 79, 0.1)' : 'rgba(0, 229, 255, 0.1)',

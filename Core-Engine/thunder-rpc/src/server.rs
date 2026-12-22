@@ -76,6 +76,7 @@ pub struct RpcContext {
     pub faucet: std::sync::Mutex<FaucetLimiter>,
     /// Whether `thunder_requestFaucet` may pay out of this node's balance.
     pub faucet_enabled: bool,
+    pub peer_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Choices of the node operator for the RPC server.
@@ -88,6 +89,8 @@ pub struct RpcOptions {
     /// Empty by default, so a web page the user happens to visit cannot use
     /// a node on their computer. Browser extensions are not affected.
     pub cors_origins: Vec<String>,
+    /// Number of connected peers, kept up to date by the P2P layer.
+    pub peer_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 // ── Faucet limits ──────────────────────────────────────────────────────────
@@ -161,6 +164,7 @@ impl RpcContext {
             node,
             faucet: std::sync::Mutex::new(FaucetLimiter::default()),
             faucet_enabled: false,
+            peer_count: Arc::default(),
         }
     }
 }
@@ -198,6 +202,23 @@ impl RpcHandler {
                     request.id,
                     serde_json::json!({
                         "system_contracts": contracts_json,
+                    }),
+                )
+            }
+
+            "thunder_nodeStatus" => {
+                let node = context.node.read().unwrap();
+                JsonRpcResponse::success(
+                    request.id,
+                    serde_json::json!({
+                        "height": node.height(),
+                        "epoch": node.consensus.epoch,
+                        "round": node.consensus.last_decided_round(),
+                        "mempool": node.mempool.len(),
+                        "peers": context.peer_count.load(std::sync::atomic::Ordering::Relaxed),
+                        "is_validator": node.is_validator(),
+                        "committee_size": node.consensus.committee().count(),
+                        "faucet": context.faucet_enabled,
                     }),
                 )
             }
@@ -929,6 +950,7 @@ pub async fn start_server(
 ) -> std::io::Result<()> {
     let mut context = RpcContext::new(chain_id, genesis_addr, shared_node);
     context.faucet_enabled = options.faucet;
+    context.peer_count = options.peer_count.clone();
     let context = Arc::new(RwLock::new(context));
     let cors = cors_layer(&options.cors_origins)?;
     if options.faucet {

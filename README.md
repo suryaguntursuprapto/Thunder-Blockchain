@@ -76,8 +76,8 @@ This project uses dual licensing and is being structured into the following modu
 - **✅ Phase 2: High Performance Engine**
   Implementation of multithreading state querying and the transition to high-throughput RocksDB caching architectures.
   
-- **✅ Phase 3: Cross-Chain Validation**
-  Deployment of the `thunder-relayer` Ethereum Bridge oracle natively wired via JSON-RPC, featuring VM-level Cryptographic bridging (`VerifySig`, `MStore`).
+- **🚧 Phase 3: Cross-Chain Validation**
+  VM-level cryptography for bridging is in place (`VerifySig`, `Keccak256`, `MStore`). The Ethereum bridge itself is **not implemented**: `thunder-relayer` is a skeleton that refuses to start, and the node has no mint endpoint for bridged assets.
   
 - **✅ Phase 4: Decentralized Testnet deployment**
   Production-grade 3-Node distributed matrix execution powered locally by native Docker Compose isolated topologies.

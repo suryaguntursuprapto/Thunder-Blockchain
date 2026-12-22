@@ -1711,14 +1711,7 @@ name = "thunder-relayer"
 version = "0.1.0"
 dependencies = [
  "hex",
- "serde",
- "serde_json",
  "sha3",
- "thunder-core",
- "thunder-rpc",
- "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
