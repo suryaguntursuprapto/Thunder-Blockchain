@@ -40,7 +40,7 @@ Because the DAG records exactly *who* knew *what* and *when*, nodes do not need 
 ### 3.3 Sybil Resistance & Slashing
 To prevent Sybil attacks, Thunder Blockchain uses Proof of Stake. Validators must lock a minimum amount of `THDR` tokens to participate. 
 - Voting power is proportional to stake.
-- Validators proven to have double-signed (created two conflicting events with the same self-parent) are detected, and nodes that have seen the conflict ignore their votes. Automatic slashing of their stake is planned but not implemented yet.
+- Validators proven to have double-signed (created two conflicting events with the same self-parent) are detected, and nodes that have seen the conflict ignore their votes. Any validator that holds both events reports them as a proof inside its next event; the proof is ordered by consensus like a transaction, so every node punishes in the same block: 10% of the offender's stake is burned and its address is removed from the validator set for good. The block carries the proof, so nodes that sync later check it themselves.
 
 ## 4. Smart Contracts: ThunderScript & ThunderVM
 Execution on Thunder Blockchain is governed by the ThunderVM, optimized for security, determinism, and execution speed.

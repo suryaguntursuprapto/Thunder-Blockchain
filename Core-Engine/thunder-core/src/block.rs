@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{self, Address, Hash, PublicKey, Signature};
+use crate::evidence::EquivocationProof;
 use crate::merkle;
 use crate::transaction::Transaction;
 
@@ -37,6 +38,8 @@ pub struct BlockHeader {
     /// Validator epoch and consensus round that finalised this block.
     pub epoch: u64,
     pub round: u64,
+    /// `evidence::evidence_root` of the block's equivocation proofs.
+    pub evidence_root: Hash,
 }
 
 impl BlockHeader {
@@ -54,6 +57,7 @@ impl BlockHeader {
         buf.extend_from_slice(&self.reward.to_le_bytes());
         buf.extend_from_slice(&self.epoch.to_le_bytes());
         buf.extend_from_slice(&self.round.to_le_bytes());
+        buf.extend_from_slice(&self.evidence_root);
         crypto::hash_sha3_256(&buf)
     }
 }
@@ -75,6 +79,9 @@ pub struct BlockSignature {
 pub struct Block {
     pub header: BlockHeader,
     pub transactions: Vec<Transaction>,
+    /// Proofs of equivocation punished by this block, applied before its
+    /// transactions.
+    pub evidence: Vec<EquivocationProof>,
     /// Signatures over the block hash, outside the hash itself: every
     /// validator derives the same block and then signs it. The block is proven
     /// final once they hold more than ⅔ of the epoch's stake.
@@ -103,8 +110,10 @@ impl Block {
                 reward: 50 * 1_000_000_000, // Genesis standard 50 THDR subsidy tracking 9-Decimals natively
                 epoch: 0,
                 round: 0,
+                evidence_root: [0u8; 32],
             },
             transactions,
+            evidence: Vec::new(),
             certificate: Vec::new(),
         }
     }

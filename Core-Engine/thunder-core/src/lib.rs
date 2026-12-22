@@ -9,6 +9,7 @@
 
 pub mod block;
 pub mod crypto;
+pub mod evidence;
 pub mod merkle;
 pub mod state;
 pub mod state_hash;

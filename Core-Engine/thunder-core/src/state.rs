@@ -584,6 +584,13 @@ impl WorldState {
         Ok((pool_addr, pool, compiled))
     }
 
+    /// What `staker` has deposited in the system pool `pool_name`.
+    pub fn pool_stake(&self, pool_name: &str, staker: &Address) -> u64 {
+        self.system_pool(pool_name)
+            .map(|(_, pool, compiled)| self.staked_amount(&pool, &compiled, staker))
+            .unwrap_or(0)
+    }
+
     fn staked_amount(&self, pool: &Account, compiled: &CompiledContract, staker: &Address) -> u64 {
         let Some(&slot) = compiled.state_slots.get("stakes") else {
             return 0;
@@ -594,6 +601,48 @@ impl WorldState {
             .filter(|v| v.len() >= 8)
             .map(|v| u64::from_le_bytes(v[..8].try_into().unwrap()))
             .unwrap_or(0)
+    }
+
+    /// Burn `percent`% of what `staker` has deposited in the staking pools,
+    /// as punishment. Returns the amount burned. Pool balances and the pools'
+    /// own records shrink together, so a later unstake pays out the rest.
+    pub fn slash_stake(&mut self, staker: &Address, percent: u64) -> u64 {
+        let mut burned = 0u64;
+        for name in ["GenesisPool", "StakingPool"] {
+            let Ok((pool_addr, mut pool, compiled)) = self.system_pool(name) else {
+                continue;
+            };
+            let (Some(&stakes), Some(&total)) = (
+                compiled.state_slots.get("stakes"),
+                compiled.state_slots.get("total_staked"),
+            ) else {
+                continue;
+            };
+            let read = |pool: &Account, key: &[u8]| {
+                pool.storage
+                    .get(key)
+                    .and_then(|v| v.get(..8))
+                    .map_or(0, |v| u64::from_le_bytes(v.try_into().unwrap()))
+            };
+            let stake_key = thunder_vm::map_storage_key(stakes, thunder_vm::address_id(staker))
+                .to_le_bytes()
+                .to_vec();
+            let total_key = total.to_le_bytes().to_vec();
+            let stake = read(&pool, &stake_key);
+            let cut = (stake as u128 * percent.min(100) as u128 / 100) as u64;
+            if cut == 0 || pool.balance < cut {
+                continue;
+            }
+            let remaining_total = read(&pool, &total_key).saturating_sub(cut);
+            pool.storage
+                .insert(stake_key, (stake - cut).to_le_bytes().to_vec());
+            pool.storage
+                .insert(total_key, remaining_total.to_le_bytes().to_vec());
+            pool.balance -= cut;
+            self.set_account(&pool_addr, pool);
+            burned += cut;
+        }
+        burned
     }
 
     /// Move `amount` from one account to another, failing on insufficient funds.

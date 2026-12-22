@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use thunder_core::crypto::{self, Address, Hash, KeyPair, PublicKey, Signature};
+use thunder_core::evidence::{EquivocationProof, EventHeader};
 use thunder_core::transaction::Transaction;
 
 // ── Validator ──────────────────────────────────────────────────────────────
@@ -52,8 +53,7 @@ impl Validator {
 
 // ── DAG Event ──────────────────────────────────────────────────────────────
 
-/// Most transactions one event may carry.
-pub const MAX_EVENT_TXS: usize = 500;
+pub use thunder_core::evidence::{MAX_EVENT_TXS, MAX_EVIDENCE_PER_EVENT};
 /// Largest total size of the transactions in one event.
 pub const MAX_EVENT_BYTES: usize = 1024 * 1024;
 
@@ -75,6 +75,8 @@ pub struct Event {
     /// Latest event known from another validator; zero if none.
     pub other_parent: Hash,
     pub payload: Vec<Transaction>,
+    /// Equivocations of other validators this event reports.
+    pub evidence: Vec<EquivocationProof>,
     /// Creator's clock in Unix seconds. Untrusted: only medians are used.
     pub timestamp: u64,
     /// Hybrid Ed25519 + ML-DSA-65 signature over the event hash.
@@ -93,6 +95,30 @@ impl Event {
         payload: Vec<Transaction>,
         timestamp: u64,
     ) -> Self {
+        Self::new_signed_with_evidence(
+            key_pair,
+            network_id,
+            epoch,
+            self_parent,
+            other_parent,
+            payload,
+            Vec::new(),
+            timestamp,
+        )
+    }
+
+    /// Like `new_signed`, also reporting equivocations of other validators.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_signed_with_evidence(
+        key_pair: &KeyPair,
+        network_id: &Hash,
+        epoch: u64,
+        self_parent: Hash,
+        other_parent: Hash,
+        payload: Vec<Transaction>,
+        evidence: Vec<EquivocationProof>,
+        timestamp: u64,
+    ) -> Self {
         let mut event = Self {
             hash: [0u8; 32],
             creator: key_pair.address(),
@@ -100,31 +126,39 @@ impl Event {
             self_parent,
             other_parent,
             payload,
+            evidence,
             timestamp,
             signature: Vec::new(),
         };
-        event.hash = crypto::hash_sha3_256(&event.signable_bytes(network_id));
+        event.hash = event.header().hash(network_id);
         event.signature = key_pair.sign(&event.hash);
         event
     }
 
+    /// The signed part of the event. Its hash is the event hash, so a header
+    /// alone proves what the creator signed.
+    pub fn header(&self) -> EventHeader {
+        EventHeader {
+            creator: self.creator,
+            epoch: self.epoch,
+            self_parent: self.self_parent,
+            other_parent: self.other_parent,
+            timestamp: self.timestamp,
+            // The full encoding: `tx.hash()` leaves out the signature, so two
+            // nodes could hold different bodies under one event hash.
+            payload: self
+                .payload
+                .iter()
+                .map(|tx| crypto::hash_sha3_256(&bincode::serialize(tx).expect("serialize tx")))
+                .collect(),
+            evidence: self.evidence.iter().map(EquivocationProof::id).collect(),
+            signature: self.signature.clone(),
+        }
+    }
+
     /// The bytes that are hashed and signed.
     pub fn signable_bytes(&self, network_id: &Hash) -> Vec<u8> {
-        let mut buf = b"thunder-event-v1".to_vec();
-        buf.extend_from_slice(network_id);
-        buf.extend_from_slice(&self.epoch.to_le_bytes());
-        buf.extend_from_slice(&self.creator);
-        buf.extend_from_slice(&self.self_parent);
-        buf.extend_from_slice(&self.other_parent);
-        buf.extend_from_slice(&self.timestamp.to_le_bytes());
-        buf.extend_from_slice(&(self.payload.len() as u64).to_le_bytes());
-        for tx in &self.payload {
-            // Hash the full encoding: `tx.hash()` leaves out the signature, so
-            // two nodes could hold different bodies under one event hash.
-            let bytes = bincode::serialize(tx).expect("serialize transaction");
-            buf.extend_from_slice(&crypto::hash_sha3_256(&bytes));
-        }
-        buf
+        self.header().signable_bytes(network_id)
     }
 
     pub fn payload_bytes(&self) -> usize {
@@ -145,4 +179,7 @@ pub struct RoundOutput {
     pub timestamp: u64,
     /// Transactions in final order. They are ordered but not yet validated.
     pub transactions: Vec<Transaction>,
+    /// Equivocation proofs in final order, at most one per offender. Checked
+    /// when their events arrived.
+    pub evidence: Vec<EquivocationProof>,
 }

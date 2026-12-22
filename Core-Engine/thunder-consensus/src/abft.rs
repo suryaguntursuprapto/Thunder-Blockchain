@@ -23,7 +23,8 @@ use thunder_core::transaction::Transaction;
 
 use crate::dag::{Dag, DagError};
 use crate::pos::ValidatorSet;
-use crate::types::{Event, RoundOutput, MAX_EVENT_BYTES, MAX_EVENT_TXS};
+use crate::types::{Event, RoundOutput, MAX_EVENT_BYTES, MAX_EVENT_TXS, MAX_EVIDENCE_PER_EVENT};
+use thunder_core::evidence::EquivocationProof;
 
 /// Rounds in an epoch. Changes to the validator set apply from the next one.
 pub const EPOCH_ROUNDS: u64 = 200;
@@ -44,6 +45,10 @@ pub struct AbftConsensus {
     network_id: Hash,
     /// Committee of this epoch: who may create events, and their stake.
     committee: ValidatorSet,
+    /// Committee of the epoch before, to check proofs of forks made there.
+    previous_committee: Option<ValidatorSet>,
+    /// Ids of proofs already found valid, so repeats cost no signature checks.
+    verified_evidence: HashSet<Hash>,
     witnesses: BTreeMap<u64, Vec<Hash>>,
     /// Events that are not final yet, in insertion order.
     unordered: Vec<Hash>,
@@ -57,6 +62,8 @@ impl AbftConsensus {
             epoch,
             network_id,
             committee,
+            previous_committee: None,
+            verified_evidence: HashSet::new(),
             witnesses: BTreeMap::new(),
             unordered: Vec::new(),
             last_decided_round: 0,
@@ -65,6 +72,41 @@ impl AbftConsensus {
 
     pub fn committee(&self) -> &ValidatorSet {
         &self.committee
+    }
+
+    /// Set the committee of the previous epoch, so forks made at its end can
+    /// still be proven.
+    pub fn set_previous_committee(&mut self, committee: Option<ValidatorSet>) {
+        self.previous_committee = committee;
+    }
+
+    /// The committee whose members' forks of `epoch` can be proven here.
+    pub fn committee_of(&self, epoch: u64) -> Option<&ValidatorSet> {
+        if epoch == self.epoch {
+            Some(&self.committee)
+        } else if epoch + 1 == self.epoch {
+            self.previous_committee.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Proof of a fork by `offender` seen in this epoch's graph.
+    pub fn equivocation_proof(&self, offender: &Address) -> Option<EquivocationProof> {
+        let (a, b) = self.dag.forkers().get(offender)?;
+        let (a, b) = (self.dag.get(a)?, self.dag.get(b)?);
+        Some(EquivocationProof::new(
+            a.event.header(),
+            b.event.header(),
+            &self.network_id,
+        ))
+    }
+
+    /// Check a proof the way every node does before acting on it.
+    pub fn verify_evidence(&self, proof: &EquivocationProof) -> bool {
+        self.committee_of(proof.epoch())
+            .and_then(|committee| committee.get(&proof.offender()))
+            .is_some_and(|v| proof.verify(&self.network_id, &v.public_key).is_ok())
     }
 
     pub fn last_decided_round(&self) -> u64 {
@@ -81,7 +123,7 @@ impl AbftConsensus {
         self.unordered
             .iter()
             .filter_map(|h| self.dag.get(h))
-            .any(|e| !e.event.payload.is_empty())
+            .any(|e| !e.event.payload.is_empty() || !e.event.evidence.is_empty())
     }
 
     /// Hashes of all transactions in the graph that are not final yet.
@@ -102,6 +144,17 @@ impl AbftConsensus {
         payload: Vec<Transaction>,
         timestamp: u64,
     ) -> Result<Event, EventError> {
+        self.create_event_with_evidence(key_pair, payload, Vec::new(), timestamp)
+    }
+
+    /// Like `create_event`, also reporting equivocations.
+    pub fn create_event_with_evidence(
+        &mut self,
+        key_pair: &KeyPair,
+        payload: Vec<Transaction>,
+        evidence: Vec<EquivocationProof>,
+        timestamp: u64,
+    ) -> Result<Event, EventError> {
         let me = key_pair.address();
         let own = self.dag.latest_event(&me);
         let self_parent = own.map_or([0u8; 32], |e| e.event.hash);
@@ -116,13 +169,14 @@ impl AbftConsensus {
             .filter(|e| e.event.creator != me && !self.dag.is_ancestor(&e.event.hash, &self_parent))
             .max_by_key(|e| (e.generation, e.event.hash))
             .map_or([0u8; 32], |e| e.event.hash);
-        let event = Event::new_signed(
+        let event = Event::new_signed_with_evidence(
             key_pair,
             &self.network_id,
             self.epoch,
             self_parent,
             other_parent,
             payload,
+            evidence,
             timestamp,
         );
         self.add_event(event.clone())?;
@@ -147,7 +201,10 @@ impl AbftConsensus {
             .get(&event.creator)
             .ok_or(EventError::NotAValidator)?
             .public_key;
-        if event.payload.len() > MAX_EVENT_TXS || event.payload_bytes() > MAX_EVENT_BYTES {
+        if event.payload.len() > MAX_EVENT_TXS
+            || event.payload_bytes() > MAX_EVENT_BYTES
+            || event.evidence.len() > MAX_EVIDENCE_PER_EVENT
+        {
             return Err(EventError::TooLarge);
         }
         if event.hash != crypto::hash_sha3_256(&event.signable_bytes(&self.network_id)) {
@@ -155,6 +212,16 @@ impl AbftConsensus {
         }
         if !crypto::verify_signature(public_key, &event.hash, &event.signature) {
             return Err(EventError::InvalidSignature);
+        }
+        // A false accusation is the creator's own fault: refuse the event.
+        for proof in &event.evidence {
+            let id = proof.id();
+            if !self.verified_evidence.contains(&id) {
+                if !self.verify_evidence(proof) {
+                    return Err(EventError::InvalidEvidence);
+                }
+                self.verified_evidence.insert(id);
+            }
         }
 
         let at_limit = |p: &crate::dag::DagEntry| p.index_in_round + 1 >= MAX_EVENTS_PER_ROUND;
@@ -338,6 +405,19 @@ impl AbftConsensus {
             .collect();
         keyed.sort();
 
+        let ordered: Vec<&Event> = keyed
+            .iter()
+            .filter_map(|(_, _, _, x)| self.dag.get(x))
+            .map(|e| &e.event)
+            .collect();
+        let mut reported = BTreeSet::new();
+        let evidence = ordered
+            .iter()
+            .flat_map(|e| e.evidence.iter())
+            .filter(|p| reported.insert((p.epoch(), p.offender())))
+            .cloned()
+            .collect();
+
         RoundOutput {
             round,
             timestamp: self.weighted_median(
@@ -347,11 +427,11 @@ impl AbftConsensus {
                     .map(|e| (e.event.timestamp, self.stake(&e.event.creator)))
                     .collect(),
             ),
-            transactions: keyed
+            transactions: ordered
                 .iter()
-                .filter_map(|(_, _, _, x)| self.dag.get(x))
-                .flat_map(|e| e.event.payload.iter().cloned())
+                .flat_map(|e| e.payload.iter().cloned())
                 .collect(),
+            evidence,
         }
     }
 
@@ -404,6 +484,8 @@ pub enum EventError {
     WrongHash,
     #[error("invalid event signature")]
     InvalidSignature,
+    #[error("event reports an equivocation that cannot be proven")]
+    InvalidEvidence,
     #[error(transparent)]
     Dag(#[from] DagError),
 }
@@ -658,5 +740,110 @@ mod tests {
         assert_eq!(out.last().unwrap().round, EPOCH_ROUNDS);
         assert!(engine.is_epoch_finished());
         assert!(engine.process().is_empty());
+    }
+
+    #[test]
+    fn test_events_report_forks_and_false_reports_are_refused() {
+        let (keys, set) = committee(&[1, 1, 1]);
+        let (honest, cheater) = (&keys[0], &keys[1]);
+        let mut engine = AbftConsensus::new(NET, 0, set.clone());
+        for ts in [1, 2] {
+            let fork = Event::new_signed(cheater, &NET, 0, [0; 32], [0; 32], vec![], ts);
+            engine.add_event(fork).unwrap();
+        }
+        let proof = engine.equivocation_proof(&cheater.address()).unwrap();
+        assert!(engine.verify_evidence(&proof));
+        assert!(engine.equivocation_proof(&honest.address()).is_none());
+
+        let report = |evidence: Vec<EquivocationProof>, ts| {
+            Event::new_signed_with_evidence(honest, &NET, 0, [0; 32], [0; 32], vec![], evidence, ts)
+        };
+        let mut forged = proof.clone();
+        forged.second.timestamp += 1;
+        assert_eq!(
+            engine.add_event(report(vec![forged], 5)),
+            Err(EventError::InvalidEvidence)
+        );
+        // A fork by someone outside the committee cannot be checked here.
+        let outsider = KeyPair::generate();
+        let mut other = AbftConsensus::new(NET, 0, {
+            let mut s = set.clone();
+            s.register(outsider.address(), outsider.public_key(), 1, 0)
+                .unwrap();
+            s
+        });
+        for ts in [1, 2] {
+            let fork = Event::new_signed(&outsider, &NET, 0, [0; 32], [0; 32], vec![], ts);
+            other.add_event(fork).unwrap();
+        }
+        let outsider_proof = other.equivocation_proof(&outsider.address()).unwrap();
+        assert_eq!(
+            engine.add_event(report(vec![outsider_proof], 6)),
+            Err(EventError::InvalidEvidence)
+        );
+        assert_eq!(
+            engine.add_event(report(vec![proof.clone(); MAX_EVIDENCE_PER_EVENT + 1], 7)),
+            Err(EventError::TooLarge)
+        );
+        // Changing the reported proofs changes the event hash.
+        let mut swapped = report(vec![proof.clone()], 8);
+        swapped.evidence.clear();
+        assert_eq!(engine.add_event(swapped), Err(EventError::WrongHash));
+
+        engine.add_event(report(vec![proof.clone()], 9)).unwrap();
+        assert!(
+            engine.has_undecided_transactions(),
+            "evidence must be ordered"
+        );
+    }
+
+    #[test]
+    fn test_reported_fork_comes_out_once_in_round_order() {
+        let (keys, set) = committee(&[1, 1, 1, 1]);
+        let mut nodes: Vec<AbftConsensus> = (0..4)
+            .map(|_| AbftConsensus::new(NET, 0, set.clone()))
+            .collect();
+        // Validator 3 signs two first events; each half of the network sees one.
+        let fork_a = Event::new_signed(&keys[3], &NET, 0, [0; 32], [0; 32], vec![], 1);
+        let fork_b = Event::new_signed(&keys[3], &NET, 0, [0; 32], [0; 32], vec![], 2);
+        nodes[0].add_event(fork_a.clone()).unwrap();
+        nodes[1].add_event(fork_a.clone()).unwrap();
+        nodes[2].add_event(fork_b.clone()).unwrap();
+        nodes[3].add_event(fork_a).unwrap();
+
+        let mut outputs: Vec<Vec<RoundOutput>> = vec![Vec::new(); 4];
+        for step in 0..40u64 {
+            for to in 0..3 {
+                let from = (to + 1) % 3;
+                sync(&mut nodes, from, to);
+                let offender = keys[3].address();
+                let evidence: Vec<EquivocationProof> = nodes[to]
+                    .equivocation_proof(&offender)
+                    .into_iter()
+                    .filter(|_| step % 5 == 0)
+                    .collect();
+                nodes[to]
+                    .create_event_with_evidence(&keys[to], vec![], evidence, 10 + step)
+                    .unwrap();
+                outputs[to].extend(nodes[to].process());
+            }
+        }
+        let reported: Vec<Vec<(u64, Address)>> = outputs[..3]
+            .iter()
+            .map(|outs| {
+                outs.iter()
+                    .flat_map(|o| o.evidence.iter().map(move |p| (o.round, p.offender())))
+                    .collect()
+            })
+            .collect();
+        assert!(!reported[0].is_empty(), "the fork was never ordered");
+        assert!(reported.iter().all(|r| r == &reported[0]), "{reported:?}");
+        // Reported many times, but each round names the offender at most once.
+        for outs in &outputs[..3] {
+            for o in outs {
+                let names: BTreeSet<_> = o.evidence.iter().map(|p| p.offender()).collect();
+                assert_eq!(names.len(), o.evidence.len());
+            }
+        }
     }
 }

@@ -140,7 +140,9 @@ thunder-cli node start --genesis genesis.json --secret-file secrets/node_secret 
 - P2P listens on `127.0.0.1` unless `--p2p-host` says otherwise.
 - A node whose key is not a validator follows the chain. It becomes a validator by
   staking at least 1,000 THDR, which takes effect in the next epoch.
-- Never run two nodes with the same key: it makes them sign conflicting events.
+- Never run two nodes with the same key: they sign conflicting events. That is
+  punished like an attack: 10% of the validator's stake is burned and its address
+  can never be a validator again. The rest of its stake can still be unstaked.
 - Data directories from versions before the shared genesis are refused. They are not
   deleted; pass a new `--data-dir`.
 

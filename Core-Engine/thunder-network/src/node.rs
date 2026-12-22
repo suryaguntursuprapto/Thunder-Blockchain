@@ -16,9 +16,10 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 use thunder_consensus::abft::{AbftConsensus, EventError, EPOCH_ROUNDS};
 use thunder_consensus::pos::ValidatorSet;
-use thunder_consensus::types::{Event, MAX_EVENT_BYTES, MAX_EVENT_TXS};
+use thunder_consensus::types::{Event, MAX_EVENT_BYTES, MAX_EVENT_TXS, MAX_EVIDENCE_PER_EVENT};
 use thunder_core::block::{tx_root, Block, BlockHeader, BlockSignature};
 use thunder_core::crypto::{self, Address, Hash, KeyPair};
+use thunder_core::evidence::{evidence_root, EquivocationProof};
 use thunder_core::state::{BlockContext, WorldState, MAX_TX_GAS, MIN_GAS_PRICE};
 use thunder_core::transaction::{Transaction, TransactionKind};
 
@@ -46,6 +47,10 @@ const MAX_EARLY_SIGNATURE_BLOCKS: u64 = 64;
 
 const META_KEY: &[u8] = b"node_meta";
 
+/// Share of a validator's stake burned when it is proven to have signed two
+/// conflicting events. It is also removed from the validator set for good.
+pub const EQUIVOCATION_SLASH_PERCENT: u64 = 10;
+
 /// Configuration for a node.
 pub struct NodeConfig {
     pub data_dir: String,
@@ -61,6 +66,7 @@ struct NodeMeta {
     committee: ValidatorSet,
     previous_committee: Option<ValidatorSet>,
     executed_round: u64,
+    tombstoned: BTreeSet<Address>,
 }
 
 /// A Thunder Blockchain node.
@@ -95,6 +101,12 @@ pub struct Node {
     previous_committee: Option<ValidatorSet>,
     /// Signatures for blocks we have not derived yet.
     early_signatures: BTreeMap<u64, Vec<BlockSignature>>,
+    /// Validators punished for equivocation. They can never validate again.
+    pub tombstoned: BTreeSet<Address>,
+    /// Proven forks not punished yet, by offender.
+    pending_evidence: BTreeMap<Address, EquivocationProof>,
+    /// Offenders this node already reported in an event of this epoch.
+    reported_evidence: BTreeSet<Address>,
 }
 
 impl Node {
@@ -133,6 +145,7 @@ impl Node {
         // Without the events of the running epoch, a restarted validator would
         // sign a second first event: that is equivocation.
         let mut consensus = AbftConsensus::new(first.hash(), meta.epoch, meta.committee);
+        consensus.set_previous_committee(meta.previous_committee.clone());
         let events = state.storage().scan_prefix(&event_prefix(meta.epoch));
         let stored_events = events.len() as u64;
         for (_, bytes) in events {
@@ -157,7 +170,49 @@ impl Node {
             has_new_events: true,
             previous_committee: meta.previous_committee,
             early_signatures: BTreeMap::new(),
-        })
+            tombstoned: meta.tombstoned,
+            pending_evidence: BTreeMap::new(),
+            reported_evidence: BTreeSet::new(),
+        }
+        .with_collected_evidence())
+    }
+
+    fn with_collected_evidence(mut self) -> Self {
+        self.collect_evidence();
+        self
+    }
+
+    /// Remember proofs of forks in the graph that are not punished yet.
+    fn collect_evidence(&mut self) {
+        if self.consensus.dag.forkers().is_empty() {
+            return;
+        }
+        let new: Vec<Address> = self
+            .consensus
+            .dag
+            .forkers()
+            .keys()
+            .filter(|o| !self.tombstoned.contains(*o) && !self.pending_evidence.contains_key(*o))
+            .copied()
+            .collect();
+        for offender in new {
+            if let Some(proof) = self.consensus.equivocation_proof(&offender) {
+                tracing::warn!(
+                    "Validator {} signed two conflicting events",
+                    crypto::address_to_hex(&offender)
+                );
+                self.pending_evidence.insert(offender, proof);
+            }
+        }
+    }
+
+    /// Proofs to put into our next event.
+    fn unreported_evidence(&self) -> impl Iterator<Item = &EquivocationProof> {
+        self.pending_evidence
+            .values()
+            .filter(|p| !self.reported_evidence.contains(&p.offender()))
+            .filter(|p| self.consensus.verify_evidence(p))
+            .take(MAX_EVIDENCE_PER_EVENT)
     }
 
     fn initialise(state: &mut WorldState, genesis: &Genesis) -> Result<(), NodeError> {
@@ -169,6 +224,7 @@ impl Node {
             epoch: 0,
             previous_committee: None,
             executed_round: 0,
+            tombstoned: BTreeSet::new(),
         };
         state.commit_with(vec![
             (META_KEY.to_vec(), Some(encode(&meta))),
@@ -316,7 +372,9 @@ impl Node {
     /// transactions that are not final yet, its own or somebody else's.
     pub fn needs_event(&self) -> bool {
         self.is_validator()
-            && (!self.mempool.is_empty() || self.consensus.has_undecided_transactions())
+            && (!self.mempool.is_empty()
+                || self.consensus.has_undecided_transactions()
+                || self.unreported_evidence().next().is_some())
     }
 
     /// Create this validator's next event, carrying pending transactions that
@@ -340,10 +398,18 @@ impl Node {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let event = self
-            .consensus
-            .create_event(&self.key_pair, payload, timestamp)?;
+        let evidence: Vec<EquivocationProof> = self.unreported_evidence().cloned().collect();
+        let event = self.consensus.create_event_with_evidence(
+            &self.key_pair,
+            payload,
+            evidence,
+            timestamp,
+        )?;
+        for proof in &event.evidence {
+            self.reported_evidence.insert(proof.offender());
+        }
         self.store_event(&event, true);
+        self.collect_evidence();
         Ok(event)
     }
 
@@ -351,6 +417,7 @@ impl Node {
     pub fn add_event(&mut self, event: Event) -> Result<(), EventError> {
         self.consensus.add_event(event.clone())?;
         self.store_event(&event, false);
+        self.collect_evidence();
         Ok(())
     }
 
@@ -381,7 +448,12 @@ impl Node {
             if output.round <= self.executed_round {
                 continue;
             }
-            let block = self.build_block(output.round, output.timestamp, &output.transactions);
+            let block = self.build_block(
+                output.round,
+                output.timestamp,
+                &output.transactions,
+                &output.evidence,
+            );
             if let Some(mut block) = block {
                 if self.is_validator() {
                     block.sign(&self.key_pair);
@@ -417,13 +489,14 @@ impl Node {
         // Re-derive the block. Equal hashes mean equal transactions, rewards
         // and resulting state.
         let validators_before = self.validator_set.clone();
+        let tombstoned_before = self.tombstoned.clone();
         let candidates: Vec<Transaction> = block
             .transactions
             .iter()
             .filter(|tx| tx.kind != TransactionKind::SystemReward)
             .cloned()
             .collect();
-        match self.build_block(header.round, header.timestamp, &candidates) {
+        match self.build_block(header.round, header.timestamp, &candidates, &block.evidence) {
             Some(mut derived) if derived.hash() == block.hash() => {
                 derived.certificate = certificate;
                 self.append_block(derived);
@@ -433,6 +506,7 @@ impl Node {
             _ => {
                 self.state.write().unwrap().discard();
                 self.validator_set = validators_before;
+                self.tombstoned = tombstoned_before;
                 Err(BlockError::InvalidExecution)
             }
         }
@@ -440,13 +514,7 @@ impl Node {
 
     /// The committee that decided blocks of `epoch`, if still known.
     fn committee_of(&self, epoch: u64) -> Option<&ValidatorSet> {
-        if epoch == self.consensus.epoch {
-            Some(self.consensus.committee())
-        } else if epoch + 1 == self.consensus.epoch {
-            self.previous_committee.as_ref()
-        } else {
-            None
-        }
+        self.consensus.committee_of(epoch)
     }
 
     /// Add a validator's signature to a block's certificate. Returns whether
@@ -541,6 +609,7 @@ impl Node {
         round: u64,
         timestamp: u64,
         candidates: &[Transaction],
+        evidence: &[EquivocationProof],
     ) -> Option<Block> {
         let previous = &self.latest_block().header;
         let (height, prev_hash) = (previous.height + 1, previous.hash());
@@ -549,6 +618,28 @@ impl Node {
             height,
             timestamp: timestamp.max(previous.timestamp),
         };
+
+        // Punishments come first: they do not depend on the transactions.
+        let mut punished = Vec::new();
+        for proof in evidence {
+            let offender = proof.offender();
+            if self.tombstoned.contains(&offender) || !self.consensus.verify_evidence(proof) {
+                continue;
+            }
+            let burned = self
+                .state
+                .write()
+                .unwrap()
+                .slash_stake(&offender, EQUIVOCATION_SLASH_PERCENT);
+            let _ = self.validator_set.unregister(&offender);
+            self.tombstoned.insert(offender);
+            tracing::warn!(
+                "Validator {} slashed for equivocation: {} burned, removed from the validator set",
+                crypto::address_to_hex(&offender),
+                burned
+            );
+            punished.push(proof.clone());
+        }
 
         let mut transactions = Vec::new();
         let mut fees: u64 = 0;
@@ -587,7 +678,7 @@ impl Node {
                 ),
             }
         }
-        if transactions.is_empty() && round != EPOCH_ROUNDS {
+        if transactions.is_empty() && punished.is_empty() && round != EPOCH_ROUNDS {
             return None;
         }
 
@@ -622,8 +713,10 @@ impl Node {
                 reward,
                 epoch: self.consensus.epoch,
                 round,
+                evidence_root: evidence_root(&punished),
             },
             transactions,
+            evidence: punished,
             certificate: Vec::new(),
         })
     }
@@ -646,9 +739,19 @@ impl Node {
                 self.consensus.epoch + 1,
                 self.validator_set.committee(MAX_COMMITTEE),
             );
+            self.consensus
+                .set_previous_committee(self.previous_committee.clone());
+            self.reported_evidence.clear();
+            // Forks of two epochs ago can no longer be checked.
+            let current = self.consensus.epoch;
+            self.pending_evidence
+                .retain(|_, p| p.epoch() + 1 >= current);
             self.executed_round = 0;
             self.stored_events = 0;
         }
+        let tombstoned = &self.tombstoned;
+        self.pending_evidence
+            .retain(|offender, _| !tombstoned.contains(offender));
         writes.push((META_KEY.to_vec(), Some(self.encode_meta())));
         self.state.write().unwrap().commit_with(writes);
         let height = block.header.height;
@@ -667,6 +770,7 @@ impl Node {
             committee: self.consensus.committee().clone(),
             previous_committee: self.previous_committee.clone(),
             executed_round: self.executed_round,
+            tombstoned: self.tombstoned.clone(),
         })
     }
 
@@ -692,6 +796,14 @@ impl Node {
     fn update_validator_set(&mut self, tx: &Transaction) {
         match tx.kind {
             TransactionKind::Stake => {
+                if self.tombstoned.contains(&tx.from) {
+                    // The coins stay in the pool and can be unstaked.
+                    tracing::info!(
+                        "Stake from {} not added: it was slashed for equivocation",
+                        crypto::address_to_hex(&tx.from)
+                    );
+                    return;
+                }
                 let result = if self.validator_set.get(&tx.from).is_some() {
                     self.validator_set.add_stake(&tx.from, tx.value)
                 } else {
@@ -1207,6 +1319,130 @@ mod tests {
             net.nodes[0].get_block(height).unwrap().hash()
         });
         assert_eq!(balance(&late, &[9; 32]), 300);
+    }
+
+    fn genesis_stake(node: &Node, kp: &KeyPair) -> u64 {
+        node.state
+            .read()
+            .unwrap()
+            .pool_stake("GenesisPool", &kp.address())
+    }
+
+    #[test]
+    fn test_equivocation_is_slashed_identically_on_every_node() {
+        let mut net = Network::new(4);
+        let cheater = net.keys[3].clone();
+        // Events travel one neighbour per step: 4 steps reach node 0.
+        for _ in 0..6 {
+            net.step();
+        }
+        let locked = net.nodes[0].locked_stake[&cheater.address()];
+        assert_eq!(genesis_stake(&net.nodes[0], &cheater), locked);
+        let genesis_pool = net.nodes[0].state.read().unwrap().system_contracts["GenesisPool"];
+        let pool_before = balance(&net.nodes[0], &genesis_pool);
+
+        // The cheater signs a second version of an event node 0 already has.
+        let original = net.nodes[0]
+            .consensus
+            .dag
+            .latest_event(&cheater.address())
+            .unwrap()
+            .event
+            .clone();
+        let fork = Event::new_signed(
+            &cheater,
+            &net.nodes[0].network_id(),
+            original.epoch,
+            original.self_parent,
+            original.other_parent,
+            vec![],
+            original.timestamp + 1,
+        );
+        net.nodes[0].add_event(fork).unwrap();
+
+        let mut steps = 0;
+        while net
+            .nodes
+            .iter()
+            .any(|n| !n.tombstoned.contains(&cheater.address()))
+        {
+            net.step();
+            steps += 1;
+            assert!(steps < 40, "the fork was never punished");
+        }
+        for _ in 0..3 {
+            net.step(); // let the last blocks reach everyone
+        }
+
+        let height = net.nodes.iter().map(Node::height).min().unwrap();
+        let slashing: Vec<u64> = (1..=height)
+            .filter(|h| !net.nodes[0].get_block(*h).unwrap().evidence.is_empty())
+            .collect();
+        assert_eq!(slashing.len(), 1, "punished exactly once");
+        for h in 1..=height {
+            let hashes: BTreeSet<Hash> = net
+                .nodes
+                .iter()
+                .map(|n| n.get_block(h).unwrap().hash())
+                .collect();
+            assert_eq!(hashes.len(), 1, "validators disagree at height {h}");
+        }
+        let cut = locked * EQUIVOCATION_SLASH_PERCENT / 100;
+        for node in &net.nodes {
+            assert!(node.validator_set.get(&cheater.address()).is_none());
+            assert_eq!(genesis_stake(node, &cheater), locked - cut);
+            assert_eq!(balance(node, &genesis_pool), pool_before - cut, "burned");
+            assert!(node.pending_evidence.is_empty());
+        }
+
+        // A newcomer checks the proof itself when importing the blocks.
+        let mut late = open(&temp_dir(), &KeyPair::generate(), &net.genesis).unwrap();
+        for h in 1..=height {
+            let mut block = net.nodes[0].get_block(h).unwrap().clone();
+            for kp in &net.keys[..3] {
+                block.sign(kp);
+            }
+            if h == slashing[0] {
+                let mut without = block.clone();
+                without.evidence.clear();
+                assert_eq!(
+                    late.import_block(&without),
+                    Err(BlockError::InvalidExecution)
+                );
+                let mut swapped = block.clone();
+                let proof = swapped.evidence[0].clone();
+                swapped.evidence[0] = EquivocationProof {
+                    first: proof.second,
+                    second: proof.first,
+                };
+                assert_eq!(
+                    late.import_block(&swapped),
+                    Err(BlockError::InvalidExecution)
+                );
+                assert!(late.tombstoned.is_empty(), "failed import is rolled back");
+            }
+            late.import_block(&block).unwrap();
+        }
+        assert!(late.tombstoned.contains(&cheater.address()));
+        assert_eq!(genesis_stake(&late, &cheater), locked - cut);
+
+        // Neither a restart nor a new stake brings the cheater back.
+        let dir = temp_dir();
+        drop(late);
+        let mut node = open(&dir, &cheater, &net.genesis).unwrap();
+        for h in 1..=height {
+            let mut block = net.nodes[0].get_block(h).unwrap().clone();
+            for kp in &net.keys[..3] {
+                block.sign(kp);
+            }
+            node.import_block(&block).unwrap();
+        }
+        drop(node);
+        let node = open(&dir, &cheater, &net.genesis).unwrap();
+        assert!(node.tombstoned.contains(&cheater.address()));
+        let mut node = node;
+        node.update_validator_set(&stake_tx(&node, &cheater, 0, 50_000));
+        assert!(node.validator_set.get(&cheater.address()).is_none());
     }
 
     #[test]
