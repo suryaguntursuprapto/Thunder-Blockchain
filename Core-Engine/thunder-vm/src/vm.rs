@@ -624,6 +624,40 @@ pub enum VmError {
 mod tests {
     use super::*;
 
+    /// Random programs never panic, stay within their gas, cannot move more
+    /// than the contract holds, and give the same result every time.
+    #[test]
+    fn fuzz_random_programs() {
+        const GAS: u64 = 2_000_000;
+        crate::fuzzing::run("vm", 5_000, |rng| {
+            let program = rng.program(48);
+            let balance = rng.interesting_u64();
+            let execute = || {
+                let mut vm =
+                    ThunderVm::new(program.clone(), default_ctx(), GAS, 1, BTreeMap::new());
+                vm.set_contract_balance(balance);
+                vm.execute()
+            };
+            let first = execute();
+            if let Ok(result) = &first {
+                assert!(result.gas_used <= GAS, "used {} gas", result.gas_used);
+                let moved = result
+                    .transfers
+                    .iter()
+                    .try_fold(0u64, |sum, t| sum.checked_add(t.amount));
+                assert!(
+                    moved.is_some_and(|m| m <= balance),
+                    "moved more than {balance}"
+                );
+            }
+            assert_eq!(
+                format!("{first:?}"),
+                format!("{:?}", execute()),
+                "not deterministic"
+            );
+        });
+    }
+
     fn run(program: Vec<Instruction>) -> Result<VmResult, VmError> {
         ThunderVm::new(program, default_ctx(), 10_000_000, 1, BTreeMap::new()).execute()
     }

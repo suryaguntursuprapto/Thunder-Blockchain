@@ -821,7 +821,7 @@ async fn write_loop(
 
 async fn read_plain<T: DeserializeOwned>(stream: &mut TcpStream) -> NetResult<T> {
     let bytes = read_frame(stream, MAX_HANDSHAKE_BYTES).await?;
-    Ok(bincode::deserialize(&bytes)?)
+    Ok(thunder_core::codec::decode(&bytes)?)
 }
 
 async fn write_plain(stream: &mut TcpStream, value: &impl Serialize) -> NetResult<()> {

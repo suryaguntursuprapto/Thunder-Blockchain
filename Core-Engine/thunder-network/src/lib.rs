@@ -4,6 +4,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[cfg(test)]
+mod fuzz_tests;
 pub mod genesis;
 pub mod node;
 pub mod p2p;

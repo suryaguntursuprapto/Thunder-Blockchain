@@ -380,8 +380,10 @@ impl RpcHandler {
                 let parse_res = hex::decode(data)
                     .map_err(|_| "Invalid Hex")
                     .and_then(|bytes| {
-                        bincode::deserialize::<thunder_core::transaction::Transaction>(&bytes)
-                            .map_err(|_| "Deserialization failed")
+                        thunder_core::codec::decode::<thunder_core::transaction::Transaction>(
+                            &bytes,
+                        )
+                        .map_err(|_| "Deserialization failed")
                     });
 
                 match parse_res {

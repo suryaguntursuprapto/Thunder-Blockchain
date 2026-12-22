@@ -851,6 +851,80 @@ mod tests {
         state.set_account(&addr, account);
     }
 
+    /// Random and damaged contracts, deployed and called through the normal
+    /// transaction path, never panic, give the same result on two separate
+    /// states (consensus depends on it) and never create or destroy coins.
+    #[test]
+    fn fuzz_deploy_and_call_random_contracts() {
+        const START: u64 = 1_000_000_000_000;
+        let sender = KeyPair::from_secret_bytes(&[7; 32]);
+        thunder_vm::fuzzing::run("contracts", 200, |rng| {
+            let program = rng.program(40);
+            let mut function_table = std::collections::BTreeMap::new();
+            for name in ["init", "f"] {
+                if !rng.chance(4) {
+                    let entry = rng.below(program.len() + 2);
+                    function_table.insert(name.to_string(), entry);
+                }
+            }
+            let contract = thunder_vm::CompiledContract {
+                name: "Fuzz".to_string(),
+                instructions: program,
+                function_table,
+                state_slots: Default::default(),
+            };
+            let mut code = crate::codec::encode(&contract);
+            if rng.chance(3) {
+                rng.mutate(&mut code);
+            }
+            let mut deploy =
+                Transaction::new_deploy(1, 0, sender.address(), code.clone(), 2_000_000, 1);
+            deploy.sign(&sender);
+            let contract_address = {
+                let mut data = sender.address().to_vec();
+                data.extend_from_slice(&0u64.to_le_bytes());
+                crypto::hash_sha3_256(&data)
+            };
+            let mut call = Transaction::new_call(
+                1,
+                1,
+                sender.address(),
+                contract_address,
+                rng.below(1_000_000) as u64,
+                b"f".to_vec(),
+                2_000_000,
+                1,
+            );
+            call.sign(&sender);
+
+            let mut outcomes = Vec::new();
+            for _ in 0..2 {
+                let dir =
+                    std::env::temp_dir().join(format!("thunder_fuzz_{}", rand::random::<u64>()));
+                let mut state = WorldState::new(dir.to_str().unwrap());
+                state.set_account(&sender.address(), Account::with_balance(START));
+                state.register_id(&sender.address()).unwrap();
+                let mut fees = 0;
+                let mut receipts = Vec::new();
+                for tx in [&deploy, &call] {
+                    let receipt = state.apply_transaction(tx, &BLOCK);
+                    if let Ok(r) = &receipt {
+                        fees += r.fee;
+                        assert!(r.gas_used <= tx.gas_limit);
+                    }
+                    receipts.push(format!("{receipt:?}"));
+                }
+                let held =
+                    state.get_balance(&sender.address()) + state.get_balance(&contract_address);
+                assert_eq!(held + fees, START, "coins created or destroyed");
+                outcomes.push((receipts, state.compute_state_root()));
+                drop(state);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            assert_eq!(outcomes[0], outcomes[1], "not deterministic");
+        });
+    }
+
     fn funded(state: &mut WorldState, balance: u64) -> KeyPair {
         let kp = KeyPair::generate();
         state.set_account(&kp.address(), Account::with_balance(balance));

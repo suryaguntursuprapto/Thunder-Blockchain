@@ -17,8 +17,10 @@ rand = { workspace = true }
 hex = { workspace = true }
 rocksdb = { workspace = true }
 thiserror = { workspace = true }
-chrono = { workspace = true }
 tracing = { workspace = true }
 thunder-vm = { path = "../thunder-vm" }
 bip39 = { workspace = true }
 hkdf = { workspace = true }
+
+[dev-dependencies]
+thunder-vm = { path = "../thunder-vm", features = ["fuzzing"] }

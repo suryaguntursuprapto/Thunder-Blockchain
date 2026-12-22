@@ -2,6 +2,8 @@
 //  Thunder Blockchain — Virtual Machine Library
 // ---------------------------------------------------------------------------
 
+#[cfg(any(test, feature = "fuzzing"))]
+pub mod fuzzing;
 pub mod gas;
 pub mod opcode;
 pub mod vm;

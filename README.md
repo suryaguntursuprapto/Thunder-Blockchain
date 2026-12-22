@@ -146,6 +146,24 @@ thunder-cli node start --genesis genesis.json --secret-file secrets/node_secret 
 - Data directories from versions before the shared genesis are refused. They are not
   deleted; pass a new `--data-dir`.
 
+### Checking a Running Node
+```bash
+thunder-cli node status            # height, epoch, peers, mempool, role
+thunder-cli tx send --to <address> --amount 2.5   # amounts in THDR; asks for the key
+```
+
+### Tests and Fuzzing
+```bash
+cargo test --workspace
+# The fuzz tests run a short session by default. For a longer one:
+THUNDER_FUZZ_ITERS=20000 cargo test -p thunder-network fuzz
+# A failure prints the seed that replays it:
+THUNDER_FUZZ_SEED=<seed> THUNDER_FUZZ_ITERS=1 cargo test -p thunder-network fuzz
+```
+They cover damaged and forged P2P messages fed to a node, random and damaged contracts
+deployed and called through the state machine, random VM programs, and mutated
+ThunderScript sources. They run on stable Rust; no `cargo-fuzz` is needed.
+
 ---
 
 ## 📚 API REFERENCE (JSON-RPC 2.0)
