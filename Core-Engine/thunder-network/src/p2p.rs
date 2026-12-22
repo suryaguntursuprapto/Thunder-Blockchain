@@ -62,6 +62,21 @@ const SEND_QUEUE: usize = 1024;
 const BUDGET_PER_SECOND: f64 = 5_000.0;
 const BUDGET_MAX: f64 = 10_000.0;
 
+/// Addresses kept for finding peers, in all and per IP address. The per-IP
+/// limit keeps one machine from filling the book (and so from surrounding us
+/// with its own nodes); loopback is exempt so local test networks work.
+const MAX_KNOWN_ADDRESSES: usize = 1024;
+const MAX_ADDRESSES_PER_IP: usize = 8;
+/// Incoming connections accepted from one IP address (loopback exempt).
+const MAX_INBOUND_PER_IP: usize = 2;
+/// Addresses in one `Peers` message.
+pub const MAX_PEERS_SHARED: usize = 32;
+/// Failed dials after which a learned address is forgotten.
+const MAX_DIAL_FAILURES: u8 = 3;
+const DISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
+/// Ask peers for addresses every this many discovery ticks.
+const GET_PEERS_EVERY: u32 = 15;
+
 type NetResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub struct P2pConfig {
@@ -74,6 +89,8 @@ pub struct P2pConfig {
 struct Peer {
     /// Distinguishes a connection from its replacement.
     connection: u64,
+    /// Where the connection comes from.
+    remote: SocketAddr,
     /// The side that opened the connection.
     initiator: Address,
     sender: mpsc::Sender<Arc<NetworkMessage>>,
@@ -90,6 +107,19 @@ pub struct P2p {
     handshakes: Semaphore,
     next_event_at: Mutex<Instant>,
     first_peer_at: OnceLock<Instant>,
+    /// The port we accept peers on, told to every peer.
+    listen_port: u16,
+    /// Addresses of other nodes, learned from peers.
+    address_book: Mutex<HashMap<SocketAddr, KnownAddress>>,
+    /// Addresses being dialed right now.
+    dialing: Mutex<HashSet<SocketAddr>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct KnownAddress {
+    /// Set once we connected to it ourselves: only then do we pass it on.
+    node: Option<Address>,
+    failures: u8,
 }
 
 impl P2p {
@@ -114,12 +144,16 @@ impl P2p {
             handshakes: Semaphore::new(MAX_HANDSHAKES),
             next_event_at: Mutex::new(Instant::now()),
             first_peer_at: OnceLock::new(),
+            listen_port: address.port(),
+            address_book: Mutex::new(HashMap::new()),
+            dialing: Mutex::new(HashSet::new()),
         });
         tokio::spawn(p2p.clone().accept_loop(listener));
         for bootnode in config.bootnodes {
             tokio::spawn(p2p.clone().dial_loop(bootnode));
         }
         tokio::spawn(p2p.clone().status_loop());
+        tokio::spawn(p2p.clone().discovery_loop());
         Ok((p2p, address))
     }
 
@@ -188,7 +222,9 @@ impl P2p {
                     timeout(HANDSHAKE_TIMEOUT, p2p.answer_handshake(stream)).await?
                 };
                 match handshake.await {
-                    Ok((stream, session)) => p2p.run_connection(stream, session, false).await,
+                    Ok((stream, session)) => {
+                        p2p.run_connection(stream, session, false, address).await
+                    }
                     Err(e) => tracing::debug!("Handshake with {} failed: {}", address, e),
                 }
             });
@@ -205,7 +241,13 @@ impl P2p {
                         return; // our own address is in the list
                     }
                     delay = Duration::from_secs(1);
-                    self.clone().run_connection(stream, session, true).await;
+                    let remote = stream.peer_addr();
+                    if let Ok(remote) = remote {
+                        self.learned_by_dialing(remote, id);
+                        self.clone()
+                            .run_connection(stream, session, true, remote)
+                            .await;
+                    }
                     // The peer may have connected to us in the meantime.
                     while self.peers.lock().unwrap().contains_key(&id) {
                         sleep(Duration::from_secs(1)).await;
@@ -244,9 +286,10 @@ impl P2p {
         stream: TcpStream,
         session: SecureSession,
         outgoing: bool,
+        remote: SocketAddr,
     ) {
         let id = crypto::address_from_public_key(&session.peer_identity_pk);
-        let Some((connection, queue)) = self.register(id, outgoing) else {
+        let Some((connection, queue)) = self.register(id, outgoing, remote) else {
             return;
         };
         let name = crypto::address_to_hex(&id)[..10].to_string();
@@ -273,6 +316,7 @@ impl P2p {
         &self,
         id: Address,
         outgoing: bool,
+        remote: SocketAddr,
     ) -> Option<(u64, mpsc::Receiver<Arc<NetworkMessage>>)> {
         let me = self.key_pair.address();
         if id == me {
@@ -285,6 +329,15 @@ impl P2p {
             members.iter().map(|v| v.address).collect()
         };
         let mut peers = self.peers.lock().unwrap();
+        if !outgoing && !remote.ip().is_loopback() && !committee.contains(&id) {
+            let same_ip = peers
+                .values()
+                .filter(|p| p.remote.ip() == remote.ip())
+                .count();
+            if same_ip >= MAX_INBOUND_PER_IP {
+                return None;
+            }
+        }
         if let Some(existing) = peers.get(&id) {
             // Two nodes that dial each other must drop the same connection:
             // keep the one opened by the smaller address.
@@ -309,6 +362,7 @@ impl P2p {
             id,
             Peer {
                 connection,
+                remote,
                 initiator,
                 sender,
             },
@@ -343,6 +397,24 @@ impl P2p {
     /// Process a message. An error means the peer misbehaved.
     fn handle(&self, from: Address, message: NetworkMessage) -> NetResult<()> {
         match message {
+            NetworkMessage::Hello { listen_port } => {
+                let remote = self.peers.lock().unwrap().get(&from).map(|p| p.remote);
+                if let Some(remote) = remote {
+                    self.learn(SocketAddr::new(remote.ip(), listen_port));
+                }
+            }
+            NetworkMessage::GetPeers => {
+                let shared = self.shareable_addresses(&from);
+                self.send(&from, NetworkMessage::Peers(shared));
+            }
+            NetworkMessage::Peers(addresses) => {
+                if addresses.len() > MAX_PEERS_SHARED {
+                    return Err("too many addresses".into());
+                }
+                for address in addresses {
+                    self.learn(address);
+                }
+            }
             NetworkMessage::Status {
                 height,
                 epoch,
@@ -450,6 +522,13 @@ impl P2p {
 
     /// Tell a new peer where we are, and what is waiting in our mempool.
     fn greet(&self, id: Address) {
+        self.send(
+            &id,
+            NetworkMessage::Hello {
+                listen_port: self.listen_port,
+            },
+        );
+        self.send(&id, NetworkMessage::GetPeers);
         let Ok(node) = self.read_node() else { return };
         self.send(&id, status(&node));
         for tx in node.mempool.iter().take(SEND_QUEUE / 2) {
@@ -470,6 +549,133 @@ impl P2p {
             self.broadcast(status, None);
             if let Some(height) = uncertified {
                 self.broadcast(NetworkMessage::GetBlock { height }, None);
+            }
+        }
+    }
+
+    // ── Finding peers ──────────────────────────────────────────────────
+
+    /// Remember an address someone told us about. Nothing about it is
+    /// trusted until we connect to it ourselves.
+    fn learn(&self, address: SocketAddr) {
+        let ip = address.ip();
+        if address.port() == 0 || ip.is_unspecified() || ip.is_multicast() {
+            return;
+        }
+        if address.port() == self.listen_port && ip.is_loopback() {
+            return; // most likely ourselves
+        }
+        let mut book = self.address_book.lock().unwrap();
+        if book.contains_key(&address) || book.len() >= MAX_KNOWN_ADDRESSES {
+            return;
+        }
+        if !ip.is_loopback() && book.keys().filter(|a| a.ip() == ip).count() >= MAX_ADDRESSES_PER_IP
+        {
+            return;
+        }
+        book.insert(address, KnownAddress::default());
+    }
+
+    /// We dialed `address` and reached `node` there.
+    fn learned_by_dialing(&self, address: SocketAddr, node: Address) {
+        let mut book = self.address_book.lock().unwrap();
+        if node == self.key_pair.address() {
+            book.remove(&address);
+            return;
+        }
+        let entry = book.entry(address).or_default();
+        entry.node = Some(node);
+        entry.failures = 0;
+    }
+
+    /// Addresses we reached ourselves, for a peer that asked.
+    fn shareable_addresses(&self, asking: &Address) -> Vec<SocketAddr> {
+        use rand::seq::IteratorRandom;
+        let book = self.address_book.lock().unwrap();
+        book.iter()
+            .filter(|(_, k)| k.node.is_some_and(|n| n != *asking))
+            .map(|(a, _)| *a)
+            .choose_multiple(&mut rand::thread_rng(), MAX_PEERS_SHARED)
+    }
+
+    /// Keep enough connections: dial addresses learned from peers, the
+    /// committee's first. Bootnodes are redialed by their own loops.
+    async fn discovery_loop(self: Arc<Self>) {
+        let mut ticker = interval(DISCOVERY_INTERVAL);
+        let mut ticks: u32 = 0;
+        loop {
+            ticker.tick().await;
+            ticks = ticks.wrapping_add(1);
+            if ticks.is_multiple_of(GET_PEERS_EVERY) {
+                self.broadcast(NetworkMessage::GetPeers, None);
+            }
+            let target = (self.max_peers * 2 / 3).max(1);
+            if self.peer_count() >= target {
+                continue;
+            }
+            match self.next_to_dial() {
+                Some(address) => {
+                    tokio::spawn(self.clone().dial_once(address));
+                }
+                // Short of peers and nobody left to try: ask around now.
+                None => self.broadcast(NetworkMessage::GetPeers, None),
+            }
+        }
+    }
+
+    fn next_to_dial(&self) -> Option<SocketAddr> {
+        use rand::seq::IteratorRandom;
+        let committee: HashSet<Address> = match self.read_node() {
+            Ok(node) => node
+                .consensus
+                .committee()
+                .active_validators()
+                .iter()
+                .map(|v| v.address)
+                .collect(),
+            Err(_) => return None,
+        };
+        let connected: HashSet<Address> = self.peers.lock().unwrap().keys().copied().collect();
+        let dialing = self.dialing.lock().unwrap();
+        let book = self.address_book.lock().unwrap();
+        let candidates = book.iter().filter(|(address, known)| {
+            !dialing.contains(address) && known.node.is_none_or(|n| !connected.contains(&n))
+        });
+        let (members, others): (Vec<_>, Vec<_>) =
+            candidates.partition(|(_, k)| k.node.is_some_and(|n| committee.contains(&n)));
+        let mut rng = rand::thread_rng();
+        members
+            .into_iter()
+            .choose(&mut rng)
+            .or_else(|| others.into_iter().choose(&mut rng))
+            .map(|(address, _)| *address)
+    }
+
+    async fn dial_once(self: Arc<Self>, address: SocketAddr) {
+        if !self.dialing.lock().unwrap().insert(address) {
+            return;
+        }
+        let target = address.to_string();
+        match timeout(HANDSHAKE_TIMEOUT, self.dial(&target)).await {
+            Ok(Ok((stream, session))) => {
+                let id = crypto::address_from_public_key(&session.peer_identity_pk);
+                self.learned_by_dialing(address, id);
+                self.dialing.lock().unwrap().remove(&address);
+                if id != self.key_pair.address() {
+                    self.clone()
+                        .run_connection(stream, session, true, address)
+                        .await;
+                }
+            }
+            _ => {
+                self.dialing.lock().unwrap().remove(&address);
+                let mut book = self.address_book.lock().unwrap();
+                if let Some(known) = book.get_mut(&address) {
+                    known.failures += 1;
+                    if known.failures >= MAX_DIAL_FAILURES {
+                        book.remove(&address);
+                    }
+                }
             }
         }
     }
@@ -574,6 +780,7 @@ fn cost(message: &NetworkMessage) -> f64 {
     match message {
         NetworkMessage::GetEvents { .. } => 200.0,
         NetworkMessage::GetBlock { .. } => 20.0,
+        NetworkMessage::GetPeers | NetworkMessage::Peers(_) => 50.0,
         _ => 1.0,
     }
 }
@@ -828,5 +1035,72 @@ mod tests {
         })
         .await;
         assert!(target.node.read().unwrap().consensus.dag.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_nodes_find_each_other_through_a_common_bootnode() {
+        let keys: Vec<KeyPair> = (0..4).map(|_| KeyPair::generate()).collect();
+        let genesis = genesis(&keys);
+        let hub = start(&keys[0], &genesis, &[]).await;
+        let mut others = Vec::new();
+        for key in &keys[1..] {
+            others.push(start(key, &genesis, &[hub.address]).await);
+        }
+        until("the others connect without knowing each other", || {
+            others.iter().enumerate().all(|(i, node)| {
+                let peers = node.p2p.peers.lock().unwrap();
+                (1..4)
+                    .filter(|j| *j != i + 1)
+                    .all(|j| peers.contains_key(&keys[j].address()))
+            })
+        })
+        .await;
+
+        // The bootnode goes away; three of four validators still finalise.
+        hub.driver.abort();
+        hub.p2p.peers.lock().unwrap().clear();
+        for node in &others {
+            node.p2p.peers.lock().unwrap().remove(&keys[0].address());
+        }
+        pay(&others[0], &keys[1], [9; 32], 5);
+        until("payment is final without the bootnode", || {
+            others.iter().all(|n| balance(n, &[9; 32]) == 5)
+        })
+        .await;
+        assert_same_chain(&others.iter().collect::<Vec<_>>());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_address_book_limits() {
+        let kp = KeyPair::generate();
+        let node = start(&kp, &genesis(std::slice::from_ref(&kp)), &[]).await;
+        let p2p = &node.p2p;
+        let ip = |i: u8| std::net::IpAddr::from([203, 0, 113, i]);
+        for port in 1..=20u16 {
+            p2p.learn(SocketAddr::new(ip(1), 9000 + port));
+        }
+        for bad in ["0.0.0.0:9000", "203.0.113.2:0", "224.0.0.1:9000"] {
+            p2p.learn(bad.parse().unwrap());
+        }
+        p2p.learn(SocketAddr::new([127, 0, 0, 1].into(), p2p.listen_port));
+        let book = p2p.address_book.lock().unwrap().clone();
+        assert_eq!(book.len(), MAX_ADDRESSES_PER_IP, "{book:?}");
+        assert!(book.keys().all(|a| a.ip() == ip(1)));
+        drop(book);
+        // Unverified addresses are never passed on.
+        assert!(p2p.shareable_addresses(&[1; 32]).is_empty());
+        p2p.learned_by_dialing(SocketAddr::new(ip(1), 9001), [5; 32]);
+        assert_eq!(p2p.shareable_addresses(&[1; 32]).len(), 1);
+        assert!(
+            p2p.shareable_addresses(&[5; 32]).is_empty(),
+            "not its own address"
+        );
+        // Reaching ourselves removes the address.
+        p2p.learned_by_dialing(SocketAddr::new(ip(1), 9002), kp.address());
+        assert!(!p2p
+            .address_book
+            .lock()
+            .unwrap()
+            .contains_key(&SocketAddr::new(ip(1), 9002)));
     }
 }

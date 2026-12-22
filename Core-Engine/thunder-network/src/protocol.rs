@@ -4,6 +4,8 @@
 //  Defines the message types exchanged between nodes and their serialisation.
 // ---------------------------------------------------------------------------
 
+use std::net::SocketAddr;
+
 use serde::{Deserialize, Serialize};
 
 use thunder_consensus::types::Event;
@@ -21,6 +23,15 @@ pub enum NetworkMessage {
         /// Hash of its latest events; differs if one side misses some.
         events_digest: Hash,
     },
+
+    /// Sent once after connecting: the port the sender accepts peers on.
+    Hello {
+        listen_port: u16,
+    },
+    /// Ask for addresses of other nodes.
+    GetPeers,
+    /// Addresses the sender has connected to itself (at most `MAX_PEERS_SHARED`).
+    Peers(Vec<SocketAddr>),
 
     /// A new pending transaction.
     Transaction(Box<Transaction>),

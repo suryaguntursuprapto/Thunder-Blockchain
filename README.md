@@ -64,7 +64,7 @@ This project uses dual licensing and is being structured into the following modu
 ### 🌐 Peer-to-Peer Network
 - **Encrypted links**: Every connection starts with a hybrid (classical + post-quantum) handshake in which both sides prove their node key. Nodes of a different network are refused.
 - **Event gossip**: Nodes send each other the consensus events the other side lacks; blocks and their certificates are synced the same way.
-- **Configured peers**: A node connects to the addresses passed with `--bootnode`. There is no automatic peer discovery yet.
+- **Peer discovery**: A node starts from the addresses passed with `--bootnode` and learns more from its peers. It only passes on addresses it has connected to itself, keeps at most 8 addresses and 2 incoming connections per IP address, and gives validators of the current committee priority, so one machine cannot surround it with its own nodes. Bootnodes are always redialed.
 
 ---
 
