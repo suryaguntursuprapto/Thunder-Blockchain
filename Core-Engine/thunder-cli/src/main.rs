@@ -89,6 +89,15 @@ enum NodeCommands {
         /// firewall or reverse proxy.
         #[arg(long, default_value = "127.0.0.1")]
         rpc_host: String,
+        /// Pay testnet coins from this node's balance to anyone who asks over
+        /// RPC (thunder_requestFaucet). Off by default.
+        #[arg(long)]
+        faucet: bool,
+        /// Web origin whose pages may call the RPC from a browser, such as
+        /// https://explorer.example. Can be repeated; "*" allows every site.
+        /// By default no web page can; browser extensions are not affected.
+        #[arg(long = "rpc-cors-origin")]
+        rpc_cors_origins: Vec<String>,
     },
     /// Create a genesis file. Every node of the network must use the same one.
     Genesis {
@@ -419,6 +428,8 @@ fn main() {
                 secret_file,
                 rpc_port,
                 rpc_host,
+                faucet,
+                rpc_cors_origins,
             } => {
                 println!("⚡ Thunder Blockchain");
                 println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
@@ -568,6 +579,10 @@ fn main() {
                     chain_id,
                     genesis_addr,
                     shared_node,
+                    thunder_rpc::RpcOptions {
+                        faucet,
+                        cors_origins: rpc_cors_origins,
+                    },
                 ));
                 if let Err(e) = served {
                     eprintln!("  ❌ JSON-RPC on {}:{} failed: {}", rpc_ip, rpc_port, e);

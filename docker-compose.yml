@@ -22,6 +22,8 @@ services:
       - "0.0.0.0"
       - "--rpc-host"
       - "0.0.0.0"
+      # The website backend hands out testnet coins through it.
+      - "--faucet"
       - "--secret-file"
       - "/run/secrets/thunder_node_secret"
     restart: always

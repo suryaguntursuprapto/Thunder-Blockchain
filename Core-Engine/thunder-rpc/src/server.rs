@@ -74,6 +74,20 @@ pub struct RpcContext {
     pub genesis_addr: String,
     pub node: std::sync::Arc<std::sync::RwLock<thunder_network::node::Node>>,
     pub faucet: std::sync::Mutex<FaucetLimiter>,
+    /// Whether `thunder_requestFaucet` may pay out of this node's balance.
+    pub faucet_enabled: bool,
+}
+
+/// Choices of the node operator for the RPC server.
+#[derive(Debug, Clone, Default)]
+pub struct RpcOptions {
+    /// Pay testnet coins from the node's own balance on request. Off by
+    /// default: anyone who can reach the RPC could drain that balance.
+    pub faucet: bool,
+    /// Web origins whose pages may call the RPC from a browser ("*" for any).
+    /// Empty by default, so a web page the user happens to visit cannot use
+    /// a node on their computer. Browser extensions are not affected.
+    pub cors_origins: Vec<String>,
 }
 
 // ── Faucet limits ──────────────────────────────────────────────────────────
@@ -146,6 +160,7 @@ impl RpcContext {
             genesis_addr,
             node,
             faucet: std::sync::Mutex::new(FaucetLimiter::default()),
+            faucet_enabled: false,
         }
     }
 }
@@ -375,6 +390,13 @@ impl RpcHandler {
             }
 
             "thunder_requestFaucet" => {
+                if !context.faucet_enabled {
+                    return JsonRpcResponse::error(
+                        request.id,
+                        -32004,
+                        "the faucet is disabled on this node (start it with --faucet)",
+                    );
+                }
                 let recipient_hex = request
                     .params
                     .get("address")
@@ -846,13 +868,40 @@ async fn rpc_endpoint(
     Json(RpcHandler::handle(&request, state.ctx).await).into_response()
 }
 
+/// CORS rules for the allowed origins; `None` sends no CORS headers at all,
+/// so browsers refuse cross-origin calls (they need a preflight, because the
+/// server only takes `application/json`).
+fn cors_layer(origins: &[String]) -> std::io::Result<Option<CorsLayer>> {
+    if origins.is_empty() {
+        return Ok(None);
+    }
+    let allow = if origins.iter().any(|o| o == "*") {
+        tower_http::cors::AllowOrigin::any()
+    } else {
+        let values = origins
+            .iter()
+            .map(|o| {
+                axum::http::HeaderValue::from_str(o.trim_end_matches('/')).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("invalid CORS origin '{}'", o),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        tower_http::cors::AllowOrigin::list(values)
+    };
+    Ok(Some(
+        CorsLayer::new()
+            .allow_origin(allow)
+            .allow_methods([Method::POST, Method::OPTIONS])
+            .allow_headers([header::CONTENT_TYPE]),
+    ))
+}
+
 /// The HTTP routes of the JSON-RPC server.
-fn router(context: Arc<RwLock<RpcContext>>) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(tower_http::cors::Any)
-        .allow_methods([Method::POST, Method::OPTIONS])
-        .allow_headers([header::CONTENT_TYPE]);
-    Router::new()
+fn router(context: Arc<RwLock<RpcContext>>, cors: Option<CorsLayer>) -> Router {
+    let router = Router::new()
         .route("/", post(rpc_endpoint))
         .with_state(ServerState {
             ctx: context,
@@ -862,8 +911,11 @@ fn router(context: Arc<RwLock<RpcContext>>) -> Router {
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             REQUEST_TIMEOUT,
-        ))
-        .layer(cors)
+        ));
+    match cors {
+        Some(cors) => router.layer(cors),
+        None => router,
+    }
 }
 
 /// Start the JSON-RPC API server. Returns only if it cannot run.
@@ -873,12 +925,15 @@ pub async fn start_server(
     chain_id: u64,
     genesis_addr: String,
     shared_node: Arc<std::sync::RwLock<thunder_network::node::Node>>,
+    options: RpcOptions,
 ) -> std::io::Result<()> {
-    let context = Arc::new(RwLock::new(RpcContext::new(
-        chain_id,
-        genesis_addr,
-        shared_node,
-    )));
+    let mut context = RpcContext::new(chain_id, genesis_addr, shared_node);
+    context.faucet_enabled = options.faucet;
+    let context = Arc::new(RwLock::new(context));
+    let cors = cors_layer(&options.cors_origins)?;
+    if options.faucet {
+        tracing::warn!("Faucet enabled: anyone who reaches the RPC can request this node's coins");
+    }
 
     let addr = SocketAddr::new(host, port);
     if !host.is_loopback() {
@@ -889,7 +944,7 @@ pub async fn start_server(
     }
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("Starting Thunder JSON-RPC node on http://{} ⚡", addr);
-    axum::serve(listener, router(context)).await
+    axum::serve(listener, router(context, cors)).await
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
@@ -929,7 +984,9 @@ mod tests {
         let genesis = thunder_network::genesis::Genesis::single(&kp);
         let node = thunder_network::node::Node::open(kp, config, &genesis).unwrap();
         let node = std::sync::Arc::new(std::sync::RwLock::new(node));
-        Arc::new(RwLock::new(RpcContext::new(1, "0x0".to_string(), node)))
+        let mut ctx = RpcContext::new(1, "0x0".to_string(), node);
+        ctx.faucet_enabled = true;
+        Arc::new(RwLock::new(ctx))
     }
 
     #[tokio::test]
@@ -1034,6 +1091,24 @@ mod tests {
         (status, body)
     }
 
+    /// The `Access-Control-Allow-Origin` a preflight from `origin` gets.
+    async fn preflight(addr: SocketAddr, origin: &str) -> Option<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let raw = format!(
+            "OPTIONS / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nOrigin: {}\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type\r\n\r\n",
+            origin
+        );
+        conn.write_all(raw.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        conn.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).lines().find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("access-control-allow-origin:")
+                .map(|v| v.trim().to_string())
+        })
+    }
+
     fn post(content_type: &str, body: &str) -> String {
         format!(
             "POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n{}",
@@ -1044,9 +1119,14 @@ mod tests {
     }
 
     async fn serve() -> SocketAddr {
+        serve_with_cors(&["http://a.example"]).await
+    }
+
+    async fn serve_with_cors(origins: &[&str]) -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = router(get_ctx().await);
+        let origins: Vec<String> = origins.iter().map(|o| o.to_string()).collect();
+        let app = router(get_ctx().await, cors_layer(&origins).unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await });
         addr
     }
@@ -1096,5 +1176,42 @@ mod tests {
         // The server still answers after all of the above.
         let (status, _) = http(addr, post("application/json", call)).await;
         assert_eq!(status, 200);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_cors_allows_only_configured_origins() {
+        let none = serve_with_cors(&[]).await;
+        assert_eq!(preflight(none, "http://evil.example").await, None);
+
+        let listed = serve_with_cors(&["http://a.example/", "http://b.example"]).await;
+        assert_eq!(
+            preflight(listed, "http://a.example").await.as_deref(),
+            Some("http://a.example")
+        );
+        assert_eq!(
+            preflight(listed, "http://b.example").await.as_deref(),
+            Some("http://b.example")
+        );
+        assert_eq!(preflight(listed, "http://evil.example").await, None);
+
+        let any = serve_with_cors(&["*"]).await;
+        assert_eq!(
+            preflight(any, "http://evil.example").await.as_deref(),
+            Some("*")
+        );
+
+        assert!(cors_layer(&["bad\norigin".to_string()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_faucet_is_off_unless_enabled() {
+        let ctx = get_ctx().await;
+        ctx.write().await.faucet_enabled = false;
+        let req = make_request(
+            "thunder_requestFaucet",
+            serde_json::json!({ "address": format!("0x{}", "11".repeat(32)), "amount": 1 }),
+        );
+        let res = RpcHandler::handle(&req, ctx).await;
+        assert_eq!(res.error.unwrap().code, -32004);
     }
 }

@@ -152,8 +152,14 @@ thunder-cli node start --genesis genesis.json --secret-file secrets/node_secret 
 
 Nodes expose a JSON-RPC endpoint at `http://127.0.0.1:8080`. It only listens on
 localhost unless you pass `--rpc-host 0.0.0.0`; do that only behind a firewall or
-reverse proxy. The testnet faucet pays at most 1,000 THDR per request, once per
-hour per address.
+reverse proxy.
+
+- **Browsers:** web pages cannot call the RPC unless you allow their origin with
+  `--rpc-cors-origin https://your.site` (repeatable; `*` allows every site). The
+  browser wallet extension is not affected.
+- **Faucet:** `thunder_requestFaucet` pays from the node's own balance, so it is off
+  unless the node is started with `--faucet`. It pays at most 1,000 THDR per
+  request, once per hour per address.
 
 **Check Balance:**
 ```json
