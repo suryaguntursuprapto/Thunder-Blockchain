@@ -38,7 +38,7 @@ rand = "0.8"
 hex = "0.4"
 
 # Storage
-rocksdb = "0.21.0"
+rocksdb = { version = "0.25", default-features = false, features = ["snappy", "bindgen-runtime"] }
 
 # Networking
 tokio = { version = "1.0", features = ["full"] }
