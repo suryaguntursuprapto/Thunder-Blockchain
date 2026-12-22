@@ -30,9 +30,15 @@ use thunder_core::evidence::EquivocationProof;
 pub const EPOCH_ROUNDS: u64 = 200;
 
 /// Most events a validator may add within one round. Honest validators slow
-/// down long before this; it stops a cheater from filling everyone's memory.
-/// Being a property of the event's past, all nodes apply it identically.
-pub const MAX_EVENTS_PER_ROUND: u64 = 20_000;
+/// down long before this (about 7 hours of a stalled round); it stops a
+/// cheater from filling everyone's memory. Being a property of the event's
+/// past, all nodes apply it identically.
+pub const MAX_EVENTS_PER_ROUND: u64 = 1_000;
+
+/// Transaction and proof bytes the whole committee may add in one round: the
+/// most one block can take. Each member gets an equal share, but never less
+/// than one full event.
+pub const MAX_ROUND_BYTES: usize = 8 * 1024 * 1024;
 
 /// Every n-th voting round uses a pseudo-random coin, so an adversary that
 /// controls message timing cannot keep a vote tied forever.
@@ -115,6 +121,23 @@ impl AbftConsensus {
 
     pub fn is_epoch_finished(&self) -> bool {
         self.last_decided_round >= EPOCH_ROUNDS
+    }
+
+    /// Bytes each committee member may add in one round.
+    pub fn round_budget(&self) -> usize {
+        (MAX_ROUND_BYTES / self.committee.count().max(1)).max(MAX_EVENT_BYTES)
+    }
+
+    /// Bytes `creator`'s next event can carry for sure without breaking the
+    /// round budget, assuming it stays in the round of its latest event.
+    pub fn data_budget(&self, creator: &Address) -> usize {
+        let used = self
+            .dag
+            .latest_event(creator)
+            .map_or(0, |e| e.bytes_in_round);
+        self.round_budget()
+            .saturating_sub(used)
+            .min(MAX_EVENT_BYTES)
     }
 
     /// Whether some transaction is in the graph but not final yet. Validators
@@ -224,9 +247,20 @@ impl AbftConsensus {
             }
         }
 
-        let at_limit = |p: &crate::dag::DagEntry| p.index_in_round + 1 >= MAX_EVENTS_PER_ROUND;
-        if self.dag.get(&event.self_parent).is_some_and(at_limit) {
-            return Err(EventError::TooManyEvents);
+        // The limits apply while the event stays in its self-parent's round.
+        // An other-parent from a later round lifts it into that round, so a
+        // validator that ran into a limit carries on once the others move on.
+        if let Some(parent) = self.dag.get(&event.self_parent) {
+            let other_round = self.dag.get(&event.other_parent).map(|e| e.round);
+            if other_round.is_none_or(|r| r <= parent.round) {
+                if parent.index_in_round + 1 >= MAX_EVENTS_PER_ROUND {
+                    return Err(EventError::TooManyEvents);
+                }
+                let total = parent.bytes_in_round.saturating_add(event.data_bytes());
+                if total > self.round_budget() {
+                    return Err(EventError::RoundBudgetExceeded);
+                }
+            }
         }
 
         let hash = event.hash;
@@ -480,6 +514,8 @@ pub enum EventError {
     TooLarge,
     #[error("validator created too many events in one round")]
     TooManyEvents,
+    #[error("validator sent more data in one round than its share")]
+    RoundBudgetExceeded,
     #[error("event hash does not match its content")]
     WrongHash,
     #[error("invalid event signature")]
@@ -845,5 +881,74 @@ mod tests {
                 assert_eq!(names.len(), o.evidence.len());
             }
         }
+    }
+
+    /// A transaction of about `size` bytes.
+    fn big_tx(tag: u64, size: usize) -> Transaction {
+        Transaction::new_call(1, tag, [1; 32], [2; 32], 0, vec![0; size], 21_000, 1)
+    }
+
+    /// Validators 1..=3 talk among themselves until their rounds pass `round`.
+    fn advance_others(engine: &mut AbftConsensus, keys: &[KeyPair], round: u64) {
+        let mut ts = 1_000;
+        while (1..4).any(|i| {
+            engine
+                .dag
+                .latest_event(&keys[i].address())
+                .is_none_or(|e| e.round <= round)
+        }) {
+            for kp in &keys[1..4] {
+                ts += 1;
+                engine.create_event(kp, vec![], ts).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn test_round_byte_budget_and_its_reset() {
+        let (keys, set) = committee(&[1, 1, 1, 1]);
+        let mut engine = AbftConsensus::new(NET, 0, set);
+        assert_eq!(engine.round_budget(), 2 * 1024 * 1024);
+        let me = &keys[0];
+        let fat = |tag: u64| {
+            (0..4u64)
+                .map(|i| big_tx(tag * 10 + i, 240_000))
+                .collect::<Vec<_>>()
+        };
+
+        // Alone, validator 0 never leaves round 1.
+        engine.create_event(me, fat(1), 1).unwrap();
+        engine.create_event(me, fat(2), 2).unwrap();
+        assert!(engine.data_budget(&me.address()) < 240_000);
+        let own = engine.dag.latest_event(&me.address()).unwrap().event.hash;
+        let over = Event::new_signed(me, &NET, 0, own, [0; 32], fat(3), 3);
+        assert_eq!(engine.add_event(over), Err(EventError::RoundBudgetExceeded));
+        // Empty events are still fine.
+        engine.create_event(me, vec![], 4).unwrap();
+
+        // Once the others reach a later round, building on them starts a new
+        // budget.
+        let round = engine.dag.latest_event(&me.address()).unwrap().round;
+        advance_others(&mut engine, &keys, round);
+        let event = engine.create_event(me, fat(5), 5).unwrap();
+        assert!(engine.dag.get(&event.hash).unwrap().round > round);
+    }
+
+    #[test]
+    fn test_event_count_limit_and_its_reset() {
+        let (keys, set) = committee(&[1, 1, 1, 1]);
+        let mut engine = AbftConsensus::new(NET, 0, set);
+        let me = &keys[0];
+        for ts in 0..MAX_EVENTS_PER_ROUND {
+            engine.create_event(me, vec![], ts).unwrap();
+        }
+        let latest = engine.dag.latest_event(&me.address()).unwrap();
+        assert_eq!(latest.index_in_round + 1, MAX_EVENTS_PER_ROUND);
+        let round = latest.round;
+        let next = Event::new_signed(me, &NET, 0, latest.event.hash, [0; 32], vec![], 5_000);
+        assert_eq!(engine.add_event(next), Err(EventError::TooManyEvents));
+
+        advance_others(&mut engine, &keys, round);
+        engine.create_event(me, vec![], 5_001).unwrap();
     }
 }

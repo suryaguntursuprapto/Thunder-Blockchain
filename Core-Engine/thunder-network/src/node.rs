@@ -16,7 +16,7 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 use thunder_consensus::abft::{AbftConsensus, EventError, EPOCH_ROUNDS};
 use thunder_consensus::pos::ValidatorSet;
-use thunder_consensus::types::{Event, MAX_EVENT_BYTES, MAX_EVENT_TXS, MAX_EVIDENCE_PER_EVENT};
+use thunder_consensus::types::{Event, MAX_EVENT_TXS, MAX_EVIDENCE_PER_EVENT};
 use thunder_core::block::{tx_root, Block, BlockHeader, BlockSignature};
 use thunder_core::crypto::{self, Address, Hash, KeyPair};
 use thunder_core::evidence::{evidence_root, EquivocationProof};
@@ -446,6 +446,17 @@ impl Node {
     /// Create this validator's next event, carrying pending transactions that
     /// are not in the graph yet.
     pub fn create_event(&mut self) -> Result<Event, EventError> {
+        // What the round budget still allows; proofs first, if they fit.
+        let budget = self.consensus.data_budget(&self.key_pair.address());
+        let size = |value: &Vec<EquivocationProof>| {
+            bincode::serialized_size(value).unwrap_or(u64::MAX) as usize
+        };
+        let mut evidence: Vec<EquivocationProof> = self.unreported_evidence().cloned().collect();
+        if size(&evidence) > budget {
+            evidence.clear();
+        }
+        let room = budget.saturating_sub(size(&evidence));
+
         let undecided = self.consensus.undecided_transactions();
         let (mut bytes, mut gas) = (0usize, 0u64);
         let payload: Vec<Transaction> = self
@@ -455,7 +466,7 @@ impl Node {
             .take_while(|tx| {
                 bytes += bincode::serialized_size(tx).unwrap_or(u64::MAX) as usize;
                 gas = gas.saturating_add(tx.gas_limit);
-                bytes <= MAX_EVENT_BYTES && gas <= BLOCK_GAS_LIMIT
+                bytes <= room && gas <= BLOCK_GAS_LIMIT
             })
             .take(MAX_EVENT_TXS)
             .cloned()
@@ -464,7 +475,6 @@ impl Node {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let evidence: Vec<EquivocationProof> = self.unreported_evidence().cloned().collect();
         let event = self.consensus.create_event_with_evidence(
             &self.key_pair,
             payload,
@@ -1681,6 +1691,55 @@ mod tests {
         // Older blocks are still served, from disk.
         assert_eq!(node.get_block(1).unwrap().header.epoch, 0);
         assert!(!node.recent.contains_key(&1));
+    }
+
+    #[test]
+    fn test_large_backlog_respects_the_round_budget() {
+        let mut net = Network::new(4);
+        let senders = net.keys.clone();
+        let per_sender = 5; // the mempool's limit per address
+        for sender in &senders {
+            for nonce in 0..per_sender {
+                // 250 KB each: 5 MB in all, 2.5 times one member's round budget.
+                let mut tx = Transaction::new_call(
+                    DEFAULT_CHAIN_ID,
+                    nonce,
+                    sender.address(),
+                    [9; 32],
+                    0,
+                    vec![b'x'; 250_000],
+                    100_000,
+                    1,
+                );
+                tx.sign(sender);
+                // All at one node: it alone must spread them over rounds.
+                net.nodes[0].add_transaction(tx).unwrap();
+            }
+        }
+        let executed = |node: &Node| {
+            let state = node.state.read().unwrap();
+            senders
+                .iter()
+                .all(|kp| state.get_account(&kp.address()).nonce == per_sender)
+        };
+        let mut steps = 0;
+        // `step` unwraps every event: none may be refused by another node.
+        while !net.nodes.iter().all(executed) {
+            net.step();
+            steps += 1;
+            assert!(steps < 60, "backlog never cleared");
+        }
+        let rounds = net.nodes[0].consensus.last_decided_round();
+        assert!(rounds >= 3, "had to span several rounds, took {rounds}");
+        let budget = net.nodes[0].consensus.round_budget();
+        let most = net.nodes[0]
+            .consensus
+            .dag
+            .events()
+            .map(|e| e.bytes_in_round)
+            .max()
+            .unwrap();
+        assert!(most <= budget && most > budget / 2, "{most} of {budget}");
     }
 
     #[test]

@@ -36,6 +36,9 @@ pub struct DagEntry {
     pub is_witness: bool,
     /// How many earlier events of the creator are in the same round.
     pub index_in_round: u64,
+    /// `Event::data_bytes` of this event and the creator's earlier ones in
+    /// the same round.
+    pub bytes_in_round: usize,
     seen: BTreeMap<Address, Seen>,
 }
 
@@ -111,6 +114,7 @@ impl Dag {
             round: 0,
             is_witness: false,
             index_in_round: 0,
+            bytes_in_round: 0,
             seen,
             event,
         };
@@ -137,14 +141,23 @@ impl Dag {
     }
 
     pub(crate) fn set_round(&mut self, hash: &Hash, round: u64, is_witness: bool) {
-        let index_in_round = self
+        let Some(entry) = self.entries.get(hash) else {
+            return;
+        };
+        let own_bytes = entry.event.data_bytes();
+        let (index_in_round, bytes_in_round) = self
             .entries
-            .get(hash)
-            .and_then(|e| self.entries.get(&e.event.self_parent))
+            .get(&entry.event.self_parent)
             .filter(|parent| parent.round == round)
-            .map_or(0, |parent| parent.index_in_round + 1);
+            .map_or((0, own_bytes), |parent| {
+                (
+                    parent.index_in_round + 1,
+                    parent.bytes_in_round.saturating_add(own_bytes),
+                )
+            });
         if let Some(entry) = self.entries.get_mut(hash) {
             entry.index_in_round = index_in_round;
+            entry.bytes_in_round = bytes_in_round;
             entry.round = round;
             entry.is_witness = is_witness;
         }

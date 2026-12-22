@@ -167,6 +167,12 @@ impl Event {
             .map(|tx| bincode::serialized_size(tx).unwrap_or(u64::MAX) as usize)
             .fold(0, usize::saturating_add)
     }
+
+    /// What the event's transactions and proofs take up, for budgets.
+    pub fn data_bytes(&self) -> usize {
+        let evidence = bincode::serialized_size(&self.evidence).unwrap_or(u64::MAX) as usize;
+        self.payload_bytes().saturating_add(evidence)
+    }
 }
 
 // ── Consensus Result ───────────────────────────────────────────────────────
