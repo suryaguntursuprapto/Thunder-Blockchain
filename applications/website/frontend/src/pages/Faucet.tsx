@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { Droplet, ExternalLink, ShieldCheck, Zap, AlertTriangle, ArrowRight } from 'lucide-react'
 import '../App.css'
+import { api } from '../lib/api'
 
 export function Faucet() {
   const [address, setAddress] = useState('')
@@ -29,23 +30,18 @@ export function Faucet() {
         return
       }
 
-      const res = await fetch('http://127.0.0.1:5050/api/faucet', {
+      const data = await api<{ tx_hash?: string }>('/api/faucet', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ address, amount: parsedAmount })
+        body: JSON.stringify({ address: address.trim(), amount: parsedAmount })
       })
-
-      const data = await res.json()
-
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to request faucet')
-      }
 
       setResult({
         type: 'success',
-        message: `${parsedAmount} THDR successfully sent to your wallet!`,
+        // Accepted into the mempool: it arrives when a block includes it.
+        message: `${parsedAmount} THDR is on its way. It arrives once the transaction is in a block.`,
         txHash: data.tx_hash
       })
       setAddress('')

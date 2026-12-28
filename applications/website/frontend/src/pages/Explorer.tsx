@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { motion } from 'framer-motion'
 import '../App.css'
+import { api, ApiError, formatTHDR, isHex32 } from '../lib/api'
 
 /* ══════════════════════════════════════════════════════════════════
    ThunderScan — Block Explorer v2.0 (Clean & Futuristic)
@@ -75,7 +76,10 @@ function TxRow({ tx, onTxClick, onAddrClick, timestamp }: { tx: any; onTxClick: 
         <div className="scan-row-title">
           <a href="#" onClick={(e) => { e.preventDefault(); onTxClick(tx.hash); }}>{fmtHash(tx.hash)}</a>
         </div>
-        <div className="scan-row-sub">{ts ? timeAgoFn(ts) : 'Pending'}</div>
+        <div className="scan-row-sub">
+          {ts ? timeAgoFn(ts) : 'Pending'}
+          {tx.status === 'failed' && <span style={{ color: 'var(--red)', marginLeft: 6 }}>· Failed</span>}
+        </div>
       </div>
       <div className="scan-row-main" style={{ flex: 2 }}>
         <div className="scan-row-sub">From <a href="#" onClick={(e) => { e.preventDefault(); onAddrClick(tx.from); }}>{fmtAddr(tx.from)}</a></div>
@@ -92,7 +96,7 @@ function TxRow({ tx, onTxClick, onAddrClick, timestamp }: { tx: any; onTxClick: 
           {tx.kind === 'Transfer' ? (
             <>
               <img src="/logo.png" style={{ width: 13, height: 13, marginRight: 4 }} alt="THDR" />
-              {`${((tx.value || 0) * 1e-9).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 9 })} THDR`}
+              {`${formatTHDR(tx.value)} THDR`}
             </>
           ) : tx.kind}
         </span>
@@ -115,6 +119,43 @@ function timeAgoFn(ts: number): string {
 }
 
 
+interface Stats {
+  blockHeight: number
+  epoch: number
+  round: number
+  peers: number
+  mempool: number
+  committeeSize: number
+  activeValidators: number
+  slashedValidators: number
+  /** nano-THDR */
+  totalStaked: string
+}
+
+function errorText(err: unknown, notFound: string): string {
+  if (err instanceof ApiError) {
+    if (err.status === 404) return notFound
+    if (err.status === 503) return 'The Thunder node is not responding. Try again shortly.'
+    return err.message
+  }
+  return 'Something went wrong. Try again.'
+}
+
+function TxStatus({ tx }: { tx: any }) {
+  const look: Record<string, [string, string]> = {
+    success: ['green', 'Success'],
+    failed: ['', 'Failed: the transaction ran and was rolled back; the fee was charged'],
+    pending: ['amber', 'Pending: waiting to be included in a block'],
+    unknown: ['', 'In a block; outcome not recorded by this node'],
+  }
+  const [color, text] = look[tx.status] ?? look.unknown
+  return (
+    <span className={`scan-badge ${color}`} style={tx.status === 'failed' ? { color: 'var(--red)', borderColor: 'rgba(239, 68, 68, 0.3)' } : undefined}>
+      {text}
+    </span>
+  )
+}
+
 /* ── ThunderScan Testnet (Full Explorer) ───────────────────────── */
 function ThunderScanTestnet() {
   const [search, setSearch] = useState('')
@@ -133,8 +174,10 @@ function ThunderScanTestnet() {
   const [mempoolTxns, setMempoolTxns] = useState<any[]>([])
   const [validators, setValidators] = useState<any[]>([])
 
-  const [activeCount, setActiveCount] = useState<number>(0)
-  const [totalValidators, setTotalValidators] = useState<number>(0)
+  const [stats, setStats] = useState<Stats | null>(null)
+  const [slashed, setSlashed] = useState<string[]>([])
+  const [nodeError, setNodeError] = useState<string | null>(null)
+  const [contractCode, setContractCode] = useState<string | null>(null)
   const [searchError, setSearchError] = useState<string | null>(null)
   const [activeTab, setActiveTab] = useState<'overview' | 'validators' | 'api'>('overview')
 
@@ -156,40 +199,48 @@ function ThunderScanTestnet() {
     }
   }, [location.search])
 
-  // Mirrors: thunder_rpc::server — JSON-RPC API methods
+  // Mirrors thunder_rpc::server. Keep in step with the node.
   const rpcMethods = [
-    { method: 'thunder_chainId', title: 'Get Chain ID', desc: 'Returns the current chain identifier for the connected network.' },
-    { method: 'thunder_blockNumber', title: 'Get Block Number', desc: 'Returns the latest block height from the WorldState.' },
-    { method: 'thunder_getBlock', title: 'Get Block by Height', desc: 'Returns block header, transactions, and validator info for a given height.' },
-    { method: 'thunder_getBalance', title: 'Get Account Balance', desc: 'Queries the WorldState for an account balance by address.' },
-    { method: 'thunder_sendTransaction', title: 'Send Transaction', desc: 'Submit a signed transaction to the Mempool for inclusion.' },
-    { method: 'thunder_getValidators', title: 'Get Validators', desc: 'Returns the active ValidatorSet with stake and status info.' },
-    { method: 'thunder_compileContract', title: 'Compile Contract', desc: 'Compiles ThunderScript source code to bytecode via ThunderLang.' },
-    { method: 'thunder_bridgeMint', title: 'Bridge Mint', desc: 'Queue a cross-chain mint request via the Thunder Relayer.' },
+    { method: 'thunder_chainId', title: 'Get Chain ID', desc: 'The chain id that signed transactions must carry.' },
+    { method: 'thunder_nodeStatus', title: 'Node Status', desc: 'Height, epoch, last decided round, mempool size, peers and committee size.' },
+    { method: 'thunder_blockNumber', title: 'Get Block Number', desc: 'The height of the latest block.' },
+    { method: 'thunder_getBlock', title: 'Get Block by Height', desc: 'A block with its transactions, their outcomes, gas used and size.' },
+    { method: 'thunder_getTransactionByHash', title: 'Get Transaction', desc: 'A transaction from the chain or the mempool, with its status and fee.' },
+    { method: 'thunder_getTransactionsByAddress', title: 'Address History', desc: 'The newest transactions from or to an address.' },
+    { method: 'thunder_getAccount', title: 'Get Account', desc: 'Balance, nonce and whether the address holds a contract.' },
+    { method: 'thunder_getCode', title: 'Get Contract Code', desc: 'The bytecode deployed at an address.' },
+    { method: 'thunder_getNonce', title: 'Get Nonce', desc: 'The next nonce of an address, counting its pending transactions.' },
+    { method: 'thunder_sendTransaction', title: 'Send Transaction', desc: 'Submit a transaction signed by the wallet. Keys never leave the wallet.' },
+    { method: 'thunder_call', title: 'Call Contract (read-only)', desc: 'Run a contract function without a transaction.' },
+    { method: 'thunder_getValidators', title: 'Get Validators', desc: 'Stakers, who is in the current committee, and slashed validators.' },
   ]
 
   // ── Data Fetching ──────────────────────────────────────────────
+  // The API caches what it asks the node, so polling here is cheap for it.
   useEffect(() => {
     let active = true;
     const loadRealtimeData = async () => {
       try {
-        if (!active) return;
         const [statsRes, blockRes, valRes, mempoolRes] = await Promise.all([
-          fetch('http://127.0.0.1:5050/api/stats').then(res => res.json()),
-          fetch('http://127.0.0.1:5050/api/blocks/latest?limit=50').then(res => res.json()),
-          fetch('http://127.0.0.1:5050/api/validators').then(res => res.json()),
-          fetch('http://127.0.0.1:5050/api/mempool').then(res => res.json())
+          api<Stats>('/api/stats'),
+          api<{ blocks: any[]; transactions: any[] }>('/api/blocks/latest?limit=50'),
+          api<{ validators: any[]; slashed?: string[] }>('/api/validators'),
+          api<any[]>('/api/mempool'),
         ]);
-        if (active) {
-          setBlockHeight(statsRes.blockHeight || 0);
-          setActiveCount(statsRes.activeValidators || 0);
-          setTotalValidators(statsRes.activeValidators || 0);
-          setBlocks(blockRes.blocks || []);
-          setTxns(blockRes.transactions || []);
-          setValidators(valRes || []);
-          setMempoolTxns(mempoolRes || []);
-        }
-      } catch (err) { /* Quietly fail */ }
+        if (!active) return;
+        setStats(statsRes);
+        setBlockHeight(statsRes.blockHeight || 0);
+        setBlocks(blockRes.blocks || []);
+        setTxns(blockRes.transactions || []);
+        setValidators(valRes.validators || []);
+        setSlashed(valRes.slashed || []);
+        setMempoolTxns(mempoolRes || []);
+        setNodeError(null);
+      } catch (err) {
+        if (active) setNodeError(err instanceof ApiError && err.status === 503
+          ? 'The Thunder node is not responding. The data below may be out of date.'
+          : 'ThunderScan cannot reach its API. The data below may be out of date.');
+      }
     }
     loadRealtimeData()
     const interval = setInterval(loadRealtimeData, 3000)
@@ -200,10 +251,8 @@ function ThunderScanTestnet() {
     if (!viewTxHash) { setViewTxDetails(null); return }
     const loadTx = async () => {
       try {
-        const res = await fetch(`http://127.0.0.1:5050/api/tx/${viewTxHash}`)
-        if (res.ok) { setViewTxDetails(await res.json()) }
-        else { setViewTxDetails({ error: true }) }
-      } catch (err) { setViewTxDetails({ error: true }) }
+        setViewTxDetails(await api(`/api/tx/${viewTxHash}`))
+      } catch (err) { setViewTxDetails({ loadError: errorText(err, 'Transaction not found. It may not have been broadcast yet.') }) }
     }
     loadTx()
   }, [viewTxHash])
@@ -212,37 +261,37 @@ function ThunderScanTestnet() {
     if (viewBlockHeight === null) { setViewBlockDetails(null); return }
     const loadBlock = async () => {
       try {
-        const res = await fetch(`http://127.0.0.1:5050/api/block/${viewBlockHeight}`)
-        if (res.ok) { setViewBlockDetails(await res.json()) }
-        else { setViewBlockDetails({ error: true }) }
-      } catch (err) { setViewBlockDetails({ error: true }) }
+        setViewBlockDetails(await api(`/api/block/${viewBlockHeight}`))
+      } catch (err) { setViewBlockDetails({ loadError: errorText(err, 'Block not found on the testnet.') }) }
     }
     loadBlock()
   }, [viewBlockHeight])
 
   useEffect(() => {
-    if (!viewAddress) { setViewAccountDetails(null); setVerifiedSource(null); return }
+    if (!viewAddress) { setViewAccountDetails(null); setVerifiedSource(null); setContractCode(null); return }
+    let active = true;
     const loadAcc = async () => {
       try {
-        const res = await fetch(`http://127.0.0.1:5050/api/account/${viewAddress}`)
-        if (res.ok) { 
-          const accDetails = await res.json()
-          setViewAccountDetails(accDetails)
-          
-          if (accDetails.isContract) {
-            const sourceRes = await fetch(`http://127.0.0.1:5050/api/contract/source/${viewAddress}`)
-            if (sourceRes.ok) {
-              const sourceData = await sourceRes.json()
-              setVerifiedSource(sourceData.sourceCode)
-            } else {
-              setVerifiedSource(null)
-            }
-          }
+        const accDetails = await api<any>(`/api/account/${viewAddress}`)
+        if (!active) return;
+        setViewAccountDetails(accDetails)
+        if (accDetails.isContract) {
+          const [source, code] = await Promise.all([
+            api<{ sourceCode: string }>(`/api/contract/source/${viewAddress}`).then(d => d.sourceCode, () => null),
+            api<{ code: string }>(`/api/code/${viewAddress}`).then(d => d.code, () => null),
+          ])
+          if (!active) return;
+          setVerifiedSource(source)
+          setContractCode(code)
         }
-        else { setSearchError("Address not found or has no historical transactions."); setViewAddress(null) }
-      } catch (err) { }
+      } catch (err) {
+        if (!active) return;
+        setSearchError(errorText(err, 'This address has never been used.'))
+        setViewAddress(null)
+      }
     }
     loadAcc()
+    return () => { active = false }
   }, [viewAddress])
 
   // ── Formatters ─────────────────────────────────────────────────
@@ -252,15 +301,23 @@ function ThunderScanTestnet() {
     return d.toLocaleString('en-US', { timeZone: 'UTC', month: 'short', day: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }) + ' +UTC';
   }
 
-  const handleSearch = () => {
-    if (!search) return;
-    const s = search.trim();
-    if (s.startsWith('0x')) {
-      if (s.length === 66) { setViewTxHash(s); }
-      else if (s.length === 42) { setViewAddress(s); }
-      setViewBlockHeight(null); setViewAll(null);
-    } else if (!isNaN(Number(s)) && s.length > 0) {
-      setViewBlockHeight(Number(s)); setViewAddress(null); setViewTxHash(null); setViewAll(null);
+  // Addresses and transaction hashes look the same (0x + 64 hex), so a
+  // hash that is not a known transaction is looked up as an address.
+  const handleSearch = async () => {
+    const s = search.trim().toLowerCase();
+    if (!s) return;
+    if (isHex32(s)) {
+      try {
+        await api(`/api/tx/${s}`)
+        goToTx(s)
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) goToAddr(s)
+        else setSearchError(errorText(err, 'Search failed.'))
+      }
+    } else if (/^\d+$/.test(s)) {
+      goToBlock(Number(s))
+    } else {
+      setSearchError('Enter a block height, or an address or transaction hash (0x followed by 64 hex characters).')
     }
   }
 
@@ -269,47 +326,40 @@ function ThunderScanTestnet() {
     setVerificationStatus('loading');
     setVerificationError(null);
     try {
-      const res = await fetch('http://127.0.0.1:5050/api/contract/verify', {
+      await api('/api/contract/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ address: viewAddress, sourceCode: verificationSourceCode })
       });
-      const data = await res.json();
-      if (res.ok && data.verified) {
-        setVerificationStatus('success');
-        setVerifiedSource(verificationSourceCode);
-      } else {
-        setVerificationStatus('error');
-        setVerificationError(data.error || 'Verification failed. Source code does not match deployed bytecode.');
-      }
+      setVerificationStatus('success');
+      setVerifiedSource(verificationSourceCode);
     } catch (e) {
       setVerificationStatus('error');
-      setVerificationError('An error occurred while verifying the contract.');
+      setVerificationError(errorText(e, 'Verification failed.'));
     }
   };
 
   const timeAgo = (ts: number): string => timeAgoFn(ts);
+
+  // Measured over the loaded blocks, not assumed. The genesis block has a
+  // fixed timestamp from before the network started, so it is left out; the
+  // transactions of the oldest block counted happened before the span began.
+  const activity = (() => {
+    const counted = blocks.filter((b: any) => b.height > 0)
+    const n = counted.length
+    if (n < 2) return { blocks: n, tps: null, blockTime: null }
+    const span = counted[0].timestamp - counted[n - 1].timestamp
+    if (span <= 0) return { blocks: n, tps: null, blockTime: null }
+    const userTxs = counted.slice(0, -1).reduce((sum: number, b: any) =>
+      sum + (b.transactions || []).filter((t: any) => t.kind !== 'SystemReward').length, 0)
+    return { blocks: n, tps: userTxs / span, blockTime: span / (n - 1) }
+  })()
 
   // Navigation helpers
   const goToTx = (hash: string) => { setViewAddress(null); setViewBlockHeight(null); setViewAll(null); setViewTxHash(hash); }
   const goToAddr = (addr: string) => { setViewTxHash(null); setViewBlockHeight(null); setViewAll(null); setViewAddress(addr); }
   const goToBlock = (h: number) => { setViewTxHash(null); setViewAddress(null); setViewAll(null); setViewBlockHeight(h); }
 
-
-  // Process transactions to determine active users/holders
-  const activeUsers = new Set<string>();
-  if (viewAccountDetails && viewAccountDetails.transactions) {
-    [...viewAccountDetails.transactions].reverse().forEach((t: any) => {
-      if (t.to === viewAccountDetails.address) {
-        if (t.kind === 'Stake' || t.value > 0) {
-          activeUsers.add(t.from);
-        }
-        if (t.kind === 'Unstake' || (t.data && atob(t.data).includes('withdraw_all'))) {
-          activeUsers.delete(t.from);
-        }
-      }
-    });
-  }
 
   return (
     <div className="scan-page">
@@ -336,6 +386,12 @@ function ThunderScanTestnet() {
           </div>
         </div>
 
+        {nodeError && (
+          <div role="alert" style={{ margin: '0 0 20px', padding: '10px 16px', borderRadius: 'var(--radius-sm)', color: 'var(--amber)', background: 'rgba(245, 158, 11, 0.08)', border: '1px solid rgba(245, 158, 11, 0.2)', fontSize: '0.88rem' }}>
+            ⚠ {nodeError}
+          </div>
+        )}
+
         {/* ── Address View ───────────────────────────────────── */}
         {viewAddress ? (
           <motion.div className="scan-panel" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.3 }}>
@@ -357,7 +413,7 @@ function ThunderScanTestnet() {
                 <DetailRow label="Balance">
                   <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     <img src="/logo.png" style={{ width: 16, height: 16 }} alt="THDR" />
-                    <span className="mono">{((viewAccountDetails.balance || 0) * 1e-9).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 9 })} THDR</span>
+                    <span className="mono">{formatTHDR(viewAccountDetails.balance)} THDR</span>
                   </span>
                 </DetailRow>
 
@@ -386,23 +442,6 @@ function ThunderScanTestnet() {
                       <span className="mono">{viewAccountDetails.codeLength || 0} bytes</span>
                     </DetailRow>
 
-                    <div style={{ marginTop: 24, padding: 16, background: 'rgba(0,0,0,0.2)', borderRadius: 12, border: '1px solid var(--border)' }}>
-                      <div style={{ display: 'flex', gap: 24 }}>
-                        <div style={{ flex: 1 }}>
-                          <div style={{ fontSize: 13, color: 'var(--text-dim)', marginBottom: 4 }}>Total Staked (if Staking)</div>
-                          <div style={{ fontSize: 18, fontWeight: 500 }} className="mono">{((viewAccountDetails.balance || 0) * 1e-9).toLocaleString('en-US')} THDR</div>
-                        </div>
-                        <div style={{ width: 1, background: 'var(--border)' }}></div>
-                        <div style={{ flex: 1 }}>
-                          <div style={{ fontSize: 13, color: 'var(--text-dim)', marginBottom: 4 }}>Active Users / Holders</div>
-                          <div style={{ fontSize: 18, fontWeight: 500 }} className="mono">
-                            {activeUsers.size} 
-                            <span style={{ fontSize: 14, color: 'var(--text-dim)', fontWeight: 400 }}> Addresses</span>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
                     <div style={{ marginTop: 24 }}>
                       <div className="scan-section-header">
                         <div className="scan-section-title">Contract Source</div>
@@ -426,8 +465,8 @@ function ThunderScanTestnet() {
                             <span>{viewAccountDetails.codeLength || 0} bytes</span>
                           </div>
                           
-                          <div className="mono" style={{ wordBreak: 'break-all', maxHeight: 100, overflowY: 'auto', lineHeight: 1.5, opacity: 0.5, marginBottom: 16 }}>
-                            {viewAccountDetails.codeLength > 0 ? "0x" + Array.from({ length: Math.min(viewAccountDetails.codeLength, 200) }, () => Math.floor(Math.random() * 16).toString(16)).join('') + "..." : "0x"}
+                          <div className="mono" style={{ wordBreak: 'break-all', maxHeight: 160, overflowY: 'auto', lineHeight: 1.5, opacity: 0.7, marginBottom: 16 }}>
+                            {contractCode ?? 'Loading bytecode...'}
                           </div>
                           
                           <div style={{ borderTop: '1px solid var(--border)', paddingTop: 16 }}>
@@ -461,7 +500,7 @@ function ThunderScanTestnet() {
 
                 <div style={{ marginTop: 28 }}>
                   <div className="scan-section-header">
-                    <div className="scan-section-title">Transactions ({viewAccountDetails.transactions?.length || 0})</div>
+                    <div className="scan-section-title">Latest Transactions ({viewAccountDetails.transactions?.length || 0})</div>
                   </div>
                   {viewAccountDetails.transactions?.map((tx: any, idx: number) => (
                     <TxRow key={idx} tx={tx} onTxClick={(h) => { setViewAddress(null); setViewTxHash(h); }} onAddrClick={(a) => setViewAddress(a)} />
@@ -483,10 +522,10 @@ function ThunderScanTestnet() {
             </div>
             {!viewTxDetails ? (
               <div className="scan-empty"><div className="scan-empty-icon">⏳</div>Loading transaction...</div>
-            ) : viewTxDetails.error ? (
+            ) : viewTxDetails.loadError ? (
               <div className="scan-empty">
                 <div className="scan-empty-icon">🔍</div>
-                <p style={{ color: 'var(--text-secondary)' }}>Transaction not found. It may not have been broadcasted yet.</p>
+                <p style={{ color: 'var(--text-secondary)' }}>{viewTxDetails.loadError}</p>
               </div>
             ) : (
               <>
@@ -495,18 +534,25 @@ function ThunderScanTestnet() {
                   <CopyBtn text={viewTxDetails.hash} />
                 </DetailRow>
                 <DetailRow label="Status">
-                  <span className="scan-badge green" style={{ gap: 4 }}>
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="20 6 9 17 4 12"></polyline></svg>
-                    Success
-                  </span>
+                  <TxStatus tx={viewTxDetails} />
                 </DetailRow>
+                {viewTxDetails.error && (
+                  <DetailRow label="Error">
+                    <span className="mono" style={{ color: 'var(--red)' }}>{viewTxDetails.error}</span>
+                  </DetailRow>
+                )}
                 <DetailRow label="Block">
-                  <a href="#" onClick={(e) => { e.preventDefault(); setViewTxHash(null); goToBlock(viewTxDetails.block_height); }} style={{ color: 'var(--cyan)' }}>
-                    #{viewTxDetails.block_height}
-                  </a>
-                  <span className="scan-badge" style={{ marginLeft: 10 }}>
-                    {blockHeight > 0 ? Math.max(1, blockHeight - viewTxDetails.block_height + 1) : 1} Confirmations
-                  </span>
+                  {viewTxDetails.block_height === null || viewTxDetails.block_height === undefined ? (
+                    <span>Not in a block yet</span>
+                  ) : (
+                    <>
+                      <a href="#" onClick={(e) => { e.preventDefault(); setViewTxHash(null); goToBlock(viewTxDetails.block_height); }} style={{ color: 'var(--cyan)' }}>
+                        #{viewTxDetails.block_height}
+                      </a>
+                      {/* aBFT: a block in the chain is final, there are no confirmations to wait for. */}
+                      <span className="scan-badge" style={{ marginLeft: 10 }}>Final</span>
+                    </>
+                  )}
                 </DetailRow>
                 <DetailRow label="Timestamp">
                   {viewTxDetails.timestamp ? timeAgo(viewTxDetails.timestamp) : 'Pending'}
@@ -543,15 +589,27 @@ function ThunderScanTestnet() {
                 <DetailRow label="Value">
                   <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     <img src="/logo.png" style={{ width: 15, height: 15 }} alt="THDR" />
-                    <span className="mono">{viewTxDetails.value ? (viewTxDetails.value * 1e-9).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 9 }) : 0} THDR</span>
+                    <span className="mono">{formatTHDR(viewTxDetails.value)} THDR</span>
                   </span>
                 </DetailRow>
-                <DetailRow label="Transaction Fee">
-                  <span className="mono">{(viewTxDetails.gas_limit * viewTxDetails.gas_price * 1e-9).toFixed(11)} THDR</span>
-                </DetailRow>
+                {viewTxDetails.fee !== null && viewTxDetails.fee !== undefined ? (
+                  <DetailRow label="Transaction Fee">
+                    <span className="mono">{formatTHDR(viewTxDetails.fee)} THDR</span>
+                    <span style={{ color: 'var(--text-secondary)', marginLeft: 8 }}>
+                      ({Number(viewTxDetails.gas_used).toLocaleString()} of {Number(viewTxDetails.gas_limit).toLocaleString()} gas used)
+                    </span>
+                  </DetailRow>
+                ) : viewTxDetails.kind !== 'SystemReward' && (
+                  <DetailRow label="Max Fee">
+                    <span className="mono">{formatTHDR(BigInt(viewTxDetails.gas_limit || 0) * BigInt(viewTxDetails.gas_price || 0))} THDR</span>
+                    <span style={{ color: 'var(--text-secondary)', marginLeft: 8 }}>(gas limit × gas price; the fee paid is not known)</span>
+                  </DetailRow>
+                )}
                 <DetailRow label="Gas Price">
-                  <span className="mono">{viewTxDetails.gas_price} Gwei</span>
-                  <span style={{ color: 'var(--text-secondary)', marginLeft: 8 }}>({(viewTxDetails.gas_price * 1e-9).toFixed(11)} THDR)</span>
+                  <span className="mono">{viewTxDetails.gas_price} nano-THDR per gas</span>
+                </DetailRow>
+                <DetailRow label="Nonce">
+                  <span className="mono">{viewTxDetails.nonce}</span>
                 </DetailRow>
               </>
             )}
@@ -566,10 +624,10 @@ function ThunderScanTestnet() {
             </div>
             {!viewBlockDetails ? (
               <div className="scan-empty"><div className="scan-empty-icon">⏳</div>Loading block...</div>
-            ) : viewBlockDetails.error ? (
+            ) : viewBlockDetails.loadError ? (
               <div className="scan-empty">
                 <div className="scan-empty-icon">🔍</div>
-                <p style={{ color: 'var(--text-secondary)' }}>Block not found on the testnet.</p>
+                <p style={{ color: 'var(--text-secondary)' }}>{viewBlockDetails.loadError}</p>
               </div>
             ) : (
               <>
@@ -593,23 +651,32 @@ function ThunderScanTestnet() {
                   <span className="mono">{viewBlockDetails.hash}</span>
                   <CopyBtn text={viewBlockDetails.hash} />
                 </DetailRow>
-                <DetailRow label="Size">{(viewBlockDetails.size || 0).toLocaleString()} bytes</DetailRow>
+                <DetailRow label="Parent Hash">
+                  <span className="mono">{viewBlockDetails.prev_hash}</span>
+                </DetailRow>
+                <DetailRow label="Epoch / Round">{viewBlockDetails.epoch} / {viewBlockDetails.round}</DetailRow>
+                <DetailRow label="Validator Signatures">{viewBlockDetails.signatures}</DetailRow>
+                <DetailRow label="Size">{Number(viewBlockDetails.size || 0).toLocaleString()} bytes</DetailRow>
                 <DetailRow label="Gas Used">
-                  {(viewBlockDetails.gas_used || 0).toLocaleString()}
-                  <span style={{ color: 'var(--text-secondary)', marginLeft: 6 }}>
-                    ({viewBlockDetails.gas_limit ? ((viewBlockDetails.gas_used || 0) / viewBlockDetails.gas_limit * 100).toFixed(2) : '0.00'}%)
-                  </span>
+                  {viewBlockDetails.gas_used === null || viewBlockDetails.gas_used === undefined ? (
+                    <span style={{ color: 'var(--text-secondary)' }}>Unknown (stored before nodes kept outcomes)</span>
+                  ) : (
+                    <>
+                      {Number(viewBlockDetails.gas_used).toLocaleString()}
+                      <span style={{ color: 'var(--text-secondary)', marginLeft: 6 }}>
+                        ({(viewBlockDetails.gas_used / viewBlockDetails.gas_limit * 100).toFixed(2)}% of {Number(viewBlockDetails.gas_limit).toLocaleString()})
+                      </span>
+                    </>
+                  )}
                 </DetailRow>
-                <DetailRow label="Gas Limit">{(viewBlockDetails.gas_limit || 0).toLocaleString()}</DetailRow>
-                <DetailRow label="Base Fee">
-                  <span className="mono">{((viewBlockDetails.base_fee || 0) * 1e-9).toFixed(10)} THDR</span>
-                  <span style={{ color: 'var(--text-secondary)', marginLeft: 8 }}>({viewBlockDetails.base_fee || 0} Gwei)</span>
+                <DetailRow label="Minimum Gas Price">
+                  <span className="mono">{viewBlockDetails.base_fee} nano-THDR per gas</span>
                 </DetailRow>
-                <DetailRow label="Block Reward">
+                <DetailRow label="Proposer Reward">
                   <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     <img src="/logo.png" style={{ width: 14, height: 14 }} alt="THDR" />
-                    <span className="mono">{(viewBlockDetails.reward || 0).toFixed(6)} THDR</span>
-                    <span style={{ color: 'var(--text-secondary)' }}>(Base + Fees)</span>
+                    <span className="mono">{formatTHDR(viewBlockDetails.reward)} THDR</span>
+                    <span style={{ color: 'var(--text-secondary)' }}>(half of fees plus subsidy; the other half is burned)</span>
                   </span>
                 </DetailRow>
 
@@ -658,7 +725,7 @@ function ThunderScanTestnet() {
                 <div className="scan-row-meta">
                   <span className="scan-badge" style={{ display: 'flex', alignItems: 'center' }}>
                     <img src="/logo.png" style={{ width: 13, height: 13, marginRight: 4 }} alt="THDR" />
-                    {(block.reward || 0).toLocaleString('en-US', { maximumFractionDigits: 6 })} THDR
+                    {formatTHDR(block.reward, 6)} THDR
                   </span>
                 </div>
               </div>
@@ -685,20 +752,24 @@ function ThunderScanTestnet() {
               <div className="scan-stat-card">
                 <div className="scan-stat-label">Block Height</div>
                 <div className="scan-stat-value">{blockHeight.toLocaleString()}</div>
-                <div className="scan-stat-badge">~3.0s / block</div>
+                <div className="scan-stat-badge">{stats ? `Epoch ${stats.epoch} · round ${stats.round}` : '—'}</div>
               </div>
               <div className="scan-stat-card">
-                <div className="scan-stat-label">Network TPS</div>
+                <div className="scan-stat-label">Throughput (last {activity.blocks} blocks)</div>
                 <div className="scan-stat-value" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  {blocks.length > 0 ? ((blocks[0].txn_count || 0) / 3.0).toFixed(1) : '0.0'}
+                  {activity.tps === null ? '—' : activity.tps.toFixed(2)}
                   <span style={{ fontSize: 16, color: 'var(--text-secondary)', fontWeight: 400 }}>Tx/s</span>
                 </div>
-                <div className="scan-stat-badge">aBFT Velocity</div>
+                <div className="scan-stat-badge">
+                  {activity.blockTime === null ? 'Not enough blocks yet' : `${activity.blockTime.toFixed(1)}s between blocks`}
+                </div>
               </div>
               <div className="scan-stat-card">
-                <div className="scan-stat-label">Active Validators</div>
-                <div className="scan-stat-value">{activeCount} / {totalValidators}</div>
-                <div className="scan-stat-badge">aBFT DAG Consensus</div>
+                <div className="scan-stat-label">Validators</div>
+                <div className="scan-stat-value">{stats ? `${stats.committeeSize} / ${stats.activeValidators}` : '—'}</div>
+                <div className="scan-stat-badge">
+                  {stats ? `in committee / staking · ${formatTHDR(stats.totalStaked, 0)} THDR staked` : '—'}
+                </div>
               </div>
             </motion.div>
 
@@ -744,7 +815,7 @@ function ThunderScanTestnet() {
                         </div>
                         <div className="scan-row-meta">
                           <span className="scan-badge green" style={{ display: 'flex', alignItems: 'center' }}>
-                            {tx.kind === 'Transfer' ? `${((tx.value || 0) * 1e-9).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 9 })} THDR` : tx.kind}
+                            {tx.kind === 'Transfer' ? `${formatTHDR(tx.value)} THDR` : tx.kind}
                           </span>
                         </div>
                       </div>
@@ -775,7 +846,7 @@ function ThunderScanTestnet() {
                         <div className="scan-row-meta">
                           <span className="scan-badge" style={{ display: 'flex', alignItems: 'center' }}>
                             <img src="/logo.png" style={{ width: 13, height: 13, marginRight: 4 }} alt="" />
-                            {(block.reward || 0).toLocaleString('en-US', { maximumFractionDigits: 6 })} THDR
+                            {formatTHDR(block.reward, 6)} THDR
                           </span>
                         </div>
                       </div>
@@ -806,24 +877,40 @@ function ThunderScanTestnet() {
                   </div>
                   {validators.map((v, i) => (
                     <div className="scan-validator-row" key={i}>
-                      <div className="scan-validator-avatar">{v.name?.charAt(0) || '#'}</div>
+                      <div className="scan-validator-avatar">{v.address?.slice(2, 4).toUpperCase() || '#'}</div>
                       <div className="scan-validator-info">
                         <div className="scan-validator-name" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                          <span style={{ width: 8, height: 8, borderRadius: '50%', background: v.is_active ? 'var(--green)' : 'var(--text-tertiary)', display: 'inline-block' }}></span>
-                          {v.name}
+                          <span style={{ width: 8, height: 8, borderRadius: '50%', background: v.in_committee ? 'var(--green)' : 'var(--text-tertiary)', display: 'inline-block' }}></span>
+                          {v.in_committee ? 'In the current committee' : 'Staking, not in the committee this epoch'}
                         </div>
                         <div className="scan-validator-addr" style={{ cursor: 'pointer' }} onClick={() => goToAddr(v.address)}>
                           {v.address}
                         </div>
                       </div>
                       <div className="scan-validator-stake">
-                        <span style={{ fontFamily: "'JetBrains Mono', monospace" }}>{(v.stake * 1e-9).toLocaleString()}</span>
+                        <span style={{ fontFamily: "'JetBrains Mono', monospace" }}>{formatTHDR(v.stake, 2)}</span>
                         <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', marginLeft: 6 }}>THDR</span>
                       </div>
                     </div>
                   ))}
                   {validators.length === 0 && <div className="scan-empty">No active validators discovered.</div>}
                 </div>
+                {slashed.length > 0 && (
+                  <div className="scan-panel" style={{ marginTop: 20, border: '1px solid rgba(239, 68, 68, 0.2)' }}>
+                    <div className="scan-section-header" style={{ marginBottom: 16 }}>
+                      <div className="scan-section-title" style={{ color: 'var(--red)' }}>Slashed Validators</div>
+                      <span className="scan-badge">{slashed.length}</span>
+                    </div>
+                    <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', marginBottom: 12 }}>
+                      Proven to have signed two conflicting events. Part of their stake was burned and they can never validate again.
+                    </p>
+                    {slashed.map(address => (
+                      <div key={address} className="scan-validator-addr" style={{ cursor: 'pointer', marginBottom: 6 }} onClick={() => goToAddr(address)}>
+                        {address}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </motion.div>
             )}
 
