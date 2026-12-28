@@ -164,6 +164,20 @@ They cover damaged and forged P2P messages fed to a node, random and damaged con
 deployed and called through the state machine, random VM programs, and mutated
 ThunderScript sources. They run on stable Rust; no `cargo-fuzz` is needed.
 
+### Running ThunderScan
+The explorer is a Go API (`applications/website/backend`) in front of one node, and a
+React app (`applications/website/frontend`).
+```bash
+cd applications/website/backend && go run .          # API on 127.0.0.1:5050
+cd applications/website/frontend && npm run dev       # explorer on localhost:5173
+```
+The API caches what it asks the node, so visitors do not multiply the node's load.
+It reads `THUNDER_RPC_URL`, `THUNDER_API_ADDR`, `THUNDER_CORS_ORIGINS`,
+`THUNDER_TRUSTED_PROXIES` (reverse proxies whose `X-Forwarded-For` it believes, for
+per-visitor rate limits) and `DB_HOST`/`DB_PORT`/`DB_SSLMODE` besides the `DB_*`
+credentials; see `.env.example`. Without PostgreSQL it keeps verified sources in
+memory. Build the frontend with `VITE_THUNDERSCAN_API=https://your-api` to publish it.
+
 ---
 
 ## 📚 API REFERENCE (JSON-RPC 2.0)
