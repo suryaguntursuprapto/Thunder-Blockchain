@@ -47,6 +47,17 @@ const MAX_EARLY_SIGNATURE_BLOCKS: u64 = 64;
 
 const META_KEY: &[u8] = b"node_meta";
 
+/// How a finalised transaction ran on this node. Every node computes the
+/// same outcome, but it is only an index: blocks do not commit to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TxOutcome {
+    pub success: bool,
+    pub gas_used: u64,
+    /// Fee actually paid: gas_used × gas_price.
+    pub fee: u64,
+    pub error: Option<String>,
+}
+
 /// Share of a validator's stake burned when it is proven to have signed two
 /// conflicting events. It is also removed from the validator set for good.
 pub const EQUIVOCATION_SLASH_PERCENT: u64 = 10;
@@ -116,6 +127,9 @@ pub struct Node {
     event_index: HashMap<Hash, u64>,
     /// Events were added since consensus last ran.
     has_new_events: bool,
+    /// How the transactions of the block being built ran, by hash. Stored
+    /// with the block in `append_block`; never part of consensus.
+    built_outcomes: Vec<(Hash, TxOutcome)>,
     /// Committee of the last epoch, whose block signatures may still arrive.
     previous_committee: Option<ValidatorSet>,
     /// Signatures for blocks we have not derived yet.
@@ -194,6 +208,7 @@ impl Node {
             stored_events,
             event_index,
             has_new_events: true,
+            built_outcomes: Vec::new(),
             previous_committee: meta.previous_committee,
             early_signatures: BTreeMap::new(),
             tombstoned: meta.tombstoned,
@@ -291,6 +306,13 @@ impl Node {
         let block = load_block_body(state.storage(), height)?;
         let tx = block.transactions.get(index as usize)?.clone();
         Some((tx, block.header))
+    }
+
+    /// How a finalised transaction ran. `None` for block rewards and for
+    /// transactions finalised before nodes kept outcomes.
+    pub fn transaction_outcome(&self, hash: &Hash) -> Option<TxOutcome> {
+        let state = self.state.read().unwrap();
+        bincode::deserialize(&state.storage().get(&outcome_key(hash))?).ok()
     }
 
     /// The newest finalised transactions sent from or to `address` (or that
@@ -610,6 +632,7 @@ impl Node {
                 Ok(())
             }
             _ => {
+                self.built_outcomes.clear();
                 self.state.write().unwrap().discard();
                 self.validator_set = validators_before;
                 self.tombstoned = tombstoned_before;
@@ -761,6 +784,7 @@ impl Node {
             punished.push(proof.clone());
         }
 
+        self.built_outcomes.clear();
         let mut transactions = Vec::new();
         let mut fees: u64 = 0;
         let mut gas_left = BLOCK_GAS_LIMIT;
@@ -788,6 +812,15 @@ impl Node {
                             receipt.error.as_deref().unwrap_or("unknown error")
                         );
                     }
+                    self.built_outcomes.push((
+                        tx.hash(),
+                        TxOutcome {
+                            success: receipt.success,
+                            gas_used: receipt.gas_used,
+                            fee: receipt.fee,
+                            error: receipt.error,
+                        },
+                    ));
                     transactions.push(tx.clone());
                 }
                 // E.g. two validators proposed the same transaction.
@@ -847,6 +880,9 @@ impl Node {
     /// epoch if this was the last round.
     fn append_block(&mut self, block: Block) {
         let mut writes = block_writes(&block, &self.state.read().unwrap());
+        for (hash, outcome) in std::mem::take(&mut self.built_outcomes) {
+            writes.push((outcome_key(&hash), Some(encode(&outcome))));
+        }
         self.executed_round = block.header.round;
         if block.header.round == EPOCH_ROUNDS {
             let finished = event_prefix(self.consensus.epoch);
@@ -994,6 +1030,12 @@ fn certificate_key(height: u64) -> Vec<u8> {
 
 fn tx_key(hash: &Hash) -> Vec<u8> {
     [b"tx:".as_slice(), hash].concat()
+}
+
+/// Outcomes are kept apart from the `tx:` index, so data written before they
+/// existed still reads.
+fn outcome_key(hash: &Hash) -> Vec<u8> {
+    [b"outcome:".as_slice(), hash].concat()
 }
 
 fn address_prefix(address: &Address) -> Vec<u8> {
@@ -1410,6 +1452,46 @@ mod tests {
         }
         produce_blocks(&mut node);
         assert_eq!(stake_of(&node, &user), Some(1_000_000));
+    }
+
+    #[test]
+    fn test_outcomes_of_transactions_are_kept() {
+        let dir = temp_dir();
+        let kp = KeyPair::generate();
+        let genesis = test_genesis(&[&kp]);
+        let mut node = open(&dir, &kp, &genesis).unwrap();
+        // A stake that works, then a call to an account without code: it is
+        // valid, so it goes into the block, but it fails when it runs.
+        let user = fund(&mut node, 2_000_000);
+        let mut call = Transaction::new_call(
+            DEFAULT_CHAIN_ID,
+            1,
+            user.address(),
+            [9; 32],
+            0,
+            vec![1],
+            50_000,
+            1,
+        );
+        call.sign(&user);
+        let txs = vec![stake_tx(&node, &user, 0, 1_000_000), call];
+        for tx in &txs {
+            node.add_transaction(tx.clone()).unwrap();
+        }
+        let blocks = produce_blocks(&mut node);
+        drop(node);
+
+        let node = open(&dir, &kp, &genesis).unwrap();
+        let ok = node.transaction_outcome(&txs[0].hash()).unwrap();
+        assert!(ok.success && ok.error.is_none());
+        assert!(ok.gas_used > 0 && ok.fee == ok.gas_used * txs[0].gas_price);
+        let failed = node.transaction_outcome(&txs[1].hash()).unwrap();
+        assert!(!failed.success && failed.error.is_some());
+        // Rewards are not executed, so they have none.
+        let reward = blocks[0].transactions.last().unwrap();
+        assert_eq!(reward.kind, TransactionKind::SystemReward);
+        assert_eq!(node.transaction_outcome(&reward.hash()), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

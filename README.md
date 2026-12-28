@@ -178,6 +178,11 @@ reverse proxy.
 - **Faucet:** `thunder_requestFaucet` pays from the node's own balance, so it is off
   unless the node is started with `--faucet`. It pays at most 1,000 THDR per
   request, once per hour per address.
+- **Amounts** (`value`, `stake`, `balance`, `fee`, `reward`) are decimal strings of
+  nano-THDR (10⁻⁹ THDR): they can exceed what a JavaScript number holds exactly.
+- **Outcomes:** transactions carry `status` (`success`, `failed`, `pending`, or
+  `unknown` for ones finalised before nodes recorded outcomes), `gas_used`, `fee`
+  and `error`. Outcomes are kept by each node; blocks do not commit to them.
 
 **Check Balance:**
 ```json
