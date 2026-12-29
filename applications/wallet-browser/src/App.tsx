@@ -1,16 +1,17 @@
 import { useState, useEffect } from 'react'
-import { Send as SendIcon, ArrowDownToLine, Coins, LayoutGrid, ChevronDown, ArrowLeft, LogOut, Lock, Copy, Check, X, AlertTriangle } from 'lucide-react'
+import { Send as SendIcon, ArrowDownToLine, Coins, LayoutGrid, ChevronDown, ArrowLeft, Settings as SettingsIcon, Lock, Copy, Check, X, AlertTriangle } from 'lucide-react'
 import Onboarding from './Onboarding'
 import QrCode from './QrCode'
+import Settings from './Settings'
 import { formatAmount, parseAmount } from './lib/amount'
-import { NETWORKS, TESTNET, fetchHistory, maxFee, parseAddress, rpc, sendTx, type HistoryEntry, type TxRequest } from './lib/chain'
+import { MAINNET, MAX_HISTORY, TESTNET, explorerTxUrl, fetchHistory, loadTestnet, maxFee, parseAddress, rpc, sendTx, type HistoryEntry, type TxRequest } from './lib/chain'
 import { disconnectAddress } from './lib/dapp'
 import type { Account } from './lib/keys'
 import { addAccount, removeAccount } from './lib/vault'
 import './index.css'
 
 type Tab = 'tokens' | 'nfts' | 'activity'
-type View = 'home' | 'send' | 'receive' | 'stake' | 'token_details' | 'onboarding'
+type View = 'home' | 'send' | 'receive' | 'stake' | 'token_details' | 'onboarding' | 'settings'
 
 const ACTIVE_KEY = 'thunder_active_wallet_index'
 
@@ -31,8 +32,12 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
   const [poolAddress, setPoolAddress] = useState('')
 
   // Network & Balance State
-  const [network, setNetwork] = useState(TESTNET) // Default to Testnet for now
+  // Mainnet is not live, so the testnet is the only network; its node can be
+  // changed in Settings.
+  const [network, setNetwork] = useState(TESTNET)
+  useEffect(() => { void loadTestnet().then(setNetwork) }, [])
   const [showNetworkDropdown, setShowNetworkDropdown] = useState(false)
+  const [historyLimit, setHistoryLimit] = useState(20)
   const [balance, setBalance] = useState('0.00')
   const [isLoading, setIsLoading] = useState(false)
   const [transactions, setTransactions] = useState<HistoryEntry[]>([])
@@ -112,7 +117,7 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
       try {
         // Only set loading on first fetch
         if (transactions.length === 0) setIsLoadingActivity(true)
-        setTransactions(await fetchHistory(network, wallet.address))
+        setTransactions(await fetchHistory(network, wallet.address, historyLimit))
       } catch (err) {
         console.error('Failed to fetch activity', err)
       } finally {
@@ -125,7 +130,7 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
       interval = setInterval(fetchActivity, 5000)
     }
     return () => clearInterval(interval)
-  }, [wallet, network, activeTab, view])
+  }, [wallet, network, activeTab, view, historyLimit])
 
   // Send Form State
   const [sendTo, setSendTo] = useState('')
@@ -200,6 +205,7 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
           await disconnectAddress(wallet.address)
           const updated = await removeAccount(wallet.address)
           selectAccount(0)
+          setView('home')
           onWalletsChange(updated)
         } catch (err) {
           setModal({ show: true, type: 'error', message: errorMessage(err) })
@@ -216,7 +222,59 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
     }
   }
 
-    const renderModal = () => {
+  const renderHistory = () => (
+    <>
+      {transactions.map((tx: HistoryEntry, idx: number) => {
+        const isSender = tx.from.toLowerCase() === wallet?.address.toLowerCase()
+        const failed = tx.status === 'failed'
+        const link = explorerTxUrl(network, tx.hash)
+        const short = `${tx.hash.substring(0, 6)}...${tx.hash.substring(tx.hash.length - 4)}`
+        return (
+          <div className="list-item" key={`${tx.hash}-${idx}`}>
+            <div className="list-item-left">
+              <div className="list-item-icon" style={{
+                background: isSender ? 'rgba(255, 77, 79, 0.1)' : 'rgba(0, 229, 255, 0.1)',
+                color: isSender ? '#ff4d4f' : 'var(--cyan)'
+              }}>
+                {isSender ? <ArrowDownToLine size={18} style={{ transform: 'rotate(180deg)' }} /> : <ArrowDownToLine size={18} />}
+              </div>
+              <div>
+                <div className="list-item-title">{isSender ? 'Send' : 'Receive'}</div>
+                <div className="list-item-subtitle">
+                  {tx.kind}
+                  {failed && <span style={{ color: '#ff4d4f' }} title="It ran and was rolled back; the fee was still paid"> · Failed</span>}
+                </div>
+              </div>
+            </div>
+            <div className="list-item-right">
+              {/* A failed transaction moved no coins. */}
+              <div className="list-item-title" style={{ color: failed ? 'var(--text-secondary)' : isSender ? 'var(--text-primary)' : 'var(--cyan)', textDecoration: failed ? 'line-through' : undefined }}>
+                {isSender ? '-' : '+'}{formatAmount(tx.value, 4)} THDR
+              </div>
+              <div className="list-item-subtitle" style={{ opacity: 0.7 }}>
+                {link
+                  ? <a href={link} target="_blank" rel="noreferrer" style={{ color: 'inherit', textDecoration: 'underline' }}>{short}</a>
+                  : short}
+              </div>
+            </div>
+          </div>
+        )
+      })}
+      {transactions.length >= historyLimit && historyLimit < MAX_HISTORY && (
+        <button className="btn-outline" onClick={() => setHistoryLimit(Math.min(historyLimit * 2, MAX_HISTORY))}
+          style={{ width: '100%', padding: 10, marginTop: 8, borderRadius: 12, border: '1px solid var(--border)', background: 'transparent', color: 'var(--text-primary)', cursor: 'pointer' }}>
+          Show more
+        </button>
+      )}
+      {transactions.length >= MAX_HISTORY && (
+        <p style={{ textAlign: 'center', fontSize: '0.8rem', color: 'var(--text-secondary)', padding: '8px 0' }}>
+          The node keeps the latest {MAX_HISTORY} here{network.explorerUrl ? '; ThunderScan shows the address in full.' : '.'}
+        </p>
+      )}
+    </>
+  )
+
+  const renderModal = () => {
     if (!modal.show) return null;
     return (
       <div className="modal-overlay" onClick={() => setModal({ ...modal, show: false })}>
@@ -350,7 +408,7 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
             <div className="action-icon" style={{ margin: '0 auto', marginBottom: 16 }}>
               <Coins size={24} />
             </div>
-            <p style={{ color: 'var(--text-secondary)', fontSize: '0.9rem' }}>Deploy a new pool or join an existing one by depositing THDR.</p>
+            <p style={{ color: 'var(--text-secondary)', fontSize: '0.9rem' }}>Stake THDR in the system staking pool to help secure the network.</p>
           </div>
           
 
@@ -390,6 +448,21 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
   }
 
   if (isLoading) return <div className="app-container" style={{ display: 'flex', justifyContent: 'center', alignItems: 'center' }}>Loading...</div>
+  if (view === 'settings') {
+    return (
+      <>
+        <Settings
+          wallet={wallet}
+          wallets={wallets}
+          testnet={network}
+          onTestnetChange={setNetwork}
+          onRemoveAccount={handleRemoveAccount}
+          onBack={() => setView('home')}
+        />
+        {renderModal()}
+      </>
+    )
+  }
   if (view === 'onboarding') {
     return <Onboarding onComplete={handleOnboardingComplete} onCancel={() => setView('home')} />
   }
@@ -440,13 +513,8 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
         <div className="account-icon" onClick={onLock} title="Lock wallet">
           <Lock size={16} />
         </div>
-        <div
-          className="account-icon"
-          onClick={handleRemoveAccount}
-          title="Remove account"
-          style={{ background: 'rgba(255, 77, 79, 0.1)', borderColor: 'rgba(255, 77, 79, 0.3)', boxShadow: '0 0 10px rgba(255, 77, 79, 0.2)' }}
-        >
-          <LogOut size={16} color="#ff4d4f" />
+        <div className="account-icon" onClick={() => setView('settings')} title="Settings" aria-label="Settings">
+          <SettingsIcon size={16} />
         </div>
         </div>
       </header>
@@ -487,24 +555,6 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
               </div>
               <div style={{ textAlign: 'right' }}>
                 <div style={{ fontSize: 18, fontWeight: 600, color: '#fff' }}>{balance}</div>
-                <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>$0.00</div>
-              </div>
-            </div>
-
-            {/* Sparkline Chart (Mock) */}
-            <div style={{ height: 100, width: '100%', marginBottom: 24, position: 'relative' }}>
-              <svg viewBox="0 0 100 40" preserveAspectRatio="none" style={{ width: '100%', height: '100%', overflow: 'visible' }}>
-                <defs>
-                  <linearGradient id="chartGradient" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="var(--cyan)" stopOpacity="0.3" />
-                    <stop offset="100%" stopColor="var(--cyan)" stopOpacity="0" />
-                  </linearGradient>
-                </defs>
-                <path d="M0 40 L0 30 Q 10 20 20 25 T 40 15 T 60 20 T 80 5 T 100 10 L100 40 Z" fill="url(#chartGradient)" />
-                <path d="M0 30 Q 10 20 20 25 T 40 15 T 60 20 T 80 5 T 100 10" fill="none" stroke="var(--cyan)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-              <div style={{ position: 'absolute', top: -10, right: 0, background: 'rgba(0, 229, 255, 0.1)', color: 'var(--cyan)', padding: '4px 8px', borderRadius: 8, fontSize: 12, fontWeight: 600 }}>
-                +12.5%
               </div>
             </div>
 
@@ -535,42 +585,7 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
                 Loading activity...
               </div>
             ) : transactions.length > 0 ? (
-              transactions.map((tx: HistoryEntry, idx: number) => {
-                const isSender = tx.from.toLowerCase() === wallet?.address.toLowerCase();
-                const amount = formatAmount(tx.value, 4)
-
-                return (
-                  <div className="list-item" key={`${tx.hash}-${idx}`}>
-                    <div className="list-item-left">
-                      <div className="list-item-icon" style={{
-                        background: isSender ? 'rgba(255, 77, 79, 0.1)' : 'rgba(0, 229, 255, 0.1)',
-                        color: isSender ? '#ff4d4f' : 'var(--cyan)'
-                      }}>
-                        {isSender ? <ArrowDownToLine size={18} style={{ transform: 'rotate(180deg)' }} /> : <ArrowDownToLine size={18} />}
-                      </div>
-                      <div>
-                        <div className="list-item-title">{isSender ? 'Send' : 'Receive'}</div>
-                        <div className="list-item-subtitle">{tx.kind}</div>
-                      </div>
-                    </div>
-                    <div className="list-item-right">
-                      <div className="list-item-title" style={{ color: isSender ? 'var(--text-primary)' : 'var(--cyan)' }}>
-                        {isSender ? '-' : '+'}{amount} THDR
-                      </div>
-                      <div className="list-item-subtitle" style={{ opacity: 0.7 }}>
-                        <a
-                          href={`http://localhost:5173/thunderscan/${network.id}?tx=${tx.hash}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          style={{ color: 'inherit', textDecoration: 'underline' }}
-                        >
-                          {tx.hash.substring(0, 6)}...{tx.hash.substring(tx.hash.length - 4)}
-                        </a>
-                      </div>
-                    </div>
-                  </div>
-                )
-              })
+              renderHistory()
             ) : (
               <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '24px 0', background: 'rgba(255,255,255,0.02)', borderRadius: 16 }}>
                 <p>No transactions yet.</p>
@@ -584,7 +599,6 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
         <div className="view-container">
           <div className="balance-section">
             <h1 className="balance-amount">{balance} {network.symbol}</h1>
-            <p className="balance-usd">$0.00</p>
             {stakedBalance > 0n && (
               <div style={{ marginTop: 8, fontSize: '0.9rem', color: 'var(--cyan)' }}>
                 Staked: {formatAmount(stakedBalance)} {network.symbol}
@@ -605,16 +619,16 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
 
                 {showNetworkDropdown && (
                   <div className="network-dropdown" style={{ top: '100%', bottom: 'auto' }}>
-                    {NETWORKS.map(net => (
-                      <div
-                        key={net.id}
-                        className="network-item"
-                        onClick={() => { setNetwork(net); setShowNetworkDropdown(false) }}
-                      >
-                        <div className="network-dot" style={{ backgroundColor: net.id === 'mainnet' ? 'var(--primary-color)' : 'var(--cyan)' }}></div>
-                        {net.name}
-                      </div>
-                    ))}
+                    <div className="network-item" onClick={() => setShowNetworkDropdown(false)}>
+                      <div className="network-dot" style={{ backgroundColor: 'var(--cyan)' }}></div>
+                      {network.name}
+                    </div>
+                    {/* Shown so people know it is coming; nothing can be sent there yet. */}
+                    <div className="network-item" aria-disabled="true" title="Mainnet is not live yet"
+                      onClick={e => e.stopPropagation()} style={{ opacity: 0.45, cursor: 'not-allowed' }}>
+                      <div className="network-dot" style={{ backgroundColor: 'var(--primary-color)' }}></div>
+                      {MAINNET.name} · coming soon
+                    </div>
                   </div>
                 )}
               </div>
@@ -683,10 +697,12 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
                       <div className="list-item-subtitle">{balance} THDR</div>
                     </div>
                   </div>
-                  <div className="list-item-right">
-                    <div className="list-item-title">$0.00</div>
-                    <div className="list-item-subtitle" style={{ color: '#ff4d4f' }}>0.00%</div>
-                  </div>
+                  {stakedBalance > 0n && (
+                    <div className="list-item-right">
+                      <div className="list-item-subtitle">Staked</div>
+                      <div className="list-item-title">{formatAmount(stakedBalance, 4)}</div>
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -706,42 +722,7 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
                     Loading activity...
                   </div>
                 ) : transactions.length > 0 ? (
-                  transactions.map((tx: HistoryEntry, idx: number) => {
-                    const isSender = tx.from.toLowerCase() === wallet?.address.toLowerCase();
-                    const amount = formatAmount(tx.value, 4)
-
-                    return (
-                      <div className="list-item" key={`${tx.hash}-${idx}`}>
-                        <div className="list-item-left">
-                          <div className="list-item-icon" style={{
-                            background: isSender ? 'rgba(255, 77, 79, 0.1)' : 'rgba(0, 229, 255, 0.1)',
-                            color: isSender ? '#ff4d4f' : 'var(--cyan)'
-                          }}>
-                            {isSender ? <ArrowDownToLine size={18} style={{ transform: 'rotate(180deg)' }} /> : <ArrowDownToLine size={18} />}
-                          </div>
-                          <div>
-                            <div className="list-item-title">{isSender ? 'Send' : 'Receive'}</div>
-                            <div className="list-item-subtitle">{tx.kind}</div>
-                          </div>
-                        </div>
-                        <div className="list-item-right">
-                          <div className="list-item-title" style={{ color: isSender ? 'var(--text-primary)' : 'var(--cyan)' }}>
-                            {isSender ? '-' : '+'}{amount} THDR
-                          </div>
-                          <div className="list-item-subtitle" style={{ opacity: 0.7 }}>
-                            <a
-                              href={`http://localhost:5173/thunderscan/${network.id}?tx=${tx.hash}`}
-                              target="_blank"
-                              rel="noreferrer"
-                              style={{ color: 'inherit', textDecoration: 'underline' }}
-                            >
-                              {tx.hash.substring(0, 6)}...{tx.hash.substring(tx.hash.length - 4)}
-                            </a>
-                          </div>
-                        </div>
-                      </div>
-                    )
-                  })
+                  renderHistory()
                 ) : (
                   <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '24px 0' }}>
                     <p>No recent activity.</p>

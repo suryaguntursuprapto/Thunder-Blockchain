@@ -34,6 +34,13 @@ THUNDER_E2E_SECRET=<hex key> npm test
 - Keys that older versions stored unencrypted are moved into the vault, checked,
   and then erased the first time a password is set.
 - The chain id is fixed in `src/lib/chain.ts`, not taken from the node.
+- Settings shows the recovery phrase or private key only after the password is
+  entered again, and hides it after a minute. Changing the password re-encrypts
+  the vault with a new salt.
+- Settings lists every connected site; disconnecting one makes it ask again.
+- The testnet node and ThunderScan address can be changed in Settings. Anything not
+  on this computer must use https, and the wallet asks Chrome for access to that
+  host only (`optional_host_permissions`), giving it up when you switch away.
 
 ## For websites
 

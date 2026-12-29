@@ -3,6 +3,7 @@ import { Transaction, TransactionKind } from '@thunder-sdk/transaction'
 import { Wallet } from '@thunder-sdk/wallet'
 import { parseJsonExact } from '@thunder-sdk/json'
 import type { Account } from './keys'
+import { localKv } from './kv'
 
 export interface Network {
   id: string
@@ -12,13 +13,84 @@ export interface Network {
   /** Pinned here rather than asked of the node, so a hostile node cannot
    *  obtain a signature that is valid on another chain. null = not live yet. */
   chainId: bigint | null
+  /** ThunderScan for this network, e.g. http://localhost:5173. */
+  explorerUrl: string
 }
 
-export const NETWORKS: Network[] = [
-  { id: 'mainnet', name: 'Thunder Mainnet', rpcUrl: 'https://rpc.thunder-network.com', symbol: 'THDR', chainId: null },
-  { id: 'testnet', name: 'Thunder Testnet', rpcUrl: 'http://127.0.0.1:8080', symbol: 'THDR', chainId: 100n },
-]
-export const TESTNET = NETWORKS[1]
+export const MAINNET: Network = {
+  id: 'mainnet', name: 'Thunder Mainnet', rpcUrl: 'https://rpc.thunder-network.com', symbol: 'THDR', chainId: null, explorerUrl: '',
+}
+export const TESTNET: Network = {
+  id: 'testnet', name: 'Thunder Testnet', rpcUrl: 'http://127.0.0.1:8080', symbol: 'THDR', chainId: 100n, explorerUrl: 'http://localhost:5173',
+}
+
+// ── Where the testnet is: the user may point the wallet at another node ─────
+
+const SETTINGS_KEY = 'thunder_testnet_settings'
+
+export interface TestnetSettings {
+  rpcUrl: string
+  explorerUrl: string
+}
+
+const isLoopback = (host: string) => host === 'localhost' || host === '127.0.0.1' || host === '[::1]'
+
+/**
+ * A node or explorer address the wallet will use: https, or http on this
+ * computer only. The chain id stays pinned whatever node is chosen, so a
+ * hostile node cannot redirect signatures; https keeps others on the way from
+ * showing false balances or swallowing transactions.
+ */
+export function checkServiceUrl(text: string, what: string): string {
+  let url: URL
+  try {
+    url = new URL(text.trim())
+  } catch {
+    throw new Error(`Enter the full ${what} address, starting with https://`)
+  }
+  if (url.username || url.password) throw new Error(`The ${what} address must not contain a user name or password`)
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopback(url.hostname))) {
+    throw new Error(`The ${what} address must use https:// (http:// is only allowed for this computer)`)
+  }
+  if (url.search || url.hash) throw new Error(`The ${what} address must not contain ? or #`)
+  return url.origin + url.pathname.replace(/\/+$/, '')
+}
+
+/** Host permission pattern the extension needs to call `rpcUrl`; undefined
+ *  when the manifest already grants it (this computer). */
+export function permissionFor(rpcUrl: string): string | undefined {
+  const url = new URL(rpcUrl)
+  return isLoopback(url.hostname) ? undefined : `${url.protocol}//${url.hostname}/*`
+}
+
+export async function loadTestnet(): Promise<Network> {
+  const saved = await localKv.get<TestnetSettings>(SETTINGS_KEY)
+  if (!saved) return TESTNET
+  try {
+    return {
+      ...TESTNET,
+      rpcUrl: checkServiceUrl(saved.rpcUrl, 'node'),
+      explorerUrl: checkServiceUrl(saved.explorerUrl, 'explorer'),
+    }
+  } catch {
+    return TESTNET // stored by a version with other rules: fall back safely
+  }
+}
+
+export async function saveTestnet(settings: TestnetSettings): Promise<Network> {
+  const checked = {
+    rpcUrl: checkServiceUrl(settings.rpcUrl, 'node'),
+    explorerUrl: checkServiceUrl(settings.explorerUrl, 'explorer'),
+  }
+  await localKv.set(SETTINGS_KEY, checked)
+  return { ...TESTNET, ...checked }
+}
+
+export const resetTestnet = () => localKv.remove(SETTINGS_KEY)
+
+/** ThunderScan page of a transaction, or undefined without an explorer. */
+export const explorerTxUrl = (network: Network, hash: string) =>
+  network.explorerUrl ? `${network.explorerUrl}/thunderscan/${network.id}?tx=${encodeURIComponent(hash)}` : undefined
 
 export const TRANSFER_GAS = 21_000n
 export const CALL_GAS = 200_000n
@@ -92,7 +164,13 @@ export interface HistoryEntry {
   kind: string
   block_height: number
   timestamp: number
+  /** success, failed, or unknown for transactions from before nodes kept
+   *  outcomes. A failed transaction still cost its fee. */
+  status: 'success' | 'failed' | 'unknown'
 }
+
+/** The most the node returns for one address. */
+export const MAX_HISTORY = 100
 
 /** Recent transactions of `address`, newest first, as recorded by the node. */
 export async function fetchHistory(network: Network, address: string, limit = 50): Promise<HistoryEntry[]> {
@@ -106,5 +184,6 @@ export async function fetchHistory(network: Network, address: string, limit = 50
     kind: String(tx.kind),
     block_height: Number(tx.block_height),
     timestamp: Number(tx.timestamp),
+    status: tx.status === 'success' || tx.status === 'failed' ? tx.status : 'unknown',
   }))
 }

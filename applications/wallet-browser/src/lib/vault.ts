@@ -107,6 +107,29 @@ export async function unlock(password: string): Promise<Account[]> {
   return accounts
 }
 
+/**
+ * The accounts, decrypted with `password` rather than the session key: before
+ * secrets are shown, the person at the keyboard proves they know it.
+ * Throws WrongPasswordError.
+ */
+export async function revealAccounts(password: string): Promise<Account[]> {
+  const vault = await localKv.get<StoredVault>(VAULT_KEY)
+  if (!vault) throw new Error('No wallet found')
+  return decrypt(await deriveKey(password, vault.kdf), vault)
+}
+
+/** Re-encrypt the vault under a new password, with a new salt. */
+export async function changePassword(current: string, next: string): Promise<void> {
+  if (next.length < MIN_PASSWORD_LENGTH) {
+    throw new Error(`Password must be at least ${MIN_PASSWORD_LENGTH} characters`)
+  }
+  const accounts = await revealAccounts(current)
+  const kdf = { ...KDF, salt: bytesToHex(randomBytes(16)) }
+  const key = await deriveKey(next, kdf)
+  await localKv.set(VAULT_KEY, await encrypt(key, kdf, accounts))
+  await startSession(bytesToHex(key))
+}
+
 /** Decrypt the accounts with the session key. Throws LockedError when locked. */
 export async function loadAccounts(): Promise<Account[]> {
   const key = await sessionKey()

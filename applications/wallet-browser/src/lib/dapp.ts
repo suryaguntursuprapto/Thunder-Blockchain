@@ -71,6 +71,20 @@ export async function connectSite(origin: string, address: string): Promise<void
   await localKv.set(PERMISSIONS_KEY, { ...sites, [origin]: address })
 }
 
+/** Every connected site and the address it sees, sorted by origin. */
+export async function connectedSites(): Promise<{ origin: string; address: string }[]> {
+  const sites = (await localKv.get<Record<string, string>>(PERMISSIONS_KEY)) ?? {}
+  return Object.entries(sites)
+    .map(([origin, address]) => ({ origin, address }))
+    .sort((a, b) => a.origin.localeCompare(b.origin))
+}
+
+/** Forget one site: it has to ask to connect again. */
+export async function disconnectSite(origin: string): Promise<void> {
+  const sites = (await localKv.get<Record<string, string>>(PERMISSIONS_KEY)) ?? {}
+  await localKv.set(PERMISSIONS_KEY, Object.fromEntries(Object.entries(sites).filter(([o]) => o !== origin)))
+}
+
 /** Forget every site connected to an address (when the account is removed). */
 export async function disconnectAddress(address: string): Promise<void> {
   const sites = (await localKv.get<Record<string, string>>(PERMISSIONS_KEY)) ?? {}

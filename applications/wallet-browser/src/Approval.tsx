@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { formatAmount } from './lib/amount'
-import { TESTNET, maxFee, sendTx } from './lib/chain'
+import { TESTNET, loadTestnet, maxFee, sendTx } from './lib/chain'
 import { connectSite, connectedAddress, getPending, savePending, settle, toTxRequest, type PendingRequest } from './lib/dapp'
 import type { Account } from './lib/keys'
 
@@ -12,6 +12,9 @@ export default function Approval({ id, accounts }: { id: string; accounts: Accou
   const [request, setRequest] = useState<PendingRequest | null | undefined>(undefined)
   const [account, setAccount] = useState<Account | undefined>(accounts[0])
   const [busy, setBusy] = useState(false)
+  // The node chosen in Settings; the chain id stays pinned whichever it is.
+  const [network, setNetwork] = useState(TESTNET)
+  useEffect(() => { void loadTestnet().then(setNetwork) }, [])
 
   useEffect(() => {
     void (async () => {
@@ -45,7 +48,7 @@ export default function Approval({ id, accounts }: { id: string; accounts: Accou
     // From here on, closing the window can no longer promise a rejection.
     await savePending({ ...((await getPending(id)) ?? request), approved: true })
     try {
-      await answer({ result: await sendTx(TESTNET, account, toTxRequest(request.tx)) })
+      await answer({ result: await sendTx(await loadTestnet(), account, toTxRequest(request.tx)) })
     } catch (err) {
       await answer({ error: err instanceof Error ? err.message : 'Transaction failed' })
     }
@@ -62,7 +65,7 @@ export default function Approval({ id, accounts }: { id: string; accounts: Accou
             <div style={row}><span style={label}>Action</span>{tx.functionName ? `Run contract function "${tx.functionName}"` : 'Send THDR'}</div>
             <div style={row}><span style={label}>To</span>{tx.to}</div>
             <div style={row}><span style={label}>Amount</span>{formatAmount(tx.value)} THDR</div>
-            <div style={row}><span style={label}>Network fee, at most</span>{formatAmount(maxFee(tx.kind))} THDR on {TESTNET.name}</div>
+            <div style={row}><span style={label}>Network fee, at most</span>{formatAmount(maxFee(tx.kind))} THDR on {network.name}</div>
             <div style={row}><span style={label}>From</span>{account?.address ?? 'The connected account is no longer in this wallet.'}</div>
           </>
         ) : (

@@ -4,8 +4,10 @@ import { bytesToHex } from '@noble/hashes/utils'
 import { Wallet } from '@thunder-sdk/wallet'
 import { parseJsonExact } from '@thunder-sdk/json'
 import { formatAmount, parseAmount } from '../lib/amount'
-import { fetchHistory, signTx, parseAddress, TESTNET } from '../lib/chain'
-import { parseDappTx } from '../lib/dapp'
+import {
+  checkServiceUrl, explorerTxUrl, fetchHistory, loadTestnet, permissionFor, resetTestnet, saveTestnet, signTx, parseAddress, TESTNET,
+} from '../lib/chain'
+import { connectSite, connectedAddress, connectedSites, disconnectAddress, disconnectSite, parseDappTx } from '../lib/dapp'
 import { localKv, sessionKv } from '../lib/kv'
 import { accountFromMnemonic, newMnemonic } from '../lib/keys'
 import * as vault from '../lib/vault'
@@ -178,13 +180,18 @@ describe('vault', () => {
 describe('history', () => {
   it('reads the node history with exact amounts', async () => {
     const body = '{"jsonrpc":"2.0","id":1,"result":{"transactions":[' +
-      '{"hash":"0xab","from":"0x01","to":"0x02","value":18446744073709551615,"kind":"Transfer","block_height":7,"timestamp":3}]}}'
+      '{"hash":"0xab","from":"0x01","to":"0x02","value":18446744073709551615,"kind":"Transfer","block_height":7,"timestamp":3,"status":"failed"},' +
+      '{"hash":"0xcd","from":"0x01","to":"0x02","value":"5","kind":"Transfer","block_height":6,"timestamp":2}]}}'
     const fetchMock = vi.fn(async () => new Response(body))
     vi.stubGlobal('fetch', fetchMock)
     try {
       const history = await fetchHistory(TESTNET, '0x01')
-      expect(history).toHaveLength(1)
+      expect(history).toHaveLength(2)
       expect(history[0].value).toBe(18446744073709551615n)
+      expect(history[0].status).toBe('failed')
+      // Amounts as strings (newer nodes) read the same; no status means unknown.
+      expect(history[1].value).toBe(5n)
+      expect(history[1].status).toBe('unknown')
       expect(formatAmount(history[0].value, 4)).toBe('18,446,744,073.7095')
       const sent = JSON.parse((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body as string)
       expect(sent.method).toBe('thunder_getTransactionsByAddress')
@@ -192,5 +199,91 @@ describe('history', () => {
     } finally {
       vi.unstubAllGlobals()
     }
+  })
+})
+
+describe('backup and password change', () => {
+  const a = accountFromMnemonic(M12)
+  beforeEach(async () => {
+    localStorage.clear()
+    await vault.lock()
+  })
+
+  it('shows secrets only for the right password', async () => {
+    await vault.createVault('correct horse', [a])
+    await expect(vault.revealAccounts('wrong horse')).rejects.toThrow('Wrong password')
+    const [shown] = await vault.revealAccounts('correct horse')
+    expect(shown.privateKey).toBe(a.privateKey)
+    expect(shown.mnemonic).toBe(M12)
+  })
+
+  it('re-encrypts under the new password and keeps the accounts', async () => {
+    await vault.createVault('correct horse', [a])
+    const before = (await localKv.get<{ kdf: { salt: string } }>('thunder_vault'))!
+    await expect(vault.changePassword('wrong horse', 'battery staple')).rejects.toThrow('Wrong password')
+    await expect(vault.changePassword('correct horse', 'short')).rejects.toThrow('at least')
+    await vault.changePassword('correct horse', 'battery staple')
+    // Still unlocked, with the new key.
+    expect(await vault.loadAccounts()).toEqual([a])
+    const after = (await localKv.get<{ kdf: { salt: string } }>('thunder_vault'))!
+    expect(after.kdf.salt).not.toBe(before.kdf.salt)
+    await vault.lock()
+    await expect(vault.unlock('correct horse')).rejects.toThrow('Wrong password')
+    expect(await vault.unlock('battery staple')).toEqual([a])
+  })
+})
+
+describe('connected sites', () => {
+  beforeEach(() => localStorage.clear())
+
+  it('lists sites and disconnects one without touching the others', async () => {
+    await connectSite('https://b.example', '0x02')
+    await connectSite('https://a.example', '0x01')
+    await connectSite('https://c.example', '0x01')
+    expect(await connectedSites()).toEqual([
+      { origin: 'https://a.example', address: '0x01' },
+      { origin: 'https://b.example', address: '0x02' },
+      { origin: 'https://c.example', address: '0x01' },
+    ])
+    await disconnectSite('https://a.example')
+    expect(await connectedAddress('https://a.example')).toBeUndefined()
+    expect(await connectedAddress('https://c.example')).toBe('0x01')
+    await disconnectAddress('0x01')
+    expect(await connectedSites()).toEqual([{ origin: 'https://b.example', address: '0x02' }])
+  })
+})
+
+describe('testnet settings', () => {
+  beforeEach(() => localStorage.clear())
+
+  it('accepts https anywhere and http only on this computer', () => {
+    expect(checkServiceUrl(' https://rpc.example.org/ ', 'node')).toBe('https://rpc.example.org')
+    expect(checkServiceUrl('https://example.org/rpc/', 'node')).toBe('https://example.org/rpc')
+    expect(checkServiceUrl('http://127.0.0.1:8080', 'node')).toBe('http://127.0.0.1:8080')
+    expect(checkServiceUrl('http://localhost:5173', 'explorer')).toBe('http://localhost:5173')
+    for (const bad of ['http://rpc.example.org', 'ftp://x.org', 'javascript:alert(1)', 'rpc.example.org',
+      'https://user:pw@x.org', 'https://x.org/?a=1', 'http://127.0.0.1.evil.org']) {
+      expect(() => checkServiceUrl(bad, 'node')).toThrow()
+    }
+  })
+
+  it('asks for a host permission only for other computers', () => {
+    expect(permissionFor('http://127.0.0.1:8080')).toBeUndefined()
+    expect(permissionFor('https://rpc.example.org:8443/x')).toBe('https://rpc.example.org/*')
+  })
+
+  it('saves, loads and resets, keeping the chain id pinned', async () => {
+    expect(await loadTestnet()).toEqual(TESTNET)
+    const saved = await saveTestnet({ rpcUrl: 'https://rpc.example.org/', explorerUrl: 'https://scan.example.org' })
+    expect(saved.chainId).toBe(TESTNET.chainId)
+    expect(await loadTestnet()).toEqual(saved)
+    expect(explorerTxUrl(saved, '0xab')).toBe('https://scan.example.org/thunderscan/testnet?tx=0xab')
+    await expect(saveTestnet({ rpcUrl: 'http://evil.org', explorerUrl: 'https://scan.example.org' })).rejects.toThrow()
+    expect((await loadTestnet()).rpcUrl).toBe('https://rpc.example.org')
+    // Something stored that today's rules refuse is not used.
+    await localKv.set('thunder_testnet_settings', { rpcUrl: 'http://evil.org', explorerUrl: 'x' })
+    expect(await loadTestnet()).toEqual(TESTNET)
+    await resetTestnet()
+    expect(await loadTestnet()).toEqual(TESTNET)
   })
 })
