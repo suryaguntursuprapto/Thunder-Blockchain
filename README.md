@@ -177,6 +177,9 @@ It reads `THUNDER_RPC_URL`, `THUNDER_API_ADDR`, `THUNDER_CORS_ORIGINS`,
 per-visitor rate limits) and `DB_HOST`/`DB_PORT`/`DB_SSLMODE` besides the `DB_*`
 credentials; see `.env.example`. Without PostgreSQL it keeps verified sources in
 memory. Build the frontend with `VITE_THUNDERSCAN_API=https://your-api` to publish it.
+Every view has its own URL, so links can be shared: `/thunderscan/testnet/block/<height>`,
+`/tx/<hash>`, `/address/<address>`, `/blocks?before=<height>`, `/txs`, `/validators` and
+`/developers` (older `?tx=<hash>` links still work).
 
 ---
 
@@ -190,8 +193,9 @@ reverse proxy.
   `--rpc-cors-origin https://your.site` (repeatable; `*` allows every site). The
   browser wallet extension is not affected.
 - **Faucet:** `thunder_requestFaucet` pays from the node's own balance, so it is off
-  unless the node is started with `--faucet`. It pays at most 1,000 THDR per
-  request, once per hour per address.
+  unless the node is started with `--faucet`. A request may ask for any amount up to
+  `--faucet-max` (THDR, default 1000), once per `--faucet-cooldown` minutes per address
+  (default 60; 0 for no wait). `thunder_faucetInfo` tells a page those limits.
 - **Amounts** (`value`, `stake`, `balance`, `fee`, `reward`) are decimal strings of
   nano-THDR (10⁻⁹ THDR): they can exceed what a JavaScript number holds exactly.
 - **Outcomes:** transactions carry `status` (`success`, `failed`, `pending`, or

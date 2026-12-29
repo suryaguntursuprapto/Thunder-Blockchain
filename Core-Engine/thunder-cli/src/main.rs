@@ -93,6 +93,14 @@ enum NodeCommands {
         /// RPC (thunder_requestFaucet). Off by default.
         #[arg(long)]
         faucet: bool,
+        /// Largest amount, in THDR, one faucet request may ask for. Requests
+        /// may ask for anything from 0.000000001 up to this.
+        #[arg(long, default_value = "1000", value_name = "THDR")]
+        faucet_max: String,
+        /// Minutes one address waits between faucet payouts; 0 for no wait
+        /// (a cap of 30 payouts a minute across all addresses still applies).
+        #[arg(long, default_value_t = 60, value_name = "MINUTES")]
+        faucet_cooldown: u64,
         /// Web origin whose pages may call the RPC from a browser, such as
         /// https://explorer.example. Can be repeated; "*" allows every site.
         /// By default no web page can; browser extensions are not affected.
@@ -109,6 +117,10 @@ enum NodeCommands {
         chain_id: u64,
         #[arg(long, default_value = "genesis.json")]
         out: String,
+        /// Start time of the network, in Unix seconds. Default: now. It is
+        /// part of the genesis block, so it is fixed once the file is shared.
+        #[arg(long)]
+        timestamp: Option<u64>,
     },
     /// Show the status of the node running on this machine.
     Status {
@@ -476,8 +488,25 @@ fn main() {
                 rpc_port,
                 rpc_host,
                 faucet,
+                faucet_max,
+                faucet_cooldown,
                 rpc_cors_origins,
             } => {
+                // Checked before anything starts, so a typo cannot leave a
+                // half-started node behind.
+                let faucet_limits = match parse_thdr(&faucet_max) {
+                    Ok(0) | Err(_) => {
+                        eprintln!("  ❌ --faucet-max must be an amount of THDR above zero, such as 1000 or 2.5");
+                        std::process::exit(2);
+                    }
+                    Ok(max_amount) => thunder_rpc::FaucetLimits {
+                        max_amount,
+                        cooldown: std::time::Duration::from_secs(
+                            faucet_cooldown.saturating_mul(60),
+                        ),
+                    },
+                };
+
                 println!("⚡ Thunder Blockchain");
                 println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 
@@ -631,6 +660,7 @@ fn main() {
                     shared_node,
                     thunder_rpc::RpcOptions {
                         faucet,
+                        faucet_limits,
                         cors_origins: rpc_cors_origins,
                         peer_count,
                     },
@@ -644,8 +674,15 @@ fn main() {
                 validators,
                 chain_id,
                 out,
+                timestamp,
             } => {
-                let genesis = Genesis::new(chain_id, validators);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let genesis = Genesis {
+                    timestamp: timestamp.unwrap_or(now),
+                    ..Genesis::new(chain_id, validators)
+                };
                 let json = serde_json::to_string_pretty(&genesis).expect("serialize genesis");
                 // Never overwrite: nodes with the old file would be cut off.
                 let written = std::fs::OpenOptions::new()

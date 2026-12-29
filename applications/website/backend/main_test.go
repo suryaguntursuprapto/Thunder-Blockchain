@@ -31,6 +31,8 @@ type fakeNode struct {
 	calls map[string]int
 	// Source the node accepts as matching any contract.
 	goodSource string
+	// Parameters of the last call of each method.
+	params map[string]map[string]any
 }
 
 func (f *fakeNode) count(method string) int {
@@ -47,6 +49,10 @@ func (f *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	f.mu.Lock()
 	f.calls[req.Method]++
+	if f.params == nil {
+		f.params = map[string]map[string]any{}
+	}
+	f.params[req.Method] = req.Params
 	f.mu.Unlock()
 	result := ""
 	switch req.Method {
@@ -65,6 +71,10 @@ func (f *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// The code at 0xcdcd… comes from no source the tests have.
 		matches := req.Params["source"] == f.goodSource && req.Params["address"] != "0x"+strings.Repeat("cd", 32)
 		result = fmt.Sprintf(`{"verified":%t}`, matches)
+	case "thunder_faucetInfo":
+		result = `{"enabled":true,"max_amount":"2500000000","cooldown_secs":0,"balance":"18446744073709551615","wait_secs":null}`
+	case "thunder_requestFaucet":
+		result = `{"tx_hash":"0x` + strings.Repeat("ef", 32) + `","amount":"` + fmt.Sprint(req.Params["amount"]) + `"}`
 	case "thunder_getTransactionByHash":
 		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"transaction not found"}}`)
 		return
@@ -127,7 +137,7 @@ func TestCorsOnlyAllowsConfiguredOrigins(t *testing.T) {
 	}
 }
 
-// Over the cap, so the request is refused before it reaches a node.
+// An address no node accepts, so the request is refused before it reaches one.
 const overCap = `{"address":"0x00","amount":5000}`
 
 func TestFaucetIsRateLimited(t *testing.T) {
@@ -294,5 +304,100 @@ func TestDatabaseConnectionString(t *testing.T) {
 	remote.sslMode = "verify-full"
 	if got := remote.connString(); !strings.Contains(got, "sslmode=verify-full") {
 		t.Errorf("explicit: %s", got)
+	}
+}
+
+func TestFaucetAmountsAreExact(t *testing.T) {
+	for in, want := range map[string]uint64{
+		`"1000"`: 1000_000_000_000, `2.5`: 2_500_000_000, `"0.1"`: 100_000_000, `".5"`: 500_000_000,
+		`"0.000000001"`: 1, `" 7 "`: 7_000_000_000, `"18446744073.709551615"`: 18446744073709551615,
+	} {
+		if got, err := parseTHDR(json.RawMessage(in)); err != nil || got != want {
+			t.Errorf("%s = %d, %v; want %d", in, got, err, want)
+		}
+	}
+	for _, in := range []string{`"0"`, `0`, `"-1"`, `"1.0000000001"`, `"1e3"`, `"abc"`, `""`, `"."`, `"18446744073.709551616"`, `"99999999999"`, `true`} {
+		if got, err := parseTHDR(json.RawMessage(in)); err == nil {
+			t.Errorf("%s = %d, want an error", in, got)
+		}
+	}
+}
+
+func TestFaucetPassesTheExactAmountToTheNode(t *testing.T) {
+	app, _, node := withNode(t)
+	address := "0x" + strings.Repeat("AB", 32)
+	code, body := do(t, app, "POST", "/api/faucet", `{"address":"`+address+`","amount":"0.1"}`)
+	if code != 200 || !strings.Contains(body, `"amount":"100000000"`) {
+		t.Fatalf("got %d %s", code, body)
+	}
+	got := node.params["thunder_requestFaucet"]
+	if got["amount"] != "100000000" || got["address"] != strings.ToLower(address) {
+		t.Fatalf("node got %v", got)
+	}
+	// Without an amount the node decides: its largest payout.
+	if code, _ := do(t, app, "POST", "/api/faucet", `{"address":"`+address+`"}`); code != 200 {
+		t.Fatalf("no amount: %d", code)
+	}
+	if _, sent := node.params["thunder_requestFaucet"]["amount"]; sent {
+		t.Fatal("an amount was made up for the node")
+	}
+	if code, body := do(t, app, "POST", "/api/faucet", `{"address":"`+address+`","amount":"1.5e3"}`); code != 400 || !strings.Contains(body, "9 decimals") {
+		t.Fatalf("bad amount: %d %s", code, body)
+	}
+}
+
+func TestFaucetLimitsComeFromTheNode(t *testing.T) {
+	app, _, node := withNode(t)
+	code, body := do(t, app, "GET", "/api/faucet", "")
+	if code != 200 || !strings.Contains(body, `"max_amount":"2500000000"`) || !strings.Contains(body, `"balance":"18446744073709551615"`) {
+		t.Fatalf("got %d %s", code, body)
+	}
+	address := "0x" + strings.Repeat("cd", 32)
+	if code, _ := do(t, app, "GET", "/api/faucet?address="+address, ""); code != 200 || node.params["thunder_faucetInfo"]["address"] != address {
+		t.Fatalf("address not passed on: %d %v", code, node.params["thunder_faucetInfo"])
+	}
+	if code, _ := do(t, app, "GET", "/api/faucet?address=nope", ""); code != 400 {
+		t.Fatalf("bad address = %d, want 400", code)
+	}
+}
+
+func TestBlocksPageBackToGenesis(t *testing.T) {
+	app, _, _ := withNode(t)
+	heights := func(path string) []uint64 {
+		t.Helper()
+		code, body := do(t, app, "GET", path, "")
+		if code != 200 {
+			t.Fatalf("%s: %d %s", path, code, body)
+		}
+		var res struct {
+			Height uint64 `json:"height"`
+			Blocks []struct {
+				Height uint64 `json:"height"`
+			} `json:"blocks"`
+		}
+		if err := json.Unmarshal([]byte(body), &res); err != nil || res.Height != 30 {
+			t.Fatalf("%s: %v %s", path, err, body)
+		}
+		out := []uint64{}
+		for _, b := range res.Blocks {
+			out = append(out, b.Height)
+		}
+		return out
+	}
+	if got := heights("/api/blocks/latest?limit=3&before=10"); fmt.Sprint(got) != "[9 8 7]" {
+		t.Errorf("before=10: %v", got)
+	}
+	if got := heights("/api/blocks/latest?limit=5&before=2"); fmt.Sprint(got) != "[1 0]" {
+		t.Errorf("before=2: %v", got)
+	}
+	if got := heights("/api/blocks/latest?before=0"); len(got) != 0 {
+		t.Errorf("before=0: %v", got)
+	}
+	// Past the tip: the newest blocks.
+	if got := heights("/api/blocks/latest?limit=2&before=999"); fmt.Sprint(got) != "[30 29]" {
+		t.Errorf("before=999: %v", got)
+	}
+	if code, _ := do(t, app, "GET", "/api/blocks/latest?before=x", ""); code != 400 {
+		t.Errorf("before=x: %d", code)
 	}
 }

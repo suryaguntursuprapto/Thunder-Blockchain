@@ -118,6 +118,8 @@ pub struct RpcContext {
     pub faucet: std::sync::Mutex<FaucetLimiter>,
     /// Whether `thunder_requestFaucet` may pay out of this node's balance.
     pub faucet_enabled: bool,
+    /// How much one faucet request may ask for, and how often.
+    pub faucet_limits: FaucetLimits,
     pub peer_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -127,6 +129,8 @@ pub struct RpcOptions {
     /// Pay testnet coins from the node's own balance on request. Off by
     /// default: anyone who can reach the RPC could drain that balance.
     pub faucet: bool,
+    /// The faucet's largest payout and the wait between payouts to one address.
+    pub faucet_limits: FaucetLimits,
     /// Web origins whose pages may call the RPC from a browser ("*" for any).
     /// Empty by default, so a web page the user happens to visit cannot use
     /// a node on their computer. Browser extensions are not affected.
@@ -140,22 +144,90 @@ pub struct RpcOptions {
 /// Gas budget of a read-only `thunder_call`.
 const VIEW_CALL_GAS: u64 = 5_000_000;
 
-/// Largest amount one faucet request may pay out (1,000 THDR in nano-THDR).
+/// Default largest amount one faucet request may pay out (1,000 THDR in nano-THDR).
 pub const FAUCET_MAX_AMOUNT: u64 = 1_000 * 1_000_000_000;
-/// How long a recipient address must wait between faucet payouts.
+/// Default wait for a recipient address between faucet payouts.
 pub const FAUCET_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// What the node operator allows the faucet to pay (`--faucet-max`,
+/// `--faucet-cooldown`). Whatever they are, a request picks any amount from
+/// 1 nano-THDR up to `max_amount`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FaucetLimits {
+    /// Largest payout of one request, in nano-THDR.
+    pub max_amount: u64,
+    /// How long one address waits between payouts; zero for no wait.
+    pub cooldown: std::time::Duration,
+}
+
+impl Default for FaucetLimits {
+    fn default() -> Self {
+        Self {
+            max_amount: FAUCET_MAX_AMOUNT,
+            cooldown: FAUCET_COOLDOWN,
+        }
+    }
+}
+
+/// nano-THDR as THDR, exactly: 1500000000 → "1.5".
+fn thdr(nano: u64) -> String {
+    let (whole, fraction) = (nano / 1_000_000_000, nano % 1_000_000_000);
+    if fraction == 0 {
+        return whole.to_string();
+    }
+    let digits = format!("{:09}", fraction);
+    format!("{}.{}", whole, digits.trim_end_matches('0'))
+}
+
+/// The amount of a faucet request: nano-THDR as a decimal string or a number,
+/// or the most allowed when it is left out.
+fn faucet_amount(value: Option<&serde_json::Value>, max: u64) -> Result<u64, ()> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(max),
+        Some(serde_json::Value::String(s))
+            if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            s.parse().map_err(|_| ())
+        }
+        Some(v) => v.as_u64().ok_or(()),
+    }
+}
 /// Most faucet payouts allowed across all recipients per window.
 pub const FAUCET_GLOBAL_MAX_PER_WINDOW: usize = 30;
 pub const FAUCET_GLOBAL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Tracks faucet payouts so the faucet cannot be drained by repeated requests.
-#[derive(Default)]
 pub struct FaucetLimiter {
+    cooldown: std::time::Duration,
     last_payout: std::collections::HashMap<thunder_core::crypto::Address, std::time::Instant>,
     recent: std::collections::VecDeque<std::time::Instant>,
 }
 
+impl Default for FaucetLimiter {
+    fn default() -> Self {
+        Self::new(FAUCET_COOLDOWN)
+    }
+}
+
 impl FaucetLimiter {
+    pub fn new(cooldown: std::time::Duration) -> Self {
+        Self {
+            cooldown,
+            last_payout: Default::default(),
+            recent: Default::default(),
+        }
+    }
+
+    /// How long `addr` still has to wait before its next payout, if at all.
+    pub fn wait_for(
+        &self,
+        addr: &thunder_core::crypto::Address,
+        now: std::time::Instant,
+    ) -> Option<std::time::Duration> {
+        let elapsed = now.duration_since(*self.last_payout.get(addr)?);
+        (elapsed < self.cooldown).then(|| self.cooldown - elapsed)
+    }
+
     /// Record a payout for `addr` if allowed, otherwise explain why not.
     pub fn try_acquire(
         &mut self,
@@ -172,16 +244,17 @@ impl FaucetLimiter {
         if self.recent.len() >= FAUCET_GLOBAL_MAX_PER_WINDOW {
             return Err("Faucet is busy, try again in a minute".to_string());
         }
-        if let Some(last) = self.last_payout.get(addr) {
-            let elapsed = now.duration_since(*last);
-            if elapsed < FAUCET_COOLDOWN {
-                let wait = (FAUCET_COOLDOWN - elapsed).as_secs() / 60 + 1;
-                return Err(format!("Faucet cooldown: try again in {} minute(s)", wait));
-            }
+        if let Some(wait) = self.wait_for(addr, now) {
+            let minutes = wait.as_secs() / 60 + 1;
+            return Err(format!(
+                "Faucet cooldown: try again in {} minute(s)",
+                minutes
+            ));
         }
         // Drop expired entries so the map cannot grow without bound.
+        let cooldown = self.cooldown;
         self.last_payout
-            .retain(|_, t| now.duration_since(*t) < FAUCET_COOLDOWN);
+            .retain(|_, t| now.duration_since(*t) < cooldown);
         self.last_payout.insert(*addr, now);
         self.recent.push_back(now);
         Ok(())
@@ -206,8 +279,15 @@ impl RpcContext {
             node,
             faucet: std::sync::Mutex::new(FaucetLimiter::default()),
             faucet_enabled: false,
+            faucet_limits: FaucetLimits::default(),
             peer_count: Arc::default(),
         }
+    }
+
+    /// Use these faucet limits from now on; payouts so far are forgotten.
+    pub fn set_faucet_limits(&mut self, limits: FaucetLimits) {
+        self.faucet_limits = limits;
+        self.faucet = std::sync::Mutex::new(FaucetLimiter::new(limits.cooldown));
     }
 }
 
@@ -467,22 +547,21 @@ impl RpcHandler {
                     .get("address")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let requested_amount = request
-                    .params
-                    .get("amount")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(FAUCET_MAX_AMOUNT);
-                if requested_amount == 0 || requested_amount > FAUCET_MAX_AMOUNT {
-                    return JsonRpcResponse::error(
-                        request.id,
-                        -32602,
-                        &format!(
-                            "Faucet amount must be between 1 and {} nano-THDR ({} THDR)",
-                            FAUCET_MAX_AMOUNT,
-                            FAUCET_MAX_AMOUNT / 1_000_000_000
-                        ),
-                    );
-                }
+                let max = context.faucet_limits.max_amount;
+                let requested_amount = match faucet_amount(request.params.get("amount"), max) {
+                    Ok(n) if (1..=max).contains(&n) => n,
+                    _ => {
+                        return JsonRpcResponse::error(
+                            request.id,
+                            -32602,
+                            &format!(
+                                "Faucet amount must be between 0.000000001 and {} THDR ({} nano-THDR)",
+                                thdr(max),
+                                max
+                            ),
+                        );
+                    }
+                };
                 match thunder_core::crypto::address_from_hex(recipient_hex) {
                     Ok(to_addr) => {
                         if let Err(e) = context
@@ -499,8 +578,9 @@ impl RpcHandler {
                         let nonce = n.next_nonce(&faucet_addr);
                         // Gas price is fixed: the requester must not choose how
                         // much of the faucet's balance is spent on fees.
+                        // Signed for the chain the node is on, which is the one it accepts.
                         let mut tx = thunder_core::transaction::Transaction::new_transfer(
-                            context.chain_id,
+                            n.chain_id,
                             nonce,
                             faucet_addr,
                             to_addr,
@@ -513,7 +593,7 @@ impl RpcHandler {
                         match n.add_transaction(tx) {
                             Ok(_) => JsonRpcResponse::success(
                                 request.id,
-                                serde_json::json!({ "tx_hash": format!("0x{}", hash), "amount": requested_amount }),
+                                serde_json::json!({ "tx_hash": format!("0x{}", hash), "amount": requested_amount.to_string() }),
                             ),
                             Err(e) => {
                                 context.faucet.lock().unwrap().release(&to_addr);
@@ -523,6 +603,49 @@ impl RpcHandler {
                     }
                     Err(_) => JsonRpcResponse::error(request.id, -32602, "Invalid Address Format"),
                 }
+            }
+
+            // What the faucet allows, so a page can offer exactly that; with an
+            // address, also how long that address still has to wait.
+            "thunder_faucetInfo" => {
+                if !context.faucet_enabled {
+                    return JsonRpcResponse::success(
+                        request.id,
+                        serde_json::json!({ "enabled": false }),
+                    );
+                }
+                let wait = match request.params.get("address").and_then(|v| v.as_str()) {
+                    None => None,
+                    Some(hex) => match thunder_core::crypto::address_from_hex(hex) {
+                        Ok(addr) => context
+                            .faucet
+                            .lock()
+                            .unwrap()
+                            .wait_for(&addr, std::time::Instant::now()),
+                        Err(_) => {
+                            return JsonRpcResponse::error(
+                                request.id,
+                                -32602,
+                                "Invalid Address Format",
+                            )
+                        }
+                    },
+                };
+                let node = context.node.read().unwrap();
+                let address = node.key_pair.address();
+                let balance = node.state.read().unwrap().get_balance(&address);
+                let limits = context.faucet_limits;
+                JsonRpcResponse::success(
+                    request.id,
+                    serde_json::json!({
+                        "enabled": true,
+                        "max_amount": limits.max_amount.to_string(),
+                        "cooldown_secs": limits.cooldown.as_secs(),
+                        "address": thunder_core::crypto::address_to_hex(&address),
+                        "balance": balance.to_string(),
+                        "wait_secs": wait.map(|w| w.as_secs() + u64::from(w.subsec_nanos() > 0)),
+                    }),
+                )
             }
 
             "thunder_getMempool" => {
@@ -938,11 +1061,16 @@ pub async fn start_server(
 ) -> std::io::Result<()> {
     let mut context = RpcContext::new(chain_id, genesis_addr, shared_node);
     context.faucet_enabled = options.faucet;
+    context.set_faucet_limits(options.faucet_limits);
     context.peer_count = options.peer_count.clone();
     let context = Arc::new(RwLock::new(context));
     let cors = cors_layer(&options.cors_origins)?;
     if options.faucet {
-        tracing::warn!("Faucet enabled: anyone who reaches the RPC can request this node's coins");
+        tracing::warn!(
+            "Faucet enabled: anyone who reaches the RPC can request this node's coins (up to {} THDR, every {} min per address)",
+            thdr(options.faucet_limits.max_amount),
+            options.faucet_limits.cooldown.as_secs() / 60
+        );
     }
 
     let addr = SocketAddr::new(host, port);
@@ -1321,6 +1449,108 @@ mod tests {
         );
 
         assert!(cors_layer(&["bad\norigin".to_string()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_faucet_pays_any_amount_up_to_the_operators_limit() {
+        let ctx = get_ctx().await;
+        ctx.write().await.set_faucet_limits(FaucetLimits {
+            max_amount: 2_500_000_000,
+            cooldown: std::time::Duration::ZERO,
+        });
+        let to = |b: &str| format!("0x{}", b.repeat(32));
+        let ask = |address: String, amount: serde_json::Value| {
+            make_request(
+                "thunder_requestFaucet",
+                serde_json::json!({ "address": address, "amount": amount }),
+            )
+        };
+
+        // The page learns the limits before asking.
+        let info = RpcHandler::handle(
+            &make_request("thunder_faucetInfo", serde_json::json!({})),
+            ctx.clone(),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(info["enabled"], true);
+        assert_eq!(info["max_amount"], "2500000000");
+        assert_eq!(info["cooldown_secs"], 0);
+        assert!(info["wait_secs"].is_null());
+
+        // Any amount within it, as an exact string or a number.
+        for (who, amount) in [
+            ("21", serde_json::json!("1")),
+            ("22", serde_json::json!("2500000000")),
+            ("23", serde_json::json!(123)),
+        ] {
+            let res = RpcHandler::handle(&ask(to(who), amount.clone()), ctx.clone()).await;
+            assert!(
+                res.error.is_none(),
+                "{amount}: {:?}",
+                res.error.map(|e| e.message)
+            );
+        }
+        // Over it, zero, negative, fractional or not a number: refused, naming the limit.
+        for amount in [
+            serde_json::json!("2500000001"),
+            serde_json::json!("0"),
+            serde_json::json!(-1),
+            serde_json::json!("1.5"),
+            serde_json::json!("lots"),
+        ] {
+            let err = RpcHandler::handle(&ask(to("24"), amount), ctx.clone())
+                .await
+                .error
+                .unwrap();
+            assert_eq!(err.code, -32602);
+            assert!(err.message.contains("2.5 THDR"), "{}", err.message);
+        }
+        // With no cooldown the same address may ask again at once.
+        assert!(
+            RpcHandler::handle(&ask(to("21"), serde_json::json!("1")), ctx.clone())
+                .await
+                .error
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_faucet_info_tells_an_address_how_long_to_wait() {
+        let ctx = get_ctx().await;
+        let address = format!("0x{}", "31".repeat(32));
+        let paid = make_request(
+            "thunder_requestFaucet",
+            serde_json::json!({ "address": address, "amount": "5" }),
+        );
+        assert!(RpcHandler::handle(&paid, ctx.clone()).await.error.is_none());
+        let info = make_request(
+            "thunder_faucetInfo",
+            serde_json::json!({ "address": address }),
+        );
+        let wait = RpcHandler::handle(&info, ctx.clone()).await.result.unwrap()["wait_secs"]
+            .as_u64()
+            .unwrap();
+        assert!(wait > 3500 && wait <= 3600, "{wait}");
+
+        ctx.write().await.faucet_enabled = false;
+        let off = RpcHandler::handle(
+            &make_request("thunder_faucetInfo", serde_json::json!({})),
+            ctx,
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(off, serde_json::json!({ "enabled": false }));
+    }
+
+    #[test]
+    fn test_thdr_is_exact() {
+        assert_eq!(thdr(0), "0");
+        assert_eq!(thdr(1), "0.000000001");
+        assert_eq!(thdr(1_500_000_000), "1.5");
+        assert_eq!(thdr(u64::MAX), "18446744073.709551615");
     }
 
     #[tokio::test]

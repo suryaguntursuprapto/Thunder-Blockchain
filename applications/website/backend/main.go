@@ -25,12 +25,10 @@ import (
 )
 
 const (
-	maxFaucetTHDR    = 1000.0
 	maxSourceBytes   = 256 << 10
 	maxLatestBlocks  = 50
 	cachedBlocks     = 4096
 	parallelFetches  = 8
-	nanoPerTHDR      = 1_000_000_000
 	defaultRpcURL    = "http://127.0.0.1:8080"
 	defaultApiAddr   = "127.0.0.1:5050"
 	defaultCorsAllow = "http://localhost:5173,http://127.0.0.1:5173"
@@ -212,6 +210,8 @@ func (s *server) routes(app *fiber.App) {
 		return sendRaw(c, raw)
 	})
 
+	// The newest blocks, or with ?before=H the ones below height H, so a
+	// list can page back to genesis.
 	app.Get("/api/blocks/latest", func(c *fiber.Ctx) error {
 		// Every block not cached yet costs a call to the node.
 		count := min(max(c.QueryInt("limit", 10), 1), maxLatestBlocks)
@@ -219,7 +219,18 @@ func (s *server) routes(app *fiber.App) {
 		if err != nil {
 			return fail(c, err)
 		}
-		count = int(min(uint64(count), tip+1))
+		top := tip
+		if q := c.Query("before"); q != "" {
+			before, err := strconv.ParseUint(q, 10, 64)
+			if err != nil {
+				return c.Status(400).JSON(fiber.Map{"error": "Invalid height"})
+			}
+			if before == 0 {
+				return c.JSON(fiber.Map{"height": tip, "blocks": []json.RawMessage{}, "transactions": []json.RawMessage{}})
+			}
+			top = min(before-1, tip)
+		}
+		count = int(min(uint64(count), top+1))
 
 		blocks := make([]json.RawMessage, count)
 		errs := make([]error, count)
@@ -231,7 +242,7 @@ func (s *server) routes(app *fiber.App) {
 			go func() {
 				defer wg.Done()
 				defer func() { <-slots }()
-				blocks[i], errs[i] = s.block(tip-uint64(i), tip)
+				blocks[i], errs[i] = s.block(top-uint64(i), tip)
 			}()
 		}
 		wg.Wait()
@@ -394,35 +405,76 @@ func (s *server) routes(app *fiber.App) {
 		return c.JSON(fiber.Map{"address": address, "sourceCode": source})
 	})
 
-	app.Post("/api/faucet", rateLimit(5), func(c *fiber.Ctx) error {
-		var req struct {
-			Address string  `json:"address"`
-			Amount  float64 `json:"amount"`
+	// What the node's faucet allows: its largest payout, how long an address
+	// waits between payouts and, for ?address=, how long that one still waits.
+	app.Get("/api/faucet", func(c *fiber.Ctx) error {
+		params := map[string]any{}
+		if q := c.Query("address"); q != "" {
+			address, ok := normalize(q)
+			if !ok {
+				return c.Status(400).JSON(fiber.Map{"error": "Invalid address"})
+			}
+			params["address"] = address
 		}
-		if err := c.BodyParser(&req); err != nil {
-			return c.Status(400).JSON(fiber.Map{"error": "Invalid request body"})
-		}
-		// The node enforces the same cap and a per-address cooldown; checking
-		// here too avoids float->uint64 overflow on absurd inputs.
-		if req.Amount <= 0 {
-			req.Amount = maxFaucetTHDR
-		}
-		if req.Amount > maxFaucetTHDR || math.IsNaN(req.Amount) {
-			return c.Status(400).JSON(fiber.Map{"error": fmt.Sprintf("Faucet amount cannot exceed %.0f THDR", maxFaucetTHDR)})
-		}
-		address, ok := normalize(req.Address)
-		if !ok {
-			return c.Status(400).JSON(fiber.Map{"error": "Invalid address"})
-		}
-		raw, err := s.node.call("thunder_requestFaucet", map[string]any{
-			"address": address,
-			"amount":  uint64(math.Round(req.Amount * nanoPerTHDR)),
-		})
+		raw, err := s.node.call("thunder_faucetInfo", params)
 		if err != nil {
 			return fail(c, err)
 		}
 		return sendRaw(c, raw)
 	})
+
+	app.Post("/api/faucet", rateLimit(5), func(c *fiber.Ctx) error {
+		var req struct {
+			Address string          `json:"address"`
+			Amount  json.RawMessage `json:"amount"`
+		}
+		if err := c.BodyParser(&req); err != nil {
+			return c.Status(400).JSON(fiber.Map{"error": "Invalid request body"})
+		}
+		params := map[string]any{}
+		// The amount is THDR, as "2.5" or 2.5; left out, the node pays its
+		// largest amount. The node, which knows its limit, checks the rest.
+		if len(req.Amount) > 0 && string(req.Amount) != "null" {
+			nano, err := parseTHDR(req.Amount)
+			if err != nil {
+				return c.Status(400).JSON(fiber.Map{"error": err.Error()})
+			}
+			params["amount"] = strconv.FormatUint(nano, 10)
+		}
+		address, ok := normalize(req.Address)
+		if !ok {
+			return c.Status(400).JSON(fiber.Map{"error": "Invalid address"})
+		}
+		params["address"] = address
+		raw, err := s.node.call("thunder_requestFaucet", params)
+		if err != nil {
+			return fail(c, err)
+		}
+		return sendRaw(c, raw)
+	})
+}
+
+var thdrRe = regexp.MustCompile(`^(\d{0,11})(?:\.(\d{1,9}))?$`)
+
+// parseTHDR reads an amount of THDR, given as a JSON string or number, into
+// nano-THDR exactly: no float ever touches it, so 0.1 is 100000000.
+func parseTHDR(raw json.RawMessage) (uint64, error) {
+	text := strings.Trim(strings.TrimSpace(string(raw)), `"`)
+	m := thdrRe.FindStringSubmatch(strings.TrimSpace(text))
+	if m == nil || (m[1] == "" && m[2] == "") {
+		return 0, fmt.Errorf("Amount must be a number of THDR with at most 9 decimals")
+	}
+	whole, _ := strconv.ParseUint("0"+m[1], 10, 64)
+	frac, _ := strconv.ParseUint((m[2] + "000000000")[:9], 10, 64)
+	const nanoPerTHDR = 1_000_000_000
+	if whole > (math.MaxUint64-frac)/nanoPerTHDR {
+		return 0, fmt.Errorf("Amount is too large")
+	}
+	nano := whole*nanoPerTHDR + frac
+	if nano == 0 {
+		return 0, fmt.Errorf("Amount must be more than 0 THDR")
+	}
+	return nano, nil
 }
 
 // fetchStats summarises the node for the explorer's header.

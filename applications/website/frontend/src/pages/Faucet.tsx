@@ -1,310 +1,281 @@
-import { useState } from 'react'
-import { motion, AnimatePresence } from 'framer-motion'
-import { Droplet, ExternalLink, ShieldCheck, Zap, AlertTriangle, ArrowRight } from 'lucide-react'
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useSearchParams } from 'react-router-dom'
+import { AlertTriangle, Check, ClipboardPaste, Copy, Droplet, ExternalLink, PowerOff, X } from 'lucide-react'
 import '../App.css'
-import { api } from '../lib/api'
+import './Faucet.css'
+import { NANO_PER_THDR, api, formatTHDR, isHex32, toNano } from '../lib/api'
+
+/** What the node's faucet allows, from GET /api/faucet. */
+interface FaucetInfo {
+  enabled: boolean
+  max_amount?: string
+  cooldown_secs?: number
+  address?: string
+  balance?: string
+  wait_secs?: number | null
+}
+
+type Phase =
+  | { kind: 'idle' }
+  | { kind: 'sending' }
+  | { kind: 'error'; message: string }
+  | { kind: 'sent'; hash: string; amount: bigint; to: string; block?: number; failed?: boolean }
+
+/** An amount typed in THDR, read exactly into nano-THDR. */
+function parseAmount(text: string): bigint | string {
+  const t = text.trim()
+  if (!t) return 'Enter an amount'
+  const m = /^(\d*)(?:\.(\d*))?$/.exec(t)
+  if (!m || (!m[1] && !m[2])) return 'Use digits and at most one decimal point'
+  if ((m[2] ?? '').length > 9) return 'THDR has at most 9 decimals'
+  const nano = BigInt(m[1] || '0') * NANO_PER_THDR + BigInt(((m[2] ?? '') + '000000000').slice(0, 9))
+  return nano > 0n ? nano : 'The amount must be more than 0'
+}
+
+/** nano-THDR as text for the amount field: no separators, no trailing zeros. */
+const plain = (nano: bigint) => formatTHDR(nano).replace(/,/g, '')
+
+function duration(secs: number) {
+  if (secs <= 0) return 'none'
+  if (secs < 60) return `${secs} s`
+  const m = Math.ceil(secs / 60)
+  if (m < 60) return `${m} min`
+  const h = Math.floor(m / 60)
+  return m % 60 ? `${h} h ${m % 60} min` : `${h} h`
+}
+
+const errorText = (err: unknown) => (err instanceof Error ? err.message : 'Something went wrong')
 
 export function Faucet() {
-  const [address, setAddress] = useState('')
-  const [amount, setAmount] = useState('1000')
-  const [isLoading, setIsLoading] = useState(false)
-  const [result, setResult] = useState<{ type: 'success' | 'error', message: string, txHash?: string } | null>(null)
-  const [isFocused, setIsFocused] = useState(false)
-  const [isAmountFocused, setIsAmountFocused] = useState(false)
+  const [params] = useSearchParams()
+  const [info, setInfo] = useState<FaucetInfo | null>(null)
+  const [infoError, setInfoError] = useState('')
+  const [address, setAddress] = useState(() => params.get('address') ?? '')
+  const [amount, setAmount] = useState('')
+  const [wait, setWait] = useState<number | null>(null)
+  const [phase, setPhase] = useState<Phase>({ kind: 'idle' })
+  const [copied, setCopied] = useState(false)
 
-  const handleRequest = async (e: React.FormEvent) => {
+  const loadInfo = () =>
+    api<FaucetInfo>('/api/faucet')
+      .then(i => { setInfo(i); setInfoError('') })
+      .catch(err => setInfoError(errorText(err)))
+  useEffect(() => { void loadInfo() }, [])
+
+  const max = info?.max_amount ? toNano(info.max_amount) : 0n
+  const balance = info?.balance ? toNano(info.balance) : null
+
+  // Start at 100 THDR, or the most allowed if that is less.
+  useEffect(() => {
+    if (max > 0n && amount === '') setAmount(plain(max < 100n * NANO_PER_THDR ? max : 100n * NANO_PER_THDR))
+  }, [max]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const trimmed = address.trim()
+  const addressOk = isHex32(trimmed)
+
+  // Ask, for a complete address, whether it still has to wait.
+  useEffect(() => {
+    setWait(null)
+    if (!addressOk || !info?.enabled) return
+    const timer = setTimeout(() => {
+      api<FaucetInfo>(`/api/faucet?address=${trimmed}`).then(i => setWait(i.wait_secs ?? null), () => {})
+    }, 300)
+    return () => clearTimeout(timer)
+  }, [trimmed, addressOk, info?.enabled, phase.kind])
+
+  const parsed = parseAmount(amount)
+  const amountError =
+    typeof parsed === 'string' ? (amount ? parsed : '')
+      : max > 0n && parsed > max ? `At most ${formatTHDR(max)} THDR per request`
+        : balance !== null && parsed > balance ? `The faucet only has ${formatTHDR(balance)} THDR left`
+          : ''
+  const nano = typeof parsed === 'bigint' && !amountError ? parsed : null
+
+  // Round steps below the limit, then the limit itself.
+  const presets = useMemo(() => {
+    if (max <= 0n) return []
+    const steps = [1n, 10n, 100n, 1_000n, 10_000n, 100_000n, 1_000_000n].map(t => t * NANO_PER_THDR).filter(n => n < max)
+    return [...steps.slice(-3), max]
+  }, [max])
+
+  const canSend = info?.enabled && addressOk && nano !== null && !wait && phase.kind !== 'sending'
+
+  // After sending, follow the transaction until a block holds it.
+  const sentHash = phase.kind === 'sent' && phase.block === undefined ? phase.hash : null
+  useEffect(() => {
+    if (!sentHash) return
+    let tries = 0
+    const timer = setInterval(async () => {
+      tries++
+      try {
+        const tx = await api<{ status?: string; block_height?: number | null }>(`/api/tx/${sentHash}`)
+        if (tx.block_height != null) {
+          setPhase(p => (p.kind === 'sent' && p.hash === sentHash ? { ...p, block: tx.block_height!, failed: tx.status === 'failed' } : p))
+          void loadInfo()
+        }
+      } catch { /* not seen yet */ }
+      if (tries >= 60) clearInterval(timer)
+    }, 2000)
+    return () => clearInterval(timer)
+  }, [sentHash])
+
+  const submit = async (e: FormEvent) => {
     e.preventDefault()
-    if (!address.startsWith('0x') || address.length < 40) {
-      setResult({ type: 'error', message: 'Invalid address format. Must start with 0x and be 40+ characters long.' })
-      return
-    }
-
-    setIsLoading(true)
-    setResult(null)
-
+    if (!canSend || nano === null) return
+    setPhase({ kind: 'sending' })
     try {
-      const parsedAmount = parseFloat(amount)
-      if (isNaN(parsedAmount) || parsedAmount <= 0) {
-        setResult({ type: 'error', message: 'Invalid amount. Must be greater than 0.' })
-        setIsLoading(false)
-        return
-      }
-
-      const data = await api<{ tx_hash?: string }>('/api/faucet', {
+      const res = await api<{ tx_hash: string }>('/api/faucet', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ address: address.trim(), amount: parsedAmount })
+        headers: { 'Content-Type': 'application/json' },
+        // Sent as text so no float ever rounds it.
+        body: JSON.stringify({ address: trimmed, amount: plain(nano) }),
       })
-
-      setResult({
-        type: 'success',
-        // Accepted into the mempool: it arrives when a block includes it.
-        message: `${parsedAmount} THDR is on its way. It arrives once the transaction is in a block.`,
-        txHash: data.tx_hash
-      })
-      setAddress('')
-    } catch (err: any) {
-      setResult({
-        type: 'error',
-        message: err.message || 'An unexpected error occurred. Is the node running?'
-      })
-    } finally {
-      setIsLoading(false)
+      setPhase({ kind: 'sent', hash: res.tx_hash, amount: nano, to: trimmed })
+    } catch (err) {
+      setPhase({ kind: 'error', message: errorText(err) })
     }
   }
 
+  const paste = async () => {
+    try { setAddress((await navigator.clipboard.readText()).trim()) } catch { /* permission refused */ }
+  }
+
+  const status = infoError ? { dot: 'off', text: 'Faucet unreachable' }
+    : !info ? { dot: '', text: 'Checking the faucet…' }
+      : info.enabled ? { dot: 'on', text: 'Thunder Testnet faucet is online' }
+        : { dot: 'off', text: 'Faucet is off on this node' }
+
   return (
-    <div className="landing-page" style={{ minHeight: '100vh', paddingTop: '100px', position: 'relative', overflow: 'hidden' }}>
-      {/* Dynamic Background Elements */}
-      <div className="bg-gradient-top"></div>
-      <div className="bg-grid"></div>
-      
-      {/* Decorative Orbs */}
-      <div style={{ position: 'absolute', top: '10%', left: '15%', width: '300px', height: '300px', background: 'radial-gradient(circle, rgba(162, 0, 255, 0.15) 0%, transparent 70%)', filter: 'blur(40px)', zIndex: 0, animation: 'float 10s ease-in-out infinite' }}></div>
-      <div style={{ position: 'absolute', top: '40%', right: '10%', width: '400px', height: '400px', background: 'radial-gradient(circle, rgba(0, 229, 255, 0.1) 0%, transparent 70%)', filter: 'blur(50px)', zIndex: 0, animation: 'float 15s ease-in-out infinite reverse' }}></div>
+    <div className="fc">
+      <div className="fc-wrap">
+        <header className="fc-head">
+          <div className="fc-badge"><span className={`fc-dot ${status.dot}`} />{status.text}</div>
+          <h1 className="fc-title">Get test <span>THDR</span></h1>
+          <p className="fc-sub">Free coins for the Thunder testnet, for trying the wallet and building apps. They have no value and exist only on the testnet.</p>
+        </header>
 
-      <div className="hero-section" style={{ padding: '60px 20px', minHeight: 'auto', position: 'relative', zIndex: 1 }}>
-        <div className="hero-content" style={{ maxWidth: '1200px', margin: '0 auto' }}>
-          
-          <motion.div
-            initial={{ opacity: 0, y: 30 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.7, ease: "easeOut" }}
-            style={{ textAlign: 'center', marginBottom: '50px' }}
-          >
-            <div style={{ 
-              display: 'inline-flex', 
-              alignItems: 'center', 
-              justifyContent: 'center', 
-              width: '80px', 
-              height: '80px', 
-              borderRadius: '24px', 
-              background: 'linear-gradient(135deg, rgba(162,0,255,0.2) 0%, rgba(0,229,255,0.2) 100%)',
-              border: '1px solid rgba(255,255,255,0.1)',
-              boxShadow: '0 0 30px rgba(162,0,255,0.3)',
-              marginBottom: '24px'
-            }}>
-              <Droplet size={40} color="#00e5ff" style={{ filter: 'drop-shadow(0 0 10px rgba(0,229,255,0.8))' }} />
-            </div>
-            
-            <h1 className="hero-title" style={{ fontSize: 'clamp(40px, 6vw, 64px)', letterSpacing: '-1px', marginBottom: '20px' }}>
-              Thunder <span className="gradient-text">Faucet</span>
-            </h1>
-            <p className="hero-subtitle" style={{ maxWidth: '600px', margin: '0 auto', color: 'var(--text-secondary)', fontSize: '18px', lineHeight: '1.6' }}>
-              Fund your development wallet instantly. Request testnet THDR tokens to build and test decentralized applications on the Thunder Network.
-            </p>
-          </motion.div>
-
-          <motion.div
-            initial={{ opacity: 0, scale: 0.95 }}
-            animate={{ opacity: 1, scale: 1 }}
-            transition={{ duration: 0.5, delay: 0.2 }}
-            style={{ maxWidth: '650px', margin: '0 auto', perspective: '1000px' }}
-          >
-            <div style={{ 
-              background: 'rgba(15, 15, 20, 0.6)', 
-              backdropFilter: 'blur(20px)',
-              WebkitBackdropFilter: 'blur(20px)',
-              padding: '40px', 
-              borderRadius: '30px', 
-              border: '1px solid rgba(255,255,255,0.05)', 
-              boxShadow: isFocused ? '0 30px 60px rgba(0,0,0,0.6), 0 0 40px rgba(0,229,255,0.1)' : '0 20px 40px rgba(0,0,0,0.5)', 
-              position: 'relative',
-              transition: 'all 0.5s cubic-bezier(0.4, 0, 0.2, 1)',
-              transformStyle: 'preserve-3d',
-              zIndex: 2
-            }}>
-              {/* Glowing Top Border */}
-              <div style={{ position: 'absolute', top: 0, left: '50%', transform: 'translateX(-50%)', width: '60%', height: '1px', background: 'linear-gradient(90deg, transparent, var(--cyan), transparent)', opacity: 0.5 }}></div>
-
-              <form onSubmit={handleRequest} style={{ position: 'relative', zIndex: 10 }}>
-                <div style={{ marginBottom: '30px', textAlign: 'left' }}>
-                  <label style={{ display: 'flex', alignItems: 'center', marginBottom: '12px', color: '#a0aec0', fontSize: '14px', fontWeight: '600', letterSpacing: '0.5px', textTransform: 'uppercase' }}>
-                    <Zap size={16} style={{ marginRight: '8px', color: 'var(--cyan)' }} />
-                    Wallet Address
-                  </label>
-                  <div style={{ position: 'relative' }}>
+        <div className="fc-grid">
+          <section className="fc-card">
+            {infoError ? (
+              <div className="fc-off">
+                <div className="fc-off-icon"><AlertTriangle size={24} /></div>
+                <h2>Cannot reach the faucet</h2>
+                <p>{infoError}. Check that the node and the ThunderScan API are running, then try again.</p>
+                <button className="fc-ghost" style={{ margin: '18px auto 0' }} onClick={() => { setInfoError(''); void loadInfo() }}>Try again</button>
+              </div>
+            ) : info && !info.enabled ? (
+              <div className="fc-off">
+                <div className="fc-off-icon"><PowerOff size={24} /></div>
+                <h2>The faucet is turned off</h2>
+                <p>This node does not give out coins. Its operator can turn the faucet on by starting it with <code>--faucet</code>, and choose the limits with <code>--faucet-max</code> and <code>--faucet-cooldown</code>.</p>
+              </div>
+            ) : (
+              <form onSubmit={submit} noValidate>
+                <div className="fc-field">
+                  <div className="fc-label"><label htmlFor="fc-address">Your wallet address</label><span>0x + 64 characters</span></div>
+                  <div className={`fc-input ${trimmed && !addressOk ? 'bad' : ''}`}>
                     <input
-                      type="text"
-                      value={address}
-                      onChange={(e) => setAddress(e.target.value)}
-                      onFocus={() => setIsFocused(true)}
-                      onBlur={() => setIsFocused(false)}
-                      placeholder="Enter your 0x... address"
-                      style={{
-                        width: '100%',
-                        padding: '18px 24px',
-                        borderRadius: '16px',
-                        border: '1px solid',
-                        borderColor: isFocused ? 'rgba(0, 229, 255, 0.5)' : 'rgba(255,255,255,0.1)',
-                        background: isFocused ? 'rgba(0,0,0,0.4)' : 'rgba(0,0,0,0.2)',
-                        color: 'white',
-                        fontSize: '16px',
-                        fontFamily: 'monospace',
-                        outline: 'none',
-                        transition: 'all 0.3s ease',
-                        boxShadow: isFocused ? 'inset 0 2px 10px rgba(0,0,0,0.5), 0 0 20px rgba(0,229,255,0.1)' : 'inset 0 2px 5px rgba(0,0,0,0.2)'
-                      }}
+                      id="fc-address" className="mono" placeholder="0x…" value={address} spellCheck={false} autoComplete="off"
+                      onChange={e => { setAddress(e.target.value); if (phase.kind !== 'sending') setPhase({ kind: 'idle' }) }}
                     />
-                    {address && (
-                      <div style={{ position: 'absolute', right: '16px', top: '50%', transform: 'translateY(-50%)' }}>
-                        {address.length >= 40 && address.startsWith('0x') ? (
-                          <ShieldCheck size={20} color="#00ff80" />
-                        ) : (
-                          <AlertTriangle size={20} color="#ff4d4f" />
-                        )}
-                      </div>
-                    )}
+                    <button type="button" className="fc-ghost" onClick={paste}><ClipboardPaste size={14} /> Paste</button>
+                  </div>
+                  <div className={`fc-hint ${!trimmed ? '' : !addressOk ? 'bad' : wait ? 'warn' : 'ok'}`}>
+                    {!trimmed ? 'Copy it from Thunder Wallet: tap the address on the balance card.'
+                      : !addressOk ? `Not a Thunder address (${trimmed.length} of 66 characters)`
+                        : wait ? <><AlertTriangle size={13} /> This address already got coins. It can ask again in {duration(wait)}.</>
+                          : <><Check size={13} /> Valid address</>}
                   </div>
                 </div>
 
-                <div style={{ marginBottom: '30px', textAlign: 'left' }}>
-                  <label style={{ display: 'flex', alignItems: 'center', marginBottom: '12px', color: '#a0aec0', fontSize: '14px', fontWeight: '600', letterSpacing: '0.5px', textTransform: 'uppercase' }}>
-                    <Droplet size={16} style={{ marginRight: '8px', color: 'var(--cyan)' }} />
-                    Amount (THDR)
-                  </label>
-                  <div style={{ position: 'relative' }}>
+                <div className="fc-field">
+                  <div className="fc-label">
+                    <label htmlFor="fc-amount">Amount</label>
+                    <span>{max > 0n ? `Up to ${formatTHDR(max)} THDR per request` : <span className="fc-skel" />}</span>
+                  </div>
+                  <div className={`fc-input big ${amountError ? 'bad' : ''}`}>
                     <input
-                      type="number"
-                      value={amount}
-                      onChange={(e) => setAmount(e.target.value)}
-                      onFocus={() => setIsAmountFocused(true)}
-                      onBlur={() => setIsAmountFocused(false)}
-                      placeholder="e.g. 1000"
-                      min="1"
-                      style={{
-                        width: '100%',
-                        padding: '18px 24px',
-                        borderRadius: '16px',
-                        border: '1px solid',
-                        borderColor: isAmountFocused ? 'rgba(0, 229, 255, 0.5)' : 'rgba(255,255,255,0.1)',
-                        background: isAmountFocused ? 'rgba(0,0,0,0.4)' : 'rgba(0,0,0,0.2)',
-                        color: 'white',
-                        fontSize: '16px',
-                        fontFamily: 'monospace',
-                        outline: 'none',
-                        transition: 'all 0.3s ease',
-                        boxShadow: isAmountFocused ? 'inset 0 2px 10px rgba(0,0,0,0.5), 0 0 20px rgba(0,229,255,0.1)' : 'inset 0 2px 5px rgba(0,0,0,0.2)'
-                      }}
+                      id="fc-amount" inputMode="decimal" placeholder="0" value={amount} autoComplete="off"
+                      onChange={e => setAmount(e.target.value.replace(',', '.'))}
                     />
+                    <span className="fc-unit">THDR</span>
+                  </div>
+                  <div className={`fc-hint ${amountError ? 'bad' : ''}`}>
+                    {amountError || 'Any amount, down to 0.000000001 THDR.'}
+                  </div>
+                  <div className="fc-presets">
+                    {presets.map(p => (
+                      <button key={p.toString()} type="button" className={`fc-preset ${nano === p ? 'on' : ''}`} onClick={() => setAmount(plain(p))}>
+                        {p === max ? `Max · ${formatTHDR(p)}` : formatTHDR(p)}
+                      </button>
+                    ))}
                   </div>
                 </div>
 
-                <button 
-                  type="submit" 
-                  disabled={isLoading || !address}
-                  className="btn-primary" 
-                  style={{ 
-                    width: '100%', 
-                    padding: '18px', 
-                    fontSize: '16px', 
-                    fontWeight: '600',
-                    display: 'flex', 
-                    alignItems: 'center', 
-                    justifyContent: 'center', 
-                    gap: '10px',
-                    opacity: isLoading || !address ? 0.6 : 1, 
-                    cursor: isLoading || !address ? 'not-allowed' : 'pointer',
-                    borderRadius: '16px',
-                    boxShadow: isLoading || !address ? 'none' : '0 10px 20px rgba(162, 0, 255, 0.3)',
-                    transform: isLoading ? 'scale(0.98)' : 'scale(1)',
-                    transition: 'all 0.3s cubic-bezier(0.4, 0, 0.2, 1)'
-                  }}
-                >
-                  {isLoading ? (
-                    <>
-                      <div className="spinner" style={{ width: '20px', height: '20px', border: '2px solid rgba(255,255,255,0.3)', borderTopColor: 'white', borderRadius: '50%', animation: 'spin 1s linear infinite' }}></div>
-                      Processing Request...
-                    </>
-                  ) : (
-                    <>
-                      Receive {amount || '0'} THDR <ArrowRight size={18} />
-                    </>
-                  )}
+                <button className="fc-submit" type="submit" disabled={!canSend}>
+                  {phase.kind === 'sending'
+                    ? <><span className="fc-spin" /> Sending…</>
+                    : <><Droplet size={18} /> {nano !== null ? `Send ${formatTHDR(nano)} THDR` : 'Send THDR'}</>}
                 </button>
-              </form>
 
-              <AnimatePresence>
-                {result && (
-                  <motion.div
-                    initial={{ opacity: 0, height: 0, marginTop: 0 }}
-                    animate={{ opacity: 1, height: 'auto', marginTop: '24px' }}
-                    exit={{ opacity: 0, height: 0, marginTop: 0 }}
-                    transition={{ duration: 0.3 }}
-                    style={{ overflow: 'hidden' }}
-                  >
-                    <div style={{
-                      padding: '20px',
-                      borderRadius: '16px',
-                      background: result.type === 'success' ? 'rgba(0, 255, 128, 0.05)' : 'rgba(255, 77, 79, 0.05)',
-                      border: `1px solid ${result.type === 'success' ? 'rgba(0, 255, 128, 0.2)' : 'rgba(255, 77, 79, 0.2)'}`,
-                      textAlign: 'left',
-                      position: 'relative'
-                    }}>
-                      {/* Success Glow */}
-                      {result.type === 'success' && <div style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', background: 'radial-gradient(circle at center, rgba(0,255,128,0.1) 0%, transparent 70%)', pointerEvents: 'none' }}></div>}
-                      
-                      <h3 style={{ color: result.type === 'success' ? '#00ff80' : '#ff4d4f', display: 'flex', alignItems: 'center', marginBottom: '12px', fontSize: '18px', position: 'relative', zIndex: 1 }}>
-                        {result.type === 'success' ? <ShieldCheck size={22} style={{ marginRight: '8px' }} /> : <AlertTriangle size={22} style={{ marginRight: '8px' }} />}
-                        {result.type === 'success' ? 'Transaction Successful!' : 'Request Failed'}
-                      </h3>
-                      <p style={{ color: '#cbd5e1', fontSize: '15px', lineHeight: '1.6', position: 'relative', zIndex: 1 }}>{result.message}</p>
-                      
-                      {result.txHash && (
-                        <div style={{ marginTop: '16px', padding: '16px', background: 'rgba(0,0,0,0.4)', borderRadius: '12px', border: '1px solid rgba(255,255,255,0.05)', position: 'relative', zIndex: 1 }}>
-                          <div style={{ color: '#8b9bb4', fontSize: '12px', textTransform: 'uppercase', letterSpacing: '1px', marginBottom: '8px' }}>Transaction Hash</div>
-                          <div style={{ color: 'var(--cyan)', fontFamily: 'monospace', fontSize: '13px', wordBreak: 'break-all', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                            {result.txHash}
-                            <a href={`/thunderscan/testnet?tx=${result.txHash}`} target="_blank" rel="noreferrer" style={{ color: 'var(--cyan)', opacity: 0.7, padding: '4px' }}>
-                              <ExternalLink size={16} />
-                            </a>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  </motion.div>
+                {phase.kind === 'error' && (
+                  <div className="fc-result bad" role="alert">
+                    <div className="fc-result-title"><X size={18} /> The faucet did not send anything</div>
+                    <p>{phase.message}</p>
+                  </div>
                 )}
-              </AnimatePresence>
-            </div>
-          </motion.div>
 
-          <motion.div 
-            initial={{ opacity: 0, y: 40 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.6, delay: 0.4 }}
-            style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '30px', maxWidth: '1000px', margin: '80px auto 0' }}
-          >
-            <div className="feature-card reveal" style={{ opacity: 1, transform: 'none', background: 'rgba(15, 15, 20, 0.4)', backdropFilter: 'blur(10px)', WebkitBackdropFilter: 'blur(10px)', border: '1px solid rgba(255,255,255,0.03)', transition: 'transform 0.3s ease, box-shadow 0.3s ease' }} onMouseEnter={(e) => { e.currentTarget.style.transform = 'translateY(-5px)'; e.currentTarget.style.boxShadow = '0 10px 30px rgba(162,0,255,0.1)'; }} onMouseLeave={(e) => { e.currentTarget.style.transform = 'none'; e.currentTarget.style.boxShadow = 'none'; }}>
-              <div className="feature-icon" style={{ background: 'rgba(162,0,255,0.1)' }}><Zap size={24} color="#a200ff" /></div>
-              <h3 style={{ fontSize: '18px', marginBottom: '12px' }}>Instant Execution</h3>
-              <p style={{ color: '#8b9bb4', fontSize: '15px', lineHeight: '1.6' }}>Smart contracts process faucet requests in less than a second, delivering testnet tokens directly to your wallet.</p>
-            </div>
-            <div className="feature-card reveal" style={{ opacity: 1, transform: 'none', background: 'rgba(15, 15, 20, 0.4)', backdropFilter: 'blur(10px)', WebkitBackdropFilter: 'blur(10px)', border: '1px solid rgba(255,255,255,0.03)', transition: 'transform 0.3s ease, box-shadow 0.3s ease' }} onMouseEnter={(e) => { e.currentTarget.style.transform = 'translateY(-5px)'; e.currentTarget.style.boxShadow = '0 10px 30px rgba(0,229,255,0.1)'; }} onMouseLeave={(e) => { e.currentTarget.style.transform = 'none'; e.currentTarget.style.boxShadow = 'none'; }}>
-              <div className="feature-icon" style={{ background: 'rgba(0,229,255,0.1)' }}><Droplet size={24} color="#00e5ff" /></div>
-              <h3 style={{ fontSize: '18px', marginBottom: '12px' }}>Flexible Quota</h3>
-              <p style={{ color: '#8b9bb4', fontSize: '15px', lineHeight: '1.6' }}>Request exactly the amount of THDR you need. Designed for developers building robust dApps.</p>
-            </div>
-            <div className="feature-card reveal" style={{ opacity: 1, transform: 'none', background: 'rgba(15, 15, 20, 0.4)', backdropFilter: 'blur(10px)', WebkitBackdropFilter: 'blur(10px)', border: '1px solid rgba(255,255,255,0.03)', transition: 'transform 0.3s ease, box-shadow 0.3s ease' }} onMouseEnter={(e) => { e.currentTarget.style.transform = 'translateY(-5px)'; e.currentTarget.style.boxShadow = '0 10px 30px rgba(255,255,255,0.05)'; }} onMouseLeave={(e) => { e.currentTarget.style.transform = 'none'; e.currentTarget.style.boxShadow = 'none'; }}>
-              <div className="feature-icon" style={{ background: 'rgba(255,255,255,0.05)' }}><ExternalLink size={24} color="#fff" /></div>
-              <h3 style={{ fontSize: '18px', marginBottom: '12px' }}>Fully Transparent</h3>
-              <p style={{ color: '#8b9bb4', fontSize: '15px', lineHeight: '1.6' }}>Track all faucet distributions natively on the ThunderScan block explorer in real-time.</p>
-            </div>
-          </motion.div>
+                {phase.kind === 'sent' && (
+                  <div className="fc-result" role="status">
+                    <div className="fc-result-title">
+                      {phase.block === undefined ? <span className="fc-spin" style={{ color: 'var(--cyan)' }} /> : <Check size={18} color="var(--fc-ok)" />}
+                      {phase.block === undefined ? `Sending ${formatTHDR(phase.amount)} THDR…`
+                        : phase.failed ? 'The transfer was included but failed' : `${formatTHDR(phase.amount)} THDR arrived`}
+                    </div>
+                    <div className="fc-steps">
+                      <div className="fc-step done"><span className="fc-step-icon"><Check size={13} /></span>Accepted by the node</div>
+                      <div className={`fc-step ${phase.block === undefined ? '' : phase.failed ? 'fail' : 'done'}`}>
+                        <span className="fc-step-icon">{phase.block === undefined ? <span className="fc-spin" style={{ width: 12, height: 12 }} /> : phase.failed ? <X size={13} /> : <Check size={13} />}</span>
+                        {phase.block === undefined ? 'Waiting for the next block' : `In block #${phase.block.toLocaleString('en-US')}: final`}
+                      </div>
+                    </div>
+                    <div className="fc-hash">
+                      <code>{phase.hash}</code>
+                      <button type="button" title="Copy transaction hash" aria-label="Copy transaction hash"
+                        onClick={() => { void navigator.clipboard.writeText(phase.hash); setCopied(true); setTimeout(() => setCopied(false), 1500) }}>
+                        {copied ? <Check size={15} /> : <Copy size={15} />}
+                      </button>
+                      <a href={`/thunderscan/testnet/tx/${phase.hash}`} target="_blank" rel="noreferrer" title="Open in ThunderScan" aria-label="Open in ThunderScan">
+                        <ExternalLink size={15} />
+                      </a>
+                    </div>
+                  </div>
+                )}
+              </form>
+            )}
+          </section>
+
+          <aside>
+            <section className="fc-card fc-side">
+              <h3>This faucet</h3>
+              <dl>
+                <div className="fc-stat"><dt>Per request</dt><dd>{max > 0n ? `up to ${formatTHDR(max)} THDR` : '—'}</dd></div>
+                <div className="fc-stat"><dt>Wait per address</dt><dd>{info?.cooldown_secs !== undefined ? duration(info.cooldown_secs) : '—'}</dd></div>
+                <div className="fc-stat"><dt>Coins left</dt><dd>{balance !== null ? `${formatTHDR(balance, 2)} THDR` : '—'}</dd></div>
+                <div className="fc-stat"><dt>Network</dt><dd>Thunder Testnet</dd></div>
+              </dl>
+            </section>
+            <section className="fc-card fc-side">
+              <h3>How it works</h3>
+              <ol className="fc-list">
+                <li><span>Paste the address from <b>Thunder Wallet</b>.</span></li>
+                <li><span>Pick an amount, up to the limit above.</span></li>
+                <li><span>The node sends it; it is <b>final</b> once the next block holds it.</span></li>
+              </ol>
+            </section>
+          </aside>
         </div>
       </div>
-      
-      <style>{`
-        @keyframes spin {
-          100% { transform: rotate(360deg); }
-        }
-        @keyframes float {
-          0% { transform: translateY(0px) translateX(0px); }
-          50% { transform: translateY(-20px) translateX(20px); }
-          100% { transform: translateY(0px) translateX(0px); }
-        }
-      `}</style>
     </div>
   )
 }
