@@ -223,7 +223,12 @@ THUNDER_FUZZ_ITERS=20000 cargo test -p thunder-network fuzz
 # A failure prints the seed that replays it:
 THUNDER_FUZZ_SEED=<seed> THUNDER_FUZZ_ITERS=1 cargo test -p thunder-network fuzz
 ```
-They cover damaged and forged P2P messages fed to a node, random and damaged contracts
+Throughput on this machine (signature checks, execution, one validator, and four
+validators in one process; about 45 s for 10,000 transfers):
+```bash
+cargo run --release -p thunder-network --example tps -- --txs 10000
+```
+The fuzz tests cover damaged and forged P2P messages fed to a node, random and damaged contracts
 deployed and called through the state machine, random VM programs, and mutated
 ThunderScript sources. They run on stable Rust; no `cargo-fuzz` is needed.
 
