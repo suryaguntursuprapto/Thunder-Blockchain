@@ -526,7 +526,17 @@ impl RpcHandler {
                         }
 
                         let hash = thunder_core::crypto::hash_to_hex(&tx.hash());
-                        match context.node.write().unwrap().add_transaction(tx) {
+                        // The signature check is the slow part: done before
+                        // the node's lock, so requests check theirs at once.
+                        let Some(tx) = thunder_core::transaction::VerifiedTransaction::check(tx)
+                        else {
+                            return JsonRpcResponse::error(
+                                request.id,
+                                -32001,
+                                "invalid transaction signature",
+                            );
+                        };
+                        match context.node.write().unwrap().add_verified_transaction(tx) {
                             Ok(_) => JsonRpcResponse::success(
                                 request.id,
                                 serde_json::json!({ "tx_hash": format!("0x{}", hash) }),

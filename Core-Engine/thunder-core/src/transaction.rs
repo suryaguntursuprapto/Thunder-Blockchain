@@ -268,6 +268,17 @@ impl Transaction {
         crypto::verify_signature(&self.public_key, &hash, &self.signature)
     }
 
+    /// Names this exact signed transaction. Unlike `hash`, it covers the
+    /// public key and the signature, so a copy with a forged signature has
+    /// another digest: what a cache of checked signatures must be keyed by.
+    pub fn signed_digest(&self) -> Hash {
+        let mut bytes = self.hash().to_vec();
+        bytes.extend_from_slice(&(self.public_key.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&self.public_key);
+        bytes.extend_from_slice(&self.signature);
+        crypto::hash_sha3_256(&bytes)
+    }
+
     // ── Helpers ────────────────────────────────────────────────────────
 
     /// Numeric id for the transaction kind (used in serialisation).
@@ -306,10 +317,112 @@ impl Transaction {
 
 // ── Tests ──────────────────────────────────────────────────────────────────
 
+/// A transaction whose signature has been checked. Only `check` makes one,
+/// so code holding it can skip the check (and do it before taking a lock).
+#[derive(Debug, Clone)]
+pub struct VerifiedTransaction(Transaction);
+
+impl VerifiedTransaction {
+    /// Check the signature: `None` if it is not valid.
+    pub fn check(tx: Transaction) -> Option<Self> {
+        tx.verify_signature().then_some(Self(tx))
+    }
+
+    /// `check` for many at once, on all cores.
+    pub fn check_all(txs: Vec<Transaction>) -> Vec<Option<Self>> {
+        let valid = verify_signatures(&txs, &vec![false; txs.len()]);
+        txs.into_iter()
+            .zip(valid)
+            .map(|(tx, ok)| ok.then_some(Self(tx)))
+            .collect()
+    }
+
+    pub fn transaction(&self) -> &Transaction {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> Transaction {
+        self.0
+    }
+}
+
+/// Below this many signatures, checking them on one thread is faster than
+/// starting others.
+const PARALLEL_FROM: usize = 16;
+
+/// Whether each of `txs` has a valid signature, checked on all cores.
+/// `known_valid[i]` marks ones already checked, which are not checked again.
+/// The answer depends only on the transactions, never on how the work was
+/// split.
+pub fn verify_signatures(txs: &[Transaction], known_valid: &[bool]) -> Vec<bool> {
+    assert_eq!(txs.len(), known_valid.len());
+    let check = |(tx, known): (&Transaction, &bool)| *known || tx.verify_signature();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let pending = known_valid.iter().filter(|known| !**known).count();
+    if pending < PARALLEL_FROM || threads == 1 {
+        return txs.iter().zip(known_valid).map(check).collect();
+    }
+    let chunk = txs.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = txs
+            .chunks(chunk)
+            .zip(known_valid.chunks(chunk))
+            .map(|(part, known)| {
+                scope.spawn(move || part.iter().zip(known).map(check).collect::<Vec<bool>>())
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("signature check panicked"))
+            .collect()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::crypto::KeyPair;
+
+    fn signed(kp: &KeyPair, nonce: u64) -> Transaction {
+        let mut tx = Transaction::new_transfer(1, nonce, kp.address(), [9; 32], 1, 21_000, 1);
+        tx.sign(kp);
+        tx
+    }
+
+    #[test]
+    fn test_signed_digest_tells_forged_copies_apart() {
+        let kp = KeyPair::generate();
+        let tx = signed(&kp, 0);
+        let mut forged = tx.clone();
+        let last = forged.signature.len() - 1;
+        forged.signature[last] ^= 1;
+        // Same transaction hash, so a cache keyed by it would be fooled.
+        assert_eq!(forged.hash(), tx.hash());
+        assert_ne!(forged.signed_digest(), tx.signed_digest());
+        assert!(VerifiedTransaction::check(forged).is_none());
+        assert!(VerifiedTransaction::check(tx).is_some());
+    }
+
+    #[test]
+    fn test_parallel_signature_checks_match_one_by_one() {
+        let kp = KeyPair::generate();
+        let mut txs: Vec<Transaction> = (0..40).map(|n| signed(&kp, n)).collect();
+        for i in [3, 17, 39] {
+            txs[i].signature[0] ^= 1;
+        }
+        let none = vec![false; txs.len()];
+        let one_by_one: Vec<bool> = txs.iter().map(Transaction::verify_signature).collect();
+        assert_eq!(verify_signatures(&txs, &none), one_by_one);
+        assert_eq!(one_by_one.iter().filter(|ok| !**ok).count(), 3);
+        // Ones marked as known are trusted, even a forged one.
+        let mut known = none;
+        known[17] = true;
+        assert!(verify_signatures(&txs, &known)[17]);
+        assert!(
+            !verify_signatures(&txs[..5], &[false; 5])[3],
+            "small batches too"
+        );
+    }
 
     /// The SDK hard-codes both numberings; changing either breaks clients.
     #[test]

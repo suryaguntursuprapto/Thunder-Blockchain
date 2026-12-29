@@ -51,6 +51,14 @@ pub const MAX_TX_GAS: u64 = 30_000_000;
 
 // ── Block context & receipts ───────────────────────────────────────────────
 
+/// Whether `apply_transaction_checked` checks the signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureCheck {
+    Verify,
+    /// The caller already checked it (e.g. on all cores, before the block).
+    AlreadyVerified,
+}
+
 /// Block-level values every node must agree on while executing a block.
 /// Execution must never read the local clock: nodes would disagree.
 #[derive(Debug, Clone, Copy)]
@@ -219,6 +227,18 @@ impl WorldState {
         tx: &Transaction,
         block: &BlockContext,
     ) -> Result<Receipt, StateError> {
+        self.apply_transaction_checked(tx, block, SignatureCheck::Verify)
+    }
+
+    /// `apply_transaction`, but with `SignatureCheck::AlreadyVerified` the
+    /// signature is not checked again. Only pass that for a transaction whose
+    /// `verify_signature()` returned true.
+    pub fn apply_transaction_checked(
+        &mut self,
+        tx: &Transaction,
+        block: &BlockContext,
+        signature: SignatureCheck,
+    ) -> Result<Receipt, StateError> {
         // ── 1. Validation (no state changes) ───────────────────────────
         if tx.kind.is_system() {
             // Rewards and stake releases are made by the chain itself, never
@@ -234,7 +254,7 @@ impl WorldState {
                 got: tx.chain_id,
             });
         }
-        if !tx.verify_signature() {
+        if signature == SignatureCheck::Verify && !tx.verify_signature() {
             return Err(StateError::InvalidSignature);
         }
         let intrinsic = tx.intrinsic_gas();

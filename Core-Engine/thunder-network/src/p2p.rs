@@ -25,6 +25,7 @@ use thunder_consensus::dag::DagError;
 use thunder_consensus::types::Event;
 use thunder_core::block::Block;
 use thunder_core::crypto::{self, Address, Hash, KeyPair};
+use thunder_core::transaction::VerifiedTransaction;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Semaphore};
@@ -429,12 +430,12 @@ impl P2p {
                 }
             }
             NetworkMessage::Transaction(tx) => {
-                if !tx.verify_signature() {
-                    return Err("transaction with an invalid signature".into());
-                }
+                // Checked before taking the node's lock, and only once.
+                let tx = VerifiedTransaction::check(*tx)
+                    .ok_or("transaction with an invalid signature")?;
                 // Other reasons to refuse it are normal, e.g. already known.
                 // Accepted ones are passed on by `drive`.
-                let _ = self.write_node()?.add_transaction(*tx);
+                let _ = self.write_node()?.add_verified_transaction(tx);
             }
             NetworkMessage::Event(event) => {
                 let mut node = self.write_node()?;

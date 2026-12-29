@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use thunder_consensus::types::Event;
 use thunder_core::crypto::{self, Address, KeyPair};
 use thunder_core::state::{BlockContext, WorldState};
-use thunder_core::transaction::Transaction;
+use thunder_core::transaction::{Transaction, VerifiedTransaction};
 use thunder_network::genesis::{Genesis, GenesisAccount, DEFAULT_CHAIN_ID};
 use thunder_network::node::{Node, NodeConfig};
 
@@ -263,16 +263,34 @@ fn single(options: &Options, work: &Load) {
         data_dir: temp_dir(&options.dir, "single"),
     };
     let genesis = genesis(&[&validator], &work.senders);
-    let mut node = Node::open(validator, config, &genesis).unwrap_or_else(|e| panic!("open: {e}"));
+    let mut node =
+        Node::open(validator.clone(), config, &genesis).unwrap_or_else(|e| panic!("open: {e}"));
     let n = work.txs.len();
     println!("\n2. One validator ({n} transfers)");
 
+    // One at a time, each checked under the node's lock.
+    let mut one_by_one = Node::open(
+        validator,
+        NodeConfig {
+            data_dir: temp_dir(&options.dir, "serial"),
+        },
+        &genesis,
+    )
+    .unwrap_or_else(|e| panic!("open: {e}"));
     let started = Instant::now();
     for tx in &work.txs {
-        node.add_transaction(tx.clone()).unwrap();
+        one_by_one.add_transaction(tx.clone()).unwrap();
+    }
+    println!("   mempool, one by one    {}", rate(n, started.elapsed()));
+    drop(one_by_one);
+
+    // As RPC and P2P do it: signatures checked before the lock, many at once.
+    let started = Instant::now();
+    for tx in VerifiedTransaction::check_all(work.txs.clone()) {
+        node.add_verified_transaction(tx.unwrap()).unwrap();
     }
     let admission = started.elapsed();
-    println!("   into the mempool       {}", rate(n, admission));
+    println!("   mempool, all cores     {}", rate(n, admission));
 
     let (mut blocks, mut included, mut events) = (0, 0, 0);
     let started = Instant::now();
