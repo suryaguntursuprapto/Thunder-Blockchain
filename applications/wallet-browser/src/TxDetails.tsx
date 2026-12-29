@@ -12,6 +12,7 @@ const KIND: Record<string, string> = {
   Stake: 'Stake',
   Unstake: 'Unstake',
   SystemReward: 'Block reward',
+  StakeRelease: 'Stake released',
 }
 
 function CopyButton({ text, label }: { text: string; label: string }) {

@@ -504,10 +504,11 @@ func (s *server) fetchStats() (json.RawMessage, error) {
 	// The rules come from the network's genesis.
 	var info struct {
 		Params struct {
-			MinStake     string `json:"min_stake"`
-			EpochRounds  uint64 `json:"epoch_rounds"`
-			BlockSubsidy string `json:"block_subsidy"`
-			SlashPercent uint64 `json:"slash_percent"`
+			MinStake        string `json:"min_stake"`
+			EpochRounds     uint64 `json:"epoch_rounds"`
+			BlockSubsidy    string `json:"block_subsidy"`
+			SlashPercent    uint64 `json:"slash_percent"`
+			UnbondingEpochs uint64 `json:"unbonding_epochs"`
 		} `json:"params"`
 	}
 	if err := s.node.callInto("thunder_getSystemInfo", nil, &info); err != nil {
@@ -534,10 +535,11 @@ func (s *server) fetchStats() (json.RawMessage, error) {
 		"slashedValidators": len(vals.Slashed),
 		"totalStaked":       total.String(), // nano-THDR
 		"params": map[string]any{
-			"minStake":     info.Params.MinStake, // nano-THDR
-			"epochRounds":  info.Params.EpochRounds,
-			"blockSubsidy": info.Params.BlockSubsidy, // nano-THDR
-			"slashPercent": info.Params.SlashPercent,
+			"minStake":        info.Params.MinStake, // nano-THDR
+			"epochRounds":     info.Params.EpochRounds,
+			"blockSubsidy":    info.Params.BlockSubsidy, // nano-THDR
+			"slashPercent":    info.Params.SlashPercent,
+			"unbondingEpochs": info.Params.UnbondingEpochs,
 		},
 	})
 }

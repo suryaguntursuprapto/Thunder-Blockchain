@@ -10,13 +10,13 @@
 //  derives the same block 0 from it.
 // ---------------------------------------------------------------------------
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use thunder_consensus::abft::EPOCH_ROUNDS;
 use thunder_consensus::pos::ValidatorSet;
 use thunder_core::block::Block;
-use thunder_core::crypto::{self, Address, Hash, KeyPair};
+use thunder_core::crypto::{self, Hash, KeyPair};
 use thunder_core::state::{BlockContext, WorldState};
 use thunder_core::transaction::{Transaction, TransactionKind};
 
@@ -33,6 +33,10 @@ pub const DEFAULT_MIN_STAKE: u64 = 1_000 * NANO;
 pub const DEFAULT_BLOCK_SUBSIDY: u64 = 10_000_000;
 /// Share of the stake burned when a validator signs conflicting events.
 pub const DEFAULT_SLASH_PERCENT: u64 = 10;
+/// Epochs an unstaked amount stays slashable before it is paid out. A fork
+/// can be proven during its epoch and the next, so it must be at least 2.
+pub const DEFAULT_UNBONDING_EPOCHS: u64 = 2;
+pub const UNBONDING_EPOCHS_RANGE: std::ops::RangeInclusive<u64> = 2..=1_000;
 /// Total locked stake and spendable balance `Genesis::new` hands out.
 pub const DEFAULT_TOTAL_STAKE: u64 = 200_000_000 * NANO;
 pub const DEFAULT_TOTAL_BALANCE: u64 = 1_000_000_000 * NANO;
@@ -76,6 +80,9 @@ pub struct ChainParams {
     pub block_subsidy: u64,
     /// Percent of its stake a validator loses for signing conflicting events.
     pub slash_percent: u64,
+    /// Unstaked coins are paid out at the end of the epoch this many epochs
+    /// after the unstake. Until then they can still be slashed.
+    pub unbonding_epochs: u64,
 }
 
 impl Default for ChainParams {
@@ -85,6 +92,7 @@ impl Default for ChainParams {
             epoch_rounds: EPOCH_ROUNDS,
             block_subsidy: DEFAULT_BLOCK_SUBSIDY,
             slash_percent: DEFAULT_SLASH_PERCENT,
+            unbonding_epochs: DEFAULT_UNBONDING_EPOCHS,
         }
     }
 }
@@ -94,7 +102,7 @@ impl Default for ChainParams {
 pub struct GenesisValidator {
     /// Hybrid public key, hex.
     pub public_key: String,
-    /// Locked stake in nano-THDR. It can never be withdrawn.
+    /// Stake in nano-THDR. Unstaking it unbonds it like any other stake.
     pub stake: u64,
     /// Spendable balance in nano-THDR.
     pub balance: u64,
@@ -121,7 +129,6 @@ pub struct SystemContract {
 pub(crate) struct GenesisState {
     pub block: Block,
     pub validator_set: ValidatorSet,
-    pub locked_stake: BTreeMap<Address, u64>,
 }
 
 impl Genesis {
@@ -192,6 +199,13 @@ impl Genesis {
         }
         if p.slash_percent > 100 {
             return Err("params.slash_percent must be at most 100".into());
+        }
+        if !UNBONDING_EPOCHS_RANGE.contains(&p.unbonding_epochs) {
+            return Err(format!(
+                "params.unbonding_epochs must be between {} and {}",
+                UNBONDING_EPOCHS_RANGE.start(),
+                UNBONDING_EPOCHS_RANGE.end()
+            ));
         }
         if self.validators.is_empty() {
             return Err("genesis needs at least one validator".into());
@@ -273,14 +287,12 @@ impl Genesis {
 
         let genesis_pool = state.system_contracts["GenesisPool"];
         let mut validator_set = ValidatorSet::new(self.params.min_stake);
-        let mut locked_stake = BTreeMap::new();
         for validator in &self.validators {
             let public_key = validator_key(validator)?;
             let address = crypto::address_from_public_key(&public_key);
             validator_set
                 .register(address, public_key.clone(), validator.stake, 0)
                 .map_err(|e| format!("genesis validator: {e}"))?;
-            locked_stake.insert(address, validator.stake);
 
             let mut account = state.get_account(&address);
             account.balance = validator
@@ -324,7 +336,6 @@ impl Genesis {
                 transactions,
             ),
             validator_set,
-            locked_stake,
         })
     }
 }
@@ -403,6 +414,10 @@ mod tests {
             ("min_stake", Box::new(|g| g.params.min_stake = 0)),
             ("epoch_rounds", Box::new(|g| g.params.epoch_rounds = 1)),
             ("slash_percent", Box::new(|g| g.params.slash_percent = 101)),
+            (
+                "unbonding_epochs",
+                Box::new(|g| g.params.unbonding_epochs = 1),
+            ),
             ("validator", Box::new(|g| g.validators.clear())),
             (
                 "system_contracts",

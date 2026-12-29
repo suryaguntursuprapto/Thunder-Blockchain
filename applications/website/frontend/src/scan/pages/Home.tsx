@@ -1,6 +1,6 @@
 import { Link, Navigate, useSearchParams } from 'react-router-dom'
 import { Activity, Box, Clock, Hourglass, Layers, ShieldCheck, Zap } from 'lucide-react'
-import { compactTHDR, count, errorText, paths, span, timeAgo } from '../format'
+import { compactTHDR, count, errorText, isSystemKind, paths, span, timeAgo } from '../format'
 import { useApi, useNow } from '../hooks'
 import Search from '../Search'
 import { useStats } from '../stats'
@@ -26,7 +26,7 @@ export default function Home() {
   const activity = measure(blocks)
   const newest = blocks[0]
   const pending = mempool.data ?? []
-  const txs = (latest.data?.transactions ?? []).filter(t => t.kind !== 'SystemReward').slice(0, 8)
+  const txs = (latest.data?.transactions ?? []).filter(t => !isSystemKind(t.kind)).slice(0, 8)
 
   return (
     <>
@@ -98,6 +98,6 @@ function measure(blocks: BlockPage['blocks']) {
   if (n < 2) return none
   const span = counted[0].timestamp - counted[n - 1].timestamp
   if (span <= 0) return none
-  const userTxs = counted.slice(0, -1).reduce((sum, b) => sum + b.transactions.filter(t => t.kind !== 'SystemReward').length, 0)
+  const userTxs = counted.slice(0, -1).reduce((sum, b) => sum + b.transactions.filter(t => !isSystemKind(t.kind)).length, 0)
   return { blocks: n, tps: userTxs / span, blockTime: span / (n - 1), userTxs }
 }

@@ -66,7 +66,7 @@ func (f *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "thunder_getValidators":
 		result = `{"validators":[{"stake":"9007199254740993"},{"stake":"1"}],"epoch":2,"slashed":["0xaa"]}`
 	case "thunder_getSystemInfo":
-		result = `{"chain_id":4242,"params":{"min_stake":"1000000000000","epoch_rounds":10,"block_subsidy":"10000000","slash_percent":10},"system_contracts":{"Good":"0x` + strings.Repeat("AB", 32) + `","Bad":"0x` + strings.Repeat("cd", 32) + `"}}`
+		result = `{"chain_id":4242,"params":{"min_stake":"1000000000000","epoch_rounds":10,"block_subsidy":"10000000","slash_percent":10,"unbonding_epochs":2},"system_contracts":{"Good":"0x` + strings.Repeat("AB", 32) + `","Bad":"0x` + strings.Repeat("cd", 32) + `"}}`
 	case "thunder_verifyContract":
 		// The code at 0xcdcd… comes from no source the tests have.
 		matches := req.Params["source"] == f.goodSource && req.Params["address"] != "0x"+strings.Repeat("cd", 32)
@@ -239,7 +239,8 @@ func TestStatsAreComputedNotMadeUp(t *testing.T) {
 	params, _ := stats["params"].(map[string]any)
 	if stats["chainId"] != 4242.0 || stats["networkId"] != "0x"+strings.Repeat("5b", 32) ||
 		params["minStake"] != "1000000000000" || params["epochRounds"] != 10.0 ||
-		params["blockSubsidy"] != "10000000" || params["slashPercent"] != 10.0 {
+		params["blockSubsidy"] != "10000000" || params["slashPercent"] != 10.0 ||
+		params["unbondingEpochs"] != 2.0 {
 		t.Errorf("network and its rules = %v", stats)
 	}
 }

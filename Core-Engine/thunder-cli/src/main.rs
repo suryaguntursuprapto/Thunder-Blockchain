@@ -5,6 +5,8 @@
 //  sending transactions, and deploying smart contracts.
 // ---------------------------------------------------------------------------
 
+mod keystore;
+
 use clap::{Parser, Subcommand};
 
 use std::collections::BTreeMap;
@@ -80,6 +82,14 @@ struct RpcArgs {
     /// Gas price in nano-THDR per gas. Default: what the node suggests.
     #[arg(long, global = true)]
     gas_price: Option<u64>,
+    /// Sign with the key in this keystore (see `node keystore`) instead of
+    /// typing a secret.
+    #[arg(long, global = true)]
+    keystore: Option<String>,
+    /// File holding the keystore password. Else THUNDER_KEYSTORE_PASSWORD,
+    /// else it is asked for.
+    #[arg(long, global = true)]
+    password_file: Option<String>,
 }
 
 // ── Node Subcommands ───────────────────────────────────────────────────────
@@ -115,9 +125,17 @@ enum NodeCommands {
         /// are visible to other users via `ps` and shell history.
         #[arg(short, long)]
         secret: Option<String>,
-        /// Path to a file containing the node secret (hex or seed phrase).
+        /// Path to a file containing the node secret (hex or seed phrase),
+        /// unencrypted. Prefer --keystore.
         #[arg(long)]
         secret_file: Option<String>,
+        /// Password-protected key file (see `node keystore`).
+        #[arg(long)]
+        keystore: Option<String>,
+        /// File holding the keystore password. Else THUNDER_KEYSTORE_PASSWORD,
+        /// else it is asked for.
+        #[arg(long)]
+        password_file: Option<String>,
         #[arg(long, default_value_t = 8080)]
         rpc_port: u16,
         /// Interface the JSON-RPC server binds to. Use 0.0.0.0 only behind a
@@ -141,6 +159,20 @@ enum NodeCommands {
         /// By default no web page can; browser extensions are not affected.
         #[arg(long = "rpc-cors-origin")]
         rpc_cors_origins: Vec<String>,
+    },
+    /// Create a password-protected keystore: for a new key, or for the
+    /// secret in --secret-file.
+    Keystore {
+        /// Where to write it. An existing file is never replaced.
+        #[arg(long)]
+        out: String,
+        /// Encrypt this existing secret (hex or seed phrase) instead of a new key.
+        #[arg(long)]
+        secret_file: Option<String>,
+        /// File holding the new password. Else THUNDER_KEYSTORE_PASSWORD,
+        /// else it is asked for twice.
+        #[arg(long)]
+        password_file: Option<String>,
     },
     /// Create a genesis file. Every node of the network must use the same one.
     Genesis {
@@ -176,6 +208,9 @@ enum NodeCommands {
         /// Percent of its stake a validator loses for signing conflicting events.
         #[arg(long, default_value_t = DEFAULT_SLASH_PERCENT)]
         slash_percent: u64,
+        /// Epochs unstaked coins stay slashable before they are paid out.
+        #[arg(long, default_value_t = thunder_network::genesis::DEFAULT_UNBONDING_EPOCHS)]
+        unbonding_epochs: u64,
         #[arg(long, default_value = "genesis.json")]
         out: String,
         /// Start time of the network, in Unix seconds. Default: now. It is
@@ -312,7 +347,15 @@ enum ContractCommands {
 /// Resolve the node secret from (in order) --secret, --secret-file, or the
 /// THUNDER_NODE_SECRET environment variable. There is deliberately no default
 /// key: a well-known default would hand the genesis funds to anyone.
-fn load_node_secret(secret: Option<String>, secret_file: Option<String>) -> Result<String, String> {
+fn load_node_secret(
+    secret: Option<String>,
+    secret_file: Option<String>,
+    keystore: Option<String>,
+    password_file: Option<String>,
+) -> Result<String, String> {
+    if let Some(path) = keystore {
+        return keystore::open(&path, password_file.as_deref());
+    }
     if let Some(sec) = secret {
         eprintln!("  ⚠ --secret exposes the key in process listings and shell history; prefer --secret-file.");
         return Ok(sec.trim().to_string());
@@ -330,6 +373,11 @@ fn load_node_secret(secret: Option<String>, secret_file: Option<String>) -> Resu
                 }
             }
         }
+        eprintln!("  ⚠ {} holds the key unencrypted. Encrypt it with:", path);
+        eprintln!(
+            "      thunder-cli node keystore --secret-file {} --out <keystore>",
+            path
+        );
         return std::fs::read_to_string(&path)
             .map(|s| s.trim().to_string())
             .map_err(|e| format!("Cannot read secret file {}: {}", path, e));
@@ -579,11 +627,58 @@ fn read_line(prompt: &str) -> String {
     input.trim().to_string()
 }
 
-fn prompt_for_keypair() -> Result<KeyPair, String> {
+fn prompt_for_keypair(args: &RpcArgs) -> Result<KeyPair, String> {
+    if let Some(path) = &args.keystore {
+        return parse_secret(&keystore::open(path, args.password_file.as_deref())?);
+    }
     println!("  To authenticate, please provide your Wallet Secret Key.");
     parse_secret(&read_line(
         "  [🔑] Enter Wallet Seed Phrase (or Hex Secret Key): ",
     ))
+}
+
+/// `node keystore`: encrypt a new or existing key with a password.
+fn create_keystore(
+    out: &str,
+    secret_file: Option<String>,
+    password_file: Option<String>,
+) -> Result<(), String> {
+    let secret = match &secret_file {
+        Some(path) => std::fs::read_to_string(path)
+            .map(|s| s.trim().to_string())
+            .map_err(|e| format!("Cannot read secret file {}: {}", path, e))?,
+        None => SerializableKeyPair::from(&KeyPair::generate()).secret_key,
+    };
+    let key_pair = parse_secret(&secret)?;
+    let password =
+        keystore::read_password(password_file.as_deref(), "  [🔑] New keystore password: ")?;
+    if password.chars().count() < keystore::MIN_PASSWORD_LEN {
+        return Err(format!(
+            "The password must have at least {} characters.",
+            keystore::MIN_PASSWORD_LEN
+        ));
+    }
+    if password_file.is_none() && std::env::var("THUNDER_KEYSTORE_PASSWORD").is_err() {
+        let again = keystore::read_password(None, "  [🔑] Repeat the password: ")?;
+        if again != password {
+            return Err("The passwords differ. Nothing was written.".into());
+        }
+    }
+    let address = address_to_hex(&key_pair.address());
+    let ks = keystore::Keystore::encrypt(&secret, &address, &password, keystore::LOG_N)?;
+    keystore::write_new(out, &ks)?;
+    println!("✅ Wrote {} (readable by you only).", out);
+    println!("  Address    : {}", address);
+    println!("  Public Key : {}", hex::encode(key_pair.public_key()));
+    if let Some(path) = secret_file {
+        println!(
+            "  The key is still unencrypted in {}: delete it once the keystore works.",
+            path
+        );
+    } else {
+        println!("  ⚠ Without the password the key cannot be recovered. Keep both safe.");
+    }
+    Ok(())
 }
 
 /// The genesis of a node started without --genesis: its own private network,
@@ -640,6 +735,8 @@ fn main() {
                 bootnode,
                 genesis,
                 genesis_hash,
+                keystore,
+                password_file,
                 max_peers,
                 secret,
                 secret_file,
@@ -695,13 +792,15 @@ fn main() {
                     std::process::exit(1);
                 }
 
-                let secret = match load_node_secret(secret, secret_file) {
+                let secret = match load_node_secret(secret, secret_file, keystore, password_file) {
                     Ok(s) => s,
                     Err(e) => {
                         eprintln!("  ❌ {}", e);
-                        eprintln!("     Provide a node key with --secret-file <path> or the");
-                        eprintln!("     THUNDER_NODE_SECRET environment variable.");
-                        eprintln!("     Create one with: thunder-cli wallet create");
+                        eprintln!(
+                            "     Provide a node key with --keystore <path> (or --secret-file,"
+                        );
+                        eprintln!("     or the THUNDER_NODE_SECRET environment variable).");
+                        eprintln!("     Create one with: thunder-cli node keystore --out <path>");
                         std::process::exit(1);
                     }
                 };
@@ -844,6 +943,11 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+            NodeCommands::Keystore {
+                out,
+                secret_file,
+                password_file,
+            } => exit_on_error(create_keystore(&out, secret_file, password_file)),
             NodeCommands::Genesis {
                 chain_id,
                 validators,
@@ -854,6 +958,7 @@ fn main() {
                 epoch_rounds,
                 block_subsidy,
                 slash_percent,
+                unbonding_epochs,
                 out,
                 timestamp,
             } => {
@@ -873,6 +978,7 @@ fn main() {
                 genesis.params.epoch_rounds = epoch_rounds;
                 genesis.params.block_subsidy = block_subsidy;
                 genesis.params.slash_percent = slash_percent;
+                genesis.params.unbonding_epochs = unbonding_epochs;
                 let network_id = match genesis.network_id() {
                     Ok(id) => id,
                     Err(e) => {
@@ -1177,7 +1283,7 @@ fn run_wallet(args: &RpcArgs, action: WalletCommands) -> Result<(), String> {
 fn login(args: &RpcArgs) -> Result<(), String> {
     println!("⚡ Thunder Interactive Wallet ⚡");
     println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-    let key_pair = prompt_for_keypair()?;
+    let key_pair = prompt_for_keypair(args)?;
     let me = address_to_hex(&key_pair.address());
     let signer = Signer::connect(args)?;
     let min_stake = signer
@@ -1301,7 +1407,7 @@ fn run_tx(args: &RpcArgs, action: TxCommands) -> Result<(), String> {
         _ => None,
     };
     let signer = Signer::connect(args)?;
-    let key_pair = prompt_for_keypair()?;
+    let key_pair = prompt_for_keypair(args)?;
     let from = key_pair.address();
     println!(
         "  ↳ Signing as {} for chain {} at {} nano-THDR/gas",

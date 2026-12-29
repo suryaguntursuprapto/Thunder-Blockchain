@@ -289,3 +289,4 @@
 .ts-soon p { color: var(--ts-muted); margin: 10px 0 24px; }
 
 @media (prefers-reduced-motion: reduce) { .ts *, .ts *::before, .ts *::after { animation: none !important; transition: none !important; } }
+.ts-unbonding-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; align-items: baseline; }

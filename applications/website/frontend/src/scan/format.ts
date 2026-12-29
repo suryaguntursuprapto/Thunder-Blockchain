@@ -66,8 +66,11 @@ const KIND_LABEL: Record<string, string> = {
   Stake: 'Stake',
   Unstake: 'Unstake',
   SystemReward: 'Block reward',
+  StakeRelease: 'Stake released',
 }
 export const kindLabel = (kind: string) => KIND_LABEL[kind] ?? kind
+/** Made by the chain itself (rewards, unbonded stake paid out), not by a user. */
+export const isSystemKind = (kind: string) => kind === 'SystemReward' || kind === 'StakeRelease'
 
 export function errorText(err: unknown, notFound = 'Not found.'): string {
   if (err instanceof ApiError) {

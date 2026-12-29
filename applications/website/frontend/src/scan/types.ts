@@ -2,7 +2,7 @@
 // so they stay exact past 2^53.
 
 export type TxStatus = 'success' | 'failed' | 'pending' | 'unknown'
-export type TxKind = 'Transfer' | 'ContractCall' | 'ContractDeploy' | 'Stake' | 'Unstake' | 'SystemReward'
+export type TxKind = 'Transfer' | 'ContractCall' | 'ContractDeploy' | 'Stake' | 'Unstake' | 'SystemReward' | 'StakeRelease'
 
 export interface Tx {
   hash: string
@@ -58,6 +58,8 @@ export interface ChainParams {
   epochRounds: number
   blockSubsidy: string
   slashPercent: number
+  /** Epochs unstaked coins stay slashable before they are paid out. */
+  unbondingEpochs: number
 }
 
 export interface Stats {
@@ -87,6 +89,8 @@ export interface Validators {
   epoch: number
   validators: Validator[]
   slashed: string[]
+  /** Unstaked coins waiting to be paid out; still slashable until then. */
+  unbonding: { address: string; amount: string; release_epoch: number }[]
 }
 
 export interface Account {

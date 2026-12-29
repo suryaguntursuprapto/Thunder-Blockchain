@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom'
-import { Network as NetworkIcon, ShieldAlert, ShieldCheck, Zap } from 'lucide-react'
+import { Hourglass, Network as NetworkIcon, ShieldAlert, ShieldCheck, Zap } from 'lucide-react'
 import { API_BASE, formatTHDR, toNano } from '../../lib/api'
 import { count, errorText, NETWORK_BASE } from '../format'
 import { useApi } from '../hooks'
@@ -47,6 +47,18 @@ export function Validators() {
               })}
       </Card>
 
+      {(res.data?.unbonding?.length ?? 0) > 0 && (
+        <Card title={`Unbonding · ${res.data!.unbonding.length}`} icon={<Hourglass size={16} />}>
+          <p className="ts-note">Unstaked coins wait here before they are paid out, and can still be slashed until then.</p>
+          {res.data!.unbonding.map((u, i) => (
+            <div key={`${u.address}-${i}`} className="ts-slashed-row ts-unbonding-row">
+              <AddressLink address={u.address} />
+              <span><b>{formatTHDR(u.amount, 2)}</b> THDR <span className="ts-faint">· paid out at the end of epoch {count(u.release_epoch)}</span></span>
+            </div>
+          ))}
+        </Card>
+      )}
+
       <NetworkRules />
 
       {(res.data?.slashed.length ?? 0) > 0 && (
@@ -75,6 +87,7 @@ function NetworkRules() {
         <Row label="Epoch">{count(p.epochRounds)} rounds · a new stake votes from the next epoch</Row>
         <Row label="Block subsidy">{formatTHDR(p.blockSubsidy)} THDR · half to a validator picked by stake, half burned with half the fees</Row>
         <Row label="Slashing">{p.slashPercent}% of the stake for signing conflicting events, and out for good</Row>
+        <Row label="Unstaking">Paid out at the end of the {p.unbondingEpochs === 2 ? 'second' : `${count(p.unbondingEpochs)}th`} epoch after the unstake; slashable until then</Row>
       </dl>
       <p className="ts-note ts-block">
         To validate: run a node with this network's genesis file, then stake at least {formatTHDR(p.minStake)} THDR

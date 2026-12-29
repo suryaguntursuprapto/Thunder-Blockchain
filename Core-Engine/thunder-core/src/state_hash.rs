@@ -56,8 +56,9 @@ impl StateHash {
             return None;
         }
         let mut lanes = [0; LANES];
-        for (lane, chunk) in lanes.iter_mut().zip(bytes.chunks_exact(2)) {
-            *lane = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let (pairs, _) = bytes.as_chunks::<2>();
+        for (lane, pair) in lanes.iter_mut().zip(pairs) {
+            *lane = u16::from_le_bytes(*pair);
         }
         Some(Self(lanes))
     }

@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { AlertTriangle, ArrowRight, CheckCircle2, ChevronLeft, ChevronRight, Clock, FileCode2, Info, Wallet } from 'lucide-react'
 import { ApiError, api, formatTHDR, isHex32 } from '../../lib/api'
-import { count, errorText, fullDate, kindLabel, paths, short, when } from '../format'
+import { count, errorText, fullDate, isSystemKind, kindLabel, paths, short, when } from '../format'
 import { useApi } from '../hooks'
 import { useStats } from '../stats'
 import type { Account, Block, Tx } from '../types'
@@ -67,7 +67,7 @@ export function TxPage() {
               <Row label="Value"><Amount nano={t.value} decimals={9} /></Row>
               {t.fee !== null ? (
                 <Row label="Fee"><span><Amount nano={t.fee} decimals={9} /><span className="ts-faint"> · {count(t.gas_used)} of {count(t.gas_limit)} gas</span></span></Row>
-              ) : t.kind !== 'SystemReward' && (
+              ) : !isSystemKind(t.kind) && (
                 <Row label="Fee, at most" hint="Gas limit × gas price: the fee actually paid is not known yet">
                   <span><Amount nano={(BigInt(t.gas_limit) * BigInt(t.gas_price)).toString()} decimals={9} /><span className="ts-faint"> · gas limit × gas price</span></span>
                 </Row>

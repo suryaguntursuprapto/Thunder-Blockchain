@@ -83,7 +83,7 @@ fn tx_json(
 ) -> serde_json::Value {
     let status = match (block, outcome) {
         (None, _) => "pending",
-        (Some(_), _) if tx.kind == TransactionKind::SystemReward => "success",
+        (Some(_), _) if tx.kind.is_system() => "success",
         (Some(_), Some(o)) if o.success => "success",
         (Some(_), Some(_)) => "failed",
         (Some(_), None) => "unknown",
@@ -324,6 +324,7 @@ impl RpcHandler {
                             "epoch_rounds": p.epoch_rounds,
                             "block_subsidy": p.block_subsidy.to_string(),
                             "slash_percent": p.slash_percent,
+                            "unbonding_epochs": p.unbonding_epochs,
                         },
                         "system_contracts": contracts_json,
                     }),
@@ -680,7 +681,7 @@ impl RpcHandler {
                     .iter()
                     .map(|tx| {
                         let outcome = node.transaction_outcome(&tx.hash());
-                        if tx.kind != TransactionKind::SystemReward {
+                        if !tx.kind.is_system() {
                             gas_used = match (&outcome, gas_used) {
                                 (Some(o), Some(sum)) => Some(sum + o.gas_used),
                                 _ => None,
@@ -795,12 +796,25 @@ impl RpcHandler {
                     .iter()
                     .map(thunder_core::crypto::address_to_hex)
                     .collect();
+                // Unstaked coins still slashable, and when each is paid out.
+                let unbonding: Vec<serde_json::Value> = node
+                    .unbonding
+                    .iter()
+                    .map(|u| {
+                        serde_json::json!({
+                            "address": thunder_core::crypto::address_to_hex(&u.address),
+                            "amount": u.amount().to_string(),
+                            "release_epoch": u.release_epoch,
+                        })
+                    })
+                    .collect();
                 JsonRpcResponse::success(
                     request.id,
                     serde_json::json!({
                         "validators": vals,
                         "epoch": node.consensus.epoch,
                         "slashed": slashed,
+                        "unbonding": unbonding,
                     }),
                 )
             }
@@ -947,10 +961,12 @@ use axum::{
     extract::{DefaultBodyLimit, State},
     http::{header, HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
+use futures_util::FutureExt;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tower_http::{cors::CorsLayer, timeout::TimeoutLayer};
 
@@ -965,6 +981,15 @@ const MAX_CONCURRENT_REQUESTS: usize = 256;
 struct ServerState {
     ctx: Arc<RwLock<RpcContext>>,
     slots: Arc<tokio::sync::Semaphore>,
+    counters: Arc<Counters>,
+}
+
+/// Request counts for /metrics.
+#[derive(Default)]
+struct Counters {
+    requests: AtomicU64,
+    /// Requests that hit a bug or a node stopped by one.
+    internal_errors: AtomicU64,
 }
 
 /// One JSON-RPC call: the body is parsed here, so a malformed request gets a
@@ -1000,7 +1025,166 @@ async fn rpc_endpoint(
     let Ok(_slot) = state.slots.acquire().await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    Json(RpcHandler::handle(&request, state.ctx).await).into_response()
+    state.counters.requests.fetch_add(1, Ordering::Relaxed);
+    // A panic here (a bug, or node state left unusable by an earlier panic)
+    // becomes an error the caller can read, not a dropped connection.
+    let id = request.id;
+    match std::panic::AssertUnwindSafe(RpcHandler::handle(&request, state.ctx))
+        .catch_unwind()
+        .await
+    {
+        Ok(response) => Json(response).into_response(),
+        Err(_) => {
+            state
+                .counters
+                .internal_errors
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::error!("JSON-RPC {} failed with an internal error", request.method);
+            let res = JsonRpcResponse::error(
+                id,
+                -32603,
+                "internal error: the node cannot answer; check its log",
+            );
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(res)).into_response()
+        }
+    }
+}
+
+/// What a load balancer or monitor needs: 200 while the node works, 503 once
+/// its state is unusable (a panic left a lock poisoned).
+async fn health_endpoint(State(state): State<ServerState>) -> Response {
+    let ctx = state.ctx.read().await;
+    let snapshot = node_snapshot(&ctx);
+    match snapshot {
+        Some(s) => Json(serde_json::json!({
+            "ok": true,
+            "height": s.height,
+            "epoch": s.epoch,
+            "round": s.round,
+            "peers": s.peers,
+            "is_validator": s.is_validator,
+            "last_block_time": s.last_block_time,
+        }))
+        .into_response(),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "ok": false, "error": "node state is unusable after an internal error" })),
+        )
+            .into_response(),
+    }
+}
+
+/// The node's numbers in the Prometheus text format.
+async fn metrics_endpoint(State(state): State<ServerState>) -> Response {
+    let ctx = state.ctx.read().await;
+    let mut out = String::new();
+    let mut metric = |name: &str, kind: &str, help: &str, value: u64| {
+        out.push_str(&format!(
+            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"
+        ));
+    };
+    let up = node_snapshot(&ctx);
+    metric(
+        "thunder_up",
+        "gauge",
+        "1 while the node state is usable.",
+        up.is_some() as u64,
+    );
+    if let Some(s) = up {
+        metric(
+            "thunder_block_height",
+            "gauge",
+            "Height of the newest final block.",
+            s.height,
+        );
+        metric(
+            "thunder_last_block_timestamp_seconds",
+            "gauge",
+            "Unix time of the newest final block.",
+            s.last_block_time,
+        );
+        metric("thunder_epoch", "gauge", "Current epoch.", s.epoch);
+        metric(
+            "thunder_round",
+            "gauge",
+            "Last decided round of the epoch.",
+            s.round,
+        );
+        metric("thunder_peers", "gauge", "Connected peers.", s.peers);
+        metric(
+            "thunder_mempool_transactions",
+            "gauge",
+            "Transactions waiting for a block.",
+            s.mempool,
+        );
+        metric(
+            "thunder_committee_size",
+            "gauge",
+            "Validators voting this epoch.",
+            s.committee,
+        );
+        metric(
+            "thunder_is_validator",
+            "gauge",
+            "1 if this node votes this epoch.",
+            s.is_validator as u64,
+        );
+        metric(
+            "thunder_unbonding_entries",
+            "gauge",
+            "Unstakes waiting to be paid out.",
+            s.unbonding,
+        );
+        metric(
+            "thunder_slashed_validators",
+            "gauge",
+            "Validators punished for equivocation.",
+            s.slashed,
+        );
+    }
+    metric(
+        "thunder_rpc_requests_total",
+        "counter",
+        "JSON-RPC requests handled.",
+        state.counters.requests.load(Ordering::Relaxed),
+    );
+    metric(
+        "thunder_rpc_internal_errors_total",
+        "counter",
+        "JSON-RPC requests that failed with an internal error.",
+        state.counters.internal_errors.load(Ordering::Relaxed),
+    );
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], out).into_response()
+}
+
+struct NodeSnapshot {
+    height: u64,
+    last_block_time: u64,
+    epoch: u64,
+    round: u64,
+    peers: u64,
+    mempool: u64,
+    committee: u64,
+    is_validator: bool,
+    unbonding: u64,
+    slashed: u64,
+}
+
+/// The numbers health and metrics report; `None` if the node lock is poisoned.
+fn node_snapshot(ctx: &RpcContext) -> Option<NodeSnapshot> {
+    let node = ctx.node.read().ok()?;
+    Some(NodeSnapshot {
+        height: node.height(),
+        last_block_time: node.latest_block().header.timestamp,
+        epoch: node.consensus.epoch,
+        round: node.consensus.last_decided_round(),
+        peers: ctx.peer_count.load(Ordering::Relaxed) as u64,
+        mempool: node.mempool.len() as u64,
+        committee: node.consensus.committee().count() as u64,
+        is_validator: node.is_validator(),
+        unbonding: node.unbonding.len() as u64,
+        slashed: node.tombstoned.len() as u64,
+    })
 }
 
 /// CORS rules for the allowed origins; `None` sends no CORS headers at all,
@@ -1038,9 +1222,12 @@ fn cors_layer(origins: &[String]) -> std::io::Result<Option<CorsLayer>> {
 fn router(context: Arc<RwLock<RpcContext>>, cors: Option<CorsLayer>) -> Router {
     let router = Router::new()
         .route("/", post(rpc_endpoint))
+        .route("/health", get(health_endpoint))
+        .route("/metrics", get(metrics_endpoint))
         .with_state(ServerState {
             ctx: context,
             slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            counters: Arc::default(),
         })
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(TimeoutLayer::with_status_code(
@@ -1448,6 +1635,57 @@ mod tests {
         // The server still answers after all of the above.
         let (status, _) = http(addr, post("application/json", call)).await;
         assert_eq!(status, 200);
+    }
+
+    fn get_request(path: &str) -> String {
+        format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_health_and_metrics_tell_when_the_node_breaks() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ctx = get_ctx().await;
+        let node = ctx.read().await.node.clone();
+        tokio::spawn(async move { axum::serve(listener, router(ctx, None)).await });
+
+        let (status, body) = http(addr, get_request("/health")).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"ok\":true"), "{body}");
+        let (status, body) = http(addr, get_request("/metrics")).await;
+        assert_eq!(status, 200);
+        for line in [
+            "thunder_up 1",
+            "thunder_block_height 0",
+            "# TYPE thunder_rpc_requests_total counter",
+        ] {
+            assert!(body.contains(line), "{line} missing in\n{body}");
+        }
+
+        // A panic while the node is locked leaves its state unusable.
+        let poisoner = node.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.write().unwrap();
+            panic!("simulated bug");
+        })
+        .join();
+        assert!(node.is_poisoned());
+
+        let call = r#"{"jsonrpc":"2.0","method":"thunder_blockNumber","params":{},"id":3}"#;
+        let (status, body) = http(addr, post("application/json", call)).await;
+        assert_eq!(status, 500, "{body}");
+        let res: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (res["id"].as_u64(), res["error"]["code"].as_i64()),
+            (Some(3), Some(-32603))
+        );
+        let (status, _) = http(addr, get_request("/health")).await;
+        assert_eq!(status, 503);
+        let (_, body) = http(addr, get_request("/metrics")).await;
+        assert!(
+            body.contains("thunder_up 0") && body.contains("thunder_rpc_internal_errors_total 1"),
+            "{body}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

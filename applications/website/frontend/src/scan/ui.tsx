@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
-import { AlertTriangle, ArrowDownLeft, ArrowRight, ArrowUpRight, Box, Check, CheckCircle2, ChevronLeft, ChevronRight, Clock, Copy, FileCode2, Gift, HelpCircle, Layers, Repeat, SearchX, XCircle } from 'lucide-react'
+import { AlertTriangle, ArrowDownLeft, ArrowRight, ArrowUpRight, Box, Check, CheckCircle2, ChevronLeft, ChevronRight, Clock, Copy, FileCode2, Gift, HelpCircle, Layers, LockOpen, Repeat, SearchX, XCircle } from 'lucide-react'
 import { formatTHDR } from '../lib/api'
 import { avatarGradient, count, kindLabel, paths, short, when } from './format'
 import type { Block, Tx, TxStatus } from './types'
@@ -86,6 +86,7 @@ const KIND_ICON: Record<string, ReactNode> = {
   Stake: <Repeat size={12} />,
   Unstake: <Repeat size={12} />,
   SystemReward: <Gift size={12} />,
+  StakeRelease: <LockOpen size={12} />,
 }
 
 export function KindBadge({ kind }: { kind: string }) {

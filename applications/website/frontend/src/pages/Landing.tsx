@@ -2,6 +2,11 @@ import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { motion } from 'framer-motion'
 import { Code, KeySquare, Rocket, GitMerge } from 'lucide-react'
+
+/** What the Thunder wallet extension puts on the page. */
+type WindowWithThunder = Window & {
+  thunder?: { request(args: { method: string; params?: unknown }): Promise<unknown> }
+}
 import '../App.css'
 
 /* ── Hooks ─────────────────────────────────────────────────────── */
@@ -61,10 +66,11 @@ function Navbar() {
   }, [])
 
   const connectWallet = async () => {
-    if (typeof (window as any).thunder !== 'undefined') {
+    const provider = (window as WindowWithThunder).thunder
+    if (provider) {
       setIsConnecting(true)
       try {
-        const accounts = await (window as any).thunder.request({ method: 'thunder_accounts' })
+        const accounts = await provider.request({ method: 'thunder_accounts' }) as string[] | undefined
         if (accounts && accounts.length > 0) {
           setWalletAddress(accounts[0])
         }

@@ -58,6 +58,23 @@ pub struct TxOutcome {
     pub error: Option<String>,
 }
 
+/// Unstaked coins waiting to be paid out. Until then they can be slashed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unbonding {
+    pub address: Address,
+    /// Nano-THDR held for it by GenesisPool and by StakingPool.
+    pub genesis: u64,
+    pub pool: u64,
+    /// Paid out in the last block of this epoch.
+    pub release_epoch: u64,
+}
+
+impl Unbonding {
+    pub fn amount(&self) -> u64 {
+        self.genesis.saturating_add(self.pool)
+    }
+}
+
 /// Configuration for a node.
 pub struct NodeConfig {
     pub data_dir: String,
@@ -68,7 +85,7 @@ pub struct NodeConfig {
 #[derive(Serialize, Deserialize)]
 struct NodeMeta {
     validator_set: ValidatorSet,
-    locked_stake: BTreeMap<Address, u64>,
+    unbonding: Vec<Unbonding>,
     epoch: u64,
     committee: ValidatorSet,
     previous_committee: Option<ValidatorSet>,
@@ -113,9 +130,8 @@ pub struct Node {
     /// All stakers as of the latest block. The next epoch's committee is taken
     /// from it; the current committee is `consensus.committee()`.
     pub validator_set: ValidatorSet,
-    /// Stake that can never be withdrawn (the genesis validators' stake,
-    /// held on-chain in GenesisPool, which has no withdraw function).
-    pub locked_stake: BTreeMap<Address, u64>,
+    /// Unstaked coins not paid out yet, oldest first.
+    pub unbonding: Vec<Unbonding>,
     /// Last round of the current epoch whose block is already in the chain.
     executed_round: u64,
     /// Number of events of this epoch in the database.
@@ -203,7 +219,7 @@ impl Node {
             new_transactions: Vec::new(),
             consensus,
             validator_set: meta.validator_set,
-            locked_stake: meta.locked_stake,
+            unbonding: meta.unbonding,
             executed_round: meta.executed_round,
             stored_events,
             event_index,
@@ -261,7 +277,7 @@ impl Node {
         let meta = NodeMeta {
             committee: built.validator_set.committee(MAX_COMMITTEE),
             validator_set: built.validator_set,
-            locked_stake: built.locked_stake,
+            unbonding: Vec::new(),
             epoch: 0,
             previous_committee: None,
             executed_round: 0,
@@ -367,8 +383,11 @@ impl Node {
     pub fn add_transaction(&mut self, tx: Transaction) -> Result<(), String> {
         // SystemReward transactions are created by the block producer only and
         // must never enter through the mempool.
-        if tx.kind == TransactionKind::SystemReward {
-            return Err("SystemReward transactions cannot be submitted".to_string());
+        if tx.kind.is_system() {
+            return Err(format!("{:?} transactions cannot be submitted", tx.kind));
+        }
+        if tx.kind == TransactionKind::Unstake && self.is_last_validator(&tx.from) {
+            return Err("the last validator cannot unstake: the chain would stop".to_string());
         }
 
         if tx.chain_id != self.chain_id {
@@ -466,10 +485,35 @@ impl Node {
     /// Whether this validator should create an event now: there are
     /// transactions that are not final yet, its own or somebody else's.
     pub fn needs_event(&self) -> bool {
-        self.is_validator()
-            && (!self.mempool.is_empty()
-                || self.consensus.has_undecided_transactions()
-                || self.unreported_evidence().next().is_some())
+        self.is_validator() && (self.has_work_to_order() || self.waits_for_an_epoch())
+    }
+
+    /// Transactions or proofs that are not in a block yet.
+    pub fn has_work_to_order(&self) -> bool {
+        !self.mempool.is_empty()
+            || self.consensus.has_undecided_transactions()
+            || self.unreported_evidence().next().is_some()
+    }
+
+    /// Something only a new epoch completes: a stake or unstake to apply, or
+    /// coins unbonding. Validators keep the rounds going until it is done, so
+    /// it does not wait for traffic.
+    pub fn waits_for_an_epoch(&self) -> bool {
+        let members = |set: &ValidatorSet| -> Vec<(Address, u64)> {
+            set.active_validators()
+                .into_iter()
+                .take(MAX_COMMITTEE)
+                .map(|v| (v.address, v.stake))
+                .collect()
+        };
+        !self.unbonding.is_empty()
+            || members(&self.validator_set) != members(self.consensus.committee())
+    }
+
+    /// Whether `address` is the only active validator left.
+    fn is_last_validator(&self, address: &Address) -> bool {
+        self.validator_set.get(address).is_some_and(|v| v.is_active)
+            && self.validator_set.active_count() <= 1
     }
 
     /// Create this validator's next event, carrying pending transactions that
@@ -618,10 +662,11 @@ impl Node {
         // and resulting state.
         let validators_before = self.validator_set.clone();
         let tombstoned_before = self.tombstoned.clone();
+        let unbonding_before = self.unbonding.clone();
         let candidates: Vec<Transaction> = block
             .transactions
             .iter()
-            .filter(|tx| tx.kind != TransactionKind::SystemReward)
+            .filter(|tx| !tx.kind.is_system())
             .cloned()
             .collect();
         match self.build_block(header.round, header.timestamp, &candidates, &block.evidence) {
@@ -636,6 +681,7 @@ impl Node {
                 self.state.write().unwrap().discard();
                 self.validator_set = validators_before;
                 self.tombstoned = tombstoned_before;
+                self.unbonding = unbonding_before;
                 Err(BlockError::InvalidExecution)
             }
         }
@@ -769,11 +815,18 @@ impl Node {
             if self.tombstoned.contains(&offender) || !self.consensus.verify_evidence(proof) {
                 continue;
             }
-            let burned = self
-                .state
-                .write()
-                .unwrap()
-                .slash_stake(&offender, self.params.slash_percent);
+            let percent = self.params.slash_percent;
+            let mut state = self.state.write().unwrap();
+            let mut burned = state.slash_stake(&offender, percent);
+            // Unstaking does not escape the punishment.
+            for entry in self.unbonding.iter_mut().filter(|e| e.address == offender) {
+                let cut = |amount: u64| (amount as u128 * percent.min(100) as u128 / 100) as u64;
+                let (genesis_cut, pool_cut) = (cut(entry.genesis), cut(entry.pool));
+                entry.genesis -= state.burn_pool_funds("GenesisPool", genesis_cut);
+                entry.pool -= state.burn_pool_funds("StakingPool", pool_cut);
+                burned += genesis_cut + pool_cut;
+            }
+            drop(state);
             let _ = self.validator_set.unregister(&offender);
             self.tombstoned.insert(offender);
             tracing::warn!(
@@ -795,6 +848,17 @@ impl Node {
             if tx.gas_limit > gas_left || size > bytes_left || tx.data.len() > MAX_TX_DATA_BYTES {
                 continue;
             }
+            // The last validator may not leave: every node leaves it out.
+            if tx.kind == TransactionKind::Unstake && self.is_last_validator(&tx.from) {
+                continue;
+            }
+            let unstaking = (tx.kind == TransactionKind::Unstake).then(|| {
+                let state = self.state.read().unwrap();
+                (
+                    state.pool_stake("GenesisPool", &tx.from),
+                    state.pool_stake("StakingPool", &tx.from),
+                )
+            });
             let result = self.state.write().unwrap().apply_transaction(tx, &ctx);
             match result {
                 Ok(receipt) => {
@@ -802,6 +866,14 @@ impl Node {
                     bytes_left -= size;
                     fees = fees.saturating_add(receipt.fee);
                     if receipt.success {
+                        if let Some((genesis, pool)) = unstaking {
+                            self.unbonding.push(Unbonding {
+                                address: tx.from,
+                                genesis,
+                                pool,
+                                release_epoch: self.consensus.epoch + self.params.unbonding_epochs,
+                            });
+                        }
                         // The validator set only follows *successful* staking
                         // txs, so an underfunded Stake can never add stake.
                         self.update_validator_set(tx);
@@ -833,6 +905,35 @@ impl Node {
         }
         if transactions.is_empty() && punished.is_empty() && round != self.params.epoch_rounds {
             return None;
+        }
+
+        // The last block of an epoch pays out the stake whose unbonding ended.
+        if round == self.params.epoch_rounds {
+            let epoch = self.consensus.epoch;
+            let (due, waiting): (Vec<Unbonding>, Vec<Unbonding>) =
+                std::mem::take(&mut self.unbonding)
+                    .into_iter()
+                    .partition(|e| e.release_epoch <= epoch);
+            self.unbonding = waiting;
+            let mut paid: BTreeMap<Address, u64> = BTreeMap::new();
+            let mut state = self.state.write().unwrap();
+            for entry in &due {
+                for (pool, amount) in [("GenesisPool", entry.genesis), ("StakingPool", entry.pool)]
+                {
+                    if amount > 0 && state.release_stake(pool, &entry.address, amount).is_ok() {
+                        *paid.entry(entry.address).or_default() += amount;
+                    }
+                }
+            }
+            drop(state);
+            for (address, amount) in paid {
+                transactions.push(Transaction::new_stake_release(
+                    self.chain_id,
+                    height,
+                    address,
+                    amount,
+                ));
+            }
         }
 
         // Half of the fees plus the block subsidy goes to a validator picked
@@ -928,7 +1029,7 @@ impl Node {
     fn encode_meta(&self) -> Vec<u8> {
         encode(&NodeMeta {
             validator_set: self.validator_set.clone(),
-            locked_stake: self.locked_stake.clone(),
+            unbonding: self.unbonding.clone(),
             epoch: self.consensus.epoch,
             committee: self.consensus.committee().clone(),
             previous_committee: self.previous_committee.clone(),
@@ -941,6 +1042,8 @@ impl Node {
     /// Drop transactions that were executed or can no longer be: for each
     /// sender keep the affordable ones with consecutive nonces.
     fn revalidate_mempool(&mut self) {
+        let active = self.validator_set.active_validators();
+        let last_validator = (active.len() == 1).then(|| active[0].address);
         let state = self.state.read().unwrap();
         let mut accounts: HashMap<Address, (u64, u64)> = HashMap::new();
         self.mempool.retain(|tx| {
@@ -948,7 +1051,9 @@ impl Node {
                 let account = state.get_account(&tx.from);
                 (account.nonce, account.balance)
             });
-            let keep = tx.nonce == *nonce && tx.value.saturating_add(tx.max_fee()) <= *balance;
+            let keep = tx.nonce == *nonce
+                && tx.value.saturating_add(tx.max_fee()) <= *balance
+                && !(tx.kind == TransactionKind::Unstake && last_validator == Some(tx.from));
             if keep {
                 *nonce += 1;
             }
@@ -988,16 +1093,9 @@ impl Node {
                 }
             }
             TransactionKind::Unstake => {
-                // Only StakingPool deposits are withdrawn; locked genesis
-                // stake stays and keeps the validator registered.
-                let locked = self.locked_stake.get(&tx.from).copied().unwrap_or(0);
-                if locked == 0 {
-                    let _ = self.validator_set.unregister(&tx.from);
-                } else if let Some(current) = self.validator_set.get(&tx.from).map(|v| v.stake) {
-                    let _ = self
-                        .validator_set
-                        .slash(&tx.from, current.saturating_sub(locked));
-                }
+                // All of it, genesis stake included, is now unbonding: the
+                // sender leaves the committee from the next epoch.
+                let _ = self.validator_set.unregister(&tx.from);
             }
             _ => {}
         }
@@ -1209,17 +1307,17 @@ mod tests {
         node.validator_set.get(&kp.address()).map(|v| v.stake)
     }
 
-    /// Run consensus until nothing is waiting.
+    /// Run consensus until every transaction is in a block.
     fn produce_blocks(node: &mut Node) -> Vec<Block> {
         let mut blocks = Vec::new();
         for _ in 0..20 {
-            if !node.needs_event() {
+            if !node.has_work_to_order() {
                 break;
             }
             node.create_event().unwrap();
             blocks.extend(node.process_consensus());
         }
-        assert!(!node.needs_event());
+        assert!(!node.has_work_to_order());
         blocks
     }
 
@@ -1421,9 +1519,31 @@ mod tests {
 
     // ── Staking ────────────────────────────────────────────────────────
 
+    /// A node whose epochs are short, so tests can run several.
+    fn short_epoch_node() -> Node {
+        let kp = KeyPair::generate();
+        let mut genesis = test_genesis(&[&kp]);
+        genesis.params.epoch_rounds = 10;
+        open(&temp_dir(), &kp, &genesis).unwrap()
+    }
+
+    /// Run consensus until `done`, which must happen within a few epochs.
+    fn run_until(node: &mut Node, done: impl Fn(&Node) -> bool) -> Vec<Block> {
+        let mut blocks = Vec::new();
+        for _ in 0..2_000 {
+            if done(node) {
+                return blocks;
+            }
+            assert!(node.needs_event(), "the node stopped before it was done");
+            node.create_event().unwrap();
+            blocks.extend(node.process_consensus());
+        }
+        panic!("not done after 2,000 events");
+    }
+
     #[test]
-    fn test_stake_and_unstake_round_trip() {
-        let mut node = temp_node();
+    fn test_unstaked_coins_unbond_before_they_are_paid_out() {
+        let mut node = short_epoch_node();
         let start = 10_000_000u64;
         let user = fund(&mut node, start);
         node.add_transaction(stake_tx(&node, &user, 0, 5_000))
@@ -1433,11 +1553,43 @@ mod tests {
 
         node.add_transaction(unstake_tx(&node, &user, 1)).unwrap();
         produce_blocks(&mut node);
+        let unstaked_in = node.consensus.epoch;
         assert_eq!(stake_of(&node, &user), None);
+        let entry = node.unbonding[0].clone();
+        assert_eq!((entry.address, entry.amount()), (user.address(), 5_000));
+        assert_eq!(
+            entry.release_epoch,
+            unstaked_in + node.params.unbonding_epochs
+        );
+        // Not paid yet: the coins wait in the pool, still slashable.
+        let while_unbonding = balance(&node, &user.address());
+        assert!(while_unbonding < start - 5_000);
+        assert!(node.waits_for_an_epoch(), "rounds go on without traffic");
 
-        // Stake came back; the user only paid gas.
-        let left = balance(&node, &user.address());
-        assert!(left > start - 2 * 200_000 && left < start, "balance {left}");
+        let blocks = run_until(&mut node, |n| n.unbonding.is_empty());
+        assert_eq!(node.consensus.epoch, entry.release_epoch + 1);
+        assert_eq!(balance(&node, &user.address()), while_unbonding + 5_000);
+        let release = blocks
+            .iter()
+            .flat_map(|b| &b.transactions)
+            .find(|tx| tx.kind == TransactionKind::StakeRelease)
+            .expect("the payout is recorded");
+        assert_eq!((release.to, release.value), (user.address(), 5_000));
+        // Nothing is left to wait for, so an idle chain rests again.
+        assert!(!node.needs_event());
+    }
+
+    #[test]
+    fn test_a_new_stake_starts_voting_without_traffic() {
+        let mut node = short_epoch_node();
+        let user = fund(&mut node, 10_000_000);
+        node.add_transaction(stake_tx(&node, &user, 0, 5_000))
+            .unwrap();
+        produce_blocks(&mut node);
+        run_until(&mut node, |n| {
+            n.consensus.committee().get(&user.address()).is_some()
+        });
+        assert!(!node.needs_event());
     }
 
     #[test]
@@ -1495,24 +1647,45 @@ mod tests {
     }
 
     #[test]
-    fn test_genesis_stake_cannot_be_withdrawn() {
+    fn test_the_last_validator_cannot_unstake() {
         let mut node = temp_node();
         let me = node.key_pair.clone();
-        let locked = stake_of(&node, &me).unwrap();
         let genesis_pool = node.state.read().unwrap().system_contracts["GenesisPool"];
 
         // A later stake aimed at GenesisPool goes to StakingPool instead.
+        let locked = stake_of(&node, &me).unwrap();
         let mut stake = stake_tx(&node, &me, 0, 5_000);
         stake.to = genesis_pool;
         stake.sign(&me);
         node.add_transaction(stake).unwrap();
         produce_blocks(&mut node);
         assert_eq!(stake_of(&node, &me), Some(locked + 5_000));
-
-        node.add_transaction(unstake_tx(&node, &me, 1)).unwrap();
-        produce_blocks(&mut node);
-        assert_eq!(stake_of(&node, &me), Some(locked));
         assert_eq!(balance(&node, &genesis_pool), locked);
+
+        // Without a validator the chain would stop for good.
+        let error = node.add_transaction(unstake_tx(&node, &me, 1)).unwrap_err();
+        assert!(error.contains("last validator"), "{error}");
+    }
+
+    #[test]
+    fn test_genesis_stake_unbonds_like_any_other() {
+        // Two genesis validators; the first holds almost all the stake, so
+        // its node decides alone.
+        let (me, other) = (KeyPair::generate(), KeyPair::generate());
+        let mut genesis = test_genesis(&[&me, &other]);
+        genesis.params.epoch_rounds = 10;
+        genesis.validators[1].stake = 1_000;
+        genesis.validators[1].balance = 1_000_000;
+        let mut node = open(&temp_dir(), &me, &genesis).unwrap();
+
+        node.add_transaction(unstake_tx(&node, &other, 0)).unwrap();
+        produce_blocks(&mut node);
+        assert_eq!(stake_of(&node, &other), None);
+        assert_eq!(genesis_stake(&node, &other), 0);
+        assert_eq!(node.unbonding[0].genesis, 1_000);
+        let after_fee = balance(&node, &other.address());
+        run_until(&mut node, |n| n.unbonding.is_empty());
+        assert_eq!(balance(&node, &other.address()), after_fee + 1_000);
     }
 
     // ── Blocks ─────────────────────────────────────────────────────────
@@ -1609,6 +1782,67 @@ mod tests {
     }
 
     #[test]
+    fn test_unstaking_does_not_escape_slashing() {
+        let mut net = Network::new(4);
+        let cheater = net.keys[3].clone();
+        for _ in 0..6 {
+            net.step();
+        }
+        let staked = genesis_stake(&net.nodes[0], &cheater);
+        let genesis_pool = net.nodes[0].state.read().unwrap().system_contracts["GenesisPool"];
+        let pool_before = balance(&net.nodes[0], &genesis_pool);
+
+        // The cheater unstakes first, then forks while it still votes.
+        let unstake = unstake_tx(&net.nodes[0], &cheater, 0);
+        net.nodes[0].add_transaction(unstake).unwrap();
+        let mut steps = 0;
+        while net.nodes.iter().any(|n| n.unbonding.is_empty()) {
+            net.step();
+            steps += 1;
+            assert!(steps < 40, "the unstake never ran");
+        }
+        assert!(net.nodes[0]
+            .consensus
+            .committee()
+            .get(&cheater.address())
+            .is_some());
+        let original = net.nodes[0]
+            .consensus
+            .dag
+            .latest_event(&cheater.address())
+            .unwrap()
+            .event
+            .clone();
+        let fork = Event::new_signed(
+            &cheater,
+            &net.nodes[0].network_id(),
+            original.epoch,
+            original.self_parent,
+            original.other_parent,
+            vec![],
+            original.timestamp + 1,
+        );
+        net.nodes[0].add_event(fork).unwrap();
+        while net
+            .nodes
+            .iter()
+            .any(|n| !n.tombstoned.contains(&cheater.address()))
+        {
+            net.step();
+            steps += 1;
+            assert!(steps < 80, "the fork was never punished");
+        }
+
+        let cut = staked * net.nodes[0].params.slash_percent / 100;
+        for node in &net.nodes {
+            let entry = &node.unbonding[0];
+            assert_eq!(entry.address, cheater.address());
+            assert_eq!(entry.genesis, staked - cut, "the unbonding stake is cut");
+            assert_eq!(balance(node, &genesis_pool), pool_before - cut, "burned");
+        }
+    }
+
+    #[test]
     fn test_equivocation_is_slashed_identically_on_every_node() {
         let mut net = Network::new(4);
         let cheater = net.keys[3].clone();
@@ -1616,8 +1850,8 @@ mod tests {
         for _ in 0..6 {
             net.step();
         }
-        let locked = net.nodes[0].locked_stake[&cheater.address()];
-        assert_eq!(genesis_stake(&net.nodes[0], &cheater), locked);
+        let locked = genesis_stake(&net.nodes[0], &cheater);
+        assert!(locked > 0);
         let genesis_pool = net.nodes[0].state.read().unwrap().system_contracts["GenesisPool"];
         let pool_before = balance(&net.nodes[0], &genesis_pool);
 

@@ -108,14 +108,20 @@ cargo build --release
 
 ### Running the Node
 ```bash
-# 1. Create a node key once and store it in a private file
-cargo run -p thunder-cli -- wallet create      # copy the "Secret Key" value
-mkdir -p secrets && printf '%s' '<secret-key-hex>' > secrets/node_secret
-chmod 600 secrets/node_secret
+# 1. Create a node key once, encrypted with a password (asked for twice)
+mkdir -p secrets
+cargo run -p thunder-cli -- node keystore --out secrets/node.keystore
 
 # 2. Start a node with the CLI (JSON-RPC binds to 127.0.0.1:8080 by default)
-cargo run -p thunder-cli -- node start --port 9000 --secret-file secrets/node_secret
+cargo run -p thunder-cli -- node start --port 9000 --keystore secrets/node.keystore
 ```
+
+The keystore is encrypted with scrypt (128 MiB) and XChaCha20-Poly1305 and only its
+owner can read the file; the password is asked for at start, or read from
+`--password-file` or `THUNDER_KEYSTORE_PASSWORD` for unattended starts. An existing
+plain key can be encrypted with `node keystore --secret-file <file> --out <keystore>`.
+`--secret-file` still works, but warns that the key is not encrypted. `tx` and
+`wallet` take `--keystore` too.
 
 Without `--genesis` the node starts a network of its own, with itself as the only
 validator. Its genesis is written to `<data-dir>/genesis.json` on the first start and
@@ -146,7 +152,8 @@ thunder-cli node start --genesis genesis.json --genesis-hash <network-id> \
 - **Rules** (`params` in the file, flags of `node genesis`): `--min-stake` (THDR,
   default 1000), `--epoch-rounds` (default 200), `--block-subsidy` (THDR per block,
   default 0.01; half goes to a validator picked by stake, half is burned with half the
-  fees) and `--slash-percent` (default 10). `--validator-stake` and
+  fees), `--slash-percent` (default 10) and `--unbonding-epochs` (default 2, at least
+  2). `--validator-stake` and
   `--validator-balance` set what each validator starts with (default: 200,000,000 THDR
   staked and 1,000,000,000 spendable, split equally); `--account ADDRESS=THDR` funds
   any other account, such as a treasury or a faucet. Every node checks the file before
@@ -160,12 +167,19 @@ thunder-cli node start --genesis genesis.json --genesis-hash <network-id> \
 - A node whose key is not a validator follows the chain. It becomes a validator by
   staking at least the minimum stake with that key, which takes effect in the next
   epoch:
-  `thunder-cli tx --rpc-url http://127.0.0.1:8080 --chain-id 4242 stake --amount 1000`.
-  Rounds advance as the network has work, so on a quiet network the next epoch can
-  take a while.
+  `thunder-cli tx --rpc-url http://127.0.0.1:8080 --chain-id 4242 --keystore secrets/node.keystore stake --amount 1000`.
+  While a stake, an unstake or an unbonding waits for an epoch to end, validators keep
+  the rounds going even when there are no transactions; otherwise an idle network
+  rests.
+- **Unstaking** (`tx unstake`) withdraws all of the stake, genesis stake included, and
+  the validator leaves the committee at the next epoch. The coins are paid out (as a
+  `StakeRelease` transaction) at the end of the `--unbonding-epochs`-th epoch after the
+  unstake (default 2); until then they can still be slashed, so a validator cannot
+  escape punishment by unstaking. The last validator cannot unstake.
 - Never run two nodes with the same key: they sign conflicting events. That is
-  punished like an attack: the slash percent of the validator's stake is burned and its
-  address can never be a validator again. The rest of its stake can still be unstaked.
+  punished like an attack: the slash percent of the validator's stake, unbonding coins
+  included, is burned and its address can never be a validator again. The rest of its
+  stake can still be unstaked.
 - Data directories and genesis files of older versions are refused. They are not
   deleted; create a new genesis file and pass a new `--data-dir`.
 
@@ -180,11 +194,18 @@ suggestion unless `--gas-price` is given.
 ```bash
 thunder-cli node status            # height, epoch, peers, mempool, role
 thunder-cli tx send --to <address> --amount 2.5   # amounts in THDR; asks for the key
+curl http://127.0.0.1:8080/health  # 200 while the node works, 503 once it cannot
+curl http://127.0.0.1:8080/metrics # Prometheus: height, epoch, peers, mempool, …
 ```
+A request that hits an internal error gets JSON-RPC error -32603 instead of a dropped
+connection, and is counted in `thunder_rpc_internal_errors_total`.
 
 ### Tests and Fuzzing
+The Rust version is pinned in `rust-toolchain.toml` (rustup installs it), so local
+builds and CI see the same lints. CI also runs the Go, website and wallet checks on
+every push.
 ```bash
-cargo test --workspace
+cargo test --workspace   # includes a crash test that kills the node with SIGKILL
 # The fuzz tests run a short session by default. For a longer one:
 THUNDER_FUZZ_ITERS=20000 cargo test -p thunder-network fuzz
 # A failure prints the seed that replays it:
@@ -226,6 +247,8 @@ reverse proxy.
   unless the node is started with `--faucet`. A request may ask for any amount up to
   `--faucet-max` (THDR, default 1000), once per `--faucet-cooldown` minutes per address
   (default 60; 0 for no wait). `thunder_faucetInfo` tells a page those limits.
+- **Staking:** `thunder_getValidators` lists the stakers, the slashed addresses and the
+  `unbonding` coins with the epoch each is paid out in.
 - **Amounts** (`value`, `stake`, `balance`, `fee`, `reward`) are decimal strings of
   nano-THDR (10⁻⁹ THDR): they can exceed what a JavaScript number holds exactly.
 - **Outcomes:** transactions carry `status` (`success`, `failed`, `pending`, or

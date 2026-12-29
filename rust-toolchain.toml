@@ -1,0 +1,5 @@
+# The Rust version CI and every developer build with. New Rust releases add
+# lints; update this on purpose, together with any code they flag.
+[toolchain]
+channel = "1.101.0"
+components = ["clippy", "rustfmt"]

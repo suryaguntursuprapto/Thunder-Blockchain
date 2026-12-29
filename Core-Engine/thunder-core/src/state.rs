@@ -236,11 +236,13 @@ impl WorldState {
         block: &BlockContext,
     ) -> Result<Receipt, StateError> {
         // ── 1. Validation (no state changes) ───────────────────────────
-        if tx.kind == TransactionKind::SystemReward {
-            // Rewards are credited by the block producer, never as a user tx.
-            return Err(StateError::InvalidTransaction(
-                "SystemReward cannot be applied as a transaction".to_string(),
-            ));
+        if tx.kind.is_system() {
+            // Rewards and stake releases are made by the chain itself, never
+            // as a user transaction.
+            return Err(StateError::InvalidTransaction(format!(
+                "{:?} cannot be applied as a transaction",
+                tx.kind
+            )));
         }
         if tx.chain_id != block.chain_id {
             return Err(StateError::InvalidChainId {
@@ -370,9 +372,10 @@ impl WorldState {
         gas_limit: u64,
     ) -> Result<u64, ExecFailure> {
         match tx.kind {
-            TransactionKind::SystemReward => {
-                Err(ExecFailure::new(0, "SystemReward is not executable"))
-            }
+            TransactionKind::SystemReward | TransactionKind::StakeRelease => Err(ExecFailure::new(
+                0,
+                "system transactions are not executable",
+            )),
             TransactionKind::Transfer => {
                 // Do NOT register `tx.to`: it is unproven, attacker-chosen bytes.
                 // Registering it would let anyone squat another account's id
@@ -482,30 +485,37 @@ impl WorldState {
         self.run_contract(&compiled, start_pc, tx, pool_addr, block, gas_limit)
     }
 
+    /// Withdraw all of the sender's stake, from both pools, into unbonding.
+    /// The coins stay in the pools, where they can still be slashed, until the
+    /// node releases them with `release_stake`.
     fn execute_unstake(
         &mut self,
         tx: &Transaction,
         block: &BlockContext,
         gas_limit: u64,
     ) -> Result<u64, ExecFailure> {
+        let genesis = self.pool_stake("GenesisPool", &tx.from);
         let (pool_addr, pool, compiled) = self.system_pool("StakingPool")?;
-        let start_pc = *compiled
-            .function_table
-            .get("withdraw_all")
-            .ok_or_else(|| ExecFailure::new(0, "'withdraw_all' not found in StakingPool"))?;
-
         let staked = self.staked_amount(&pool, &compiled, &tx.from);
-        if staked == 0 {
+        if staked == 0 && genesis == 0 {
             return Err(ExecFailure::new(0, "no staked balance"));
         }
-
-        // Unstake carries no value: the VM must not see the tx value.
-        let mut call = tx.clone();
-        call.value = 0;
-        let gas_used =
-            self.run_contract(&compiled, start_pc, &call, pool_addr, block, gas_limit)?;
-        self.move_value(&pool_addr, &tx.from, staked)
-            .map_err(|f| ExecFailure::new(gas_used, f.reason))?;
+        let mut gas_used = 0;
+        if staked > 0 {
+            let start_pc = *compiled
+                .function_table
+                .get("withdraw_all")
+                .ok_or_else(|| ExecFailure::new(0, "'withdraw_all' not found in StakingPool"))?;
+            // Unstake carries no value: the VM must not see the tx value.
+            let mut call = tx.clone();
+            call.value = 0;
+            gas_used =
+                self.run_contract(&compiled, start_pc, &call, pool_addr, block, gas_limit)?;
+        }
+        if genesis > 0 {
+            // GenesisPool has no withdraw function: its record is cleared here.
+            self.reduce_stake_record("GenesisPool", &tx.from, 100, false);
+        }
         Ok(gas_used)
     }
 
@@ -607,41 +617,74 @@ impl WorldState {
     /// as punishment. Returns the amount burned. Pool balances and the pools'
     /// own records shrink together, so a later unstake pays out the rest.
     pub fn slash_stake(&mut self, staker: &Address, percent: u64) -> u64 {
-        let mut burned = 0u64;
-        for name in ["GenesisPool", "StakingPool"] {
-            let Ok((pool_addr, mut pool, compiled)) = self.system_pool(name) else {
-                continue;
-            };
-            let (Some(&stakes), Some(&total)) = (
-                compiled.state_slots.get("stakes"),
-                compiled.state_slots.get("total_staked"),
-            ) else {
-                continue;
-            };
-            let read = |pool: &Account, key: &[u8]| {
-                pool.storage
-                    .get(key)
-                    .and_then(|v| v.get(..8))
-                    .map_or(0, |v| u64::from_le_bytes(v.try_into().unwrap()))
-            };
-            let stake_key = thunder_vm::map_storage_key(stakes, thunder_vm::address_id(staker))
-                .to_le_bytes()
-                .to_vec();
-            let total_key = total.to_le_bytes().to_vec();
-            let stake = read(&pool, &stake_key);
-            let cut = (stake as u128 * percent.min(100) as u128 / 100) as u64;
-            if cut == 0 || pool.balance < cut {
-                continue;
-            }
-            let remaining_total = read(&pool, &total_key).saturating_sub(cut);
+        ["GenesisPool", "StakingPool"]
+            .into_iter()
+            .map(|name| self.reduce_stake_record(name, staker, percent, true))
+            .sum()
+    }
+
+    /// Lower `staker`'s record in pool `name` (and the pool's total) by
+    /// `percent`%. With `burn` the coins leave the pool too; without, they stay
+    /// to be released later. Returns the amount taken off the record.
+    fn reduce_stake_record(
+        &mut self,
+        name: &str,
+        staker: &Address,
+        percent: u64,
+        burn: bool,
+    ) -> u64 {
+        let Ok((pool_addr, mut pool, compiled)) = self.system_pool(name) else {
+            return 0;
+        };
+        let (Some(&stakes), Some(&total)) = (
+            compiled.state_slots.get("stakes"),
+            compiled.state_slots.get("total_staked"),
+        ) else {
+            return 0;
+        };
+        let read = |pool: &Account, key: &[u8]| {
             pool.storage
-                .insert(stake_key, (stake - cut).to_le_bytes().to_vec());
-            pool.storage
-                .insert(total_key, remaining_total.to_le_bytes().to_vec());
-            pool.balance -= cut;
-            self.set_account(&pool_addr, pool);
-            burned += cut;
+                .get(key)
+                .and_then(|v| v.get(..8))
+                .map_or(0, |v| u64::from_le_bytes(v.try_into().unwrap()))
+        };
+        let stake_key = thunder_vm::map_storage_key(stakes, thunder_vm::address_id(staker))
+            .to_le_bytes()
+            .to_vec();
+        let total_key = total.to_le_bytes().to_vec();
+        let stake = read(&pool, &stake_key);
+        let cut = (stake as u128 * percent.min(100) as u128 / 100) as u64;
+        if cut == 0 || (burn && pool.balance < cut) {
+            return 0;
         }
+        let remaining_total = read(&pool, &total_key).saturating_sub(cut);
+        pool.storage
+            .insert(stake_key, (stake - cut).to_le_bytes().to_vec());
+        pool.storage
+            .insert(total_key, remaining_total.to_le_bytes().to_vec());
+        if burn {
+            pool.balance -= cut;
+        }
+        self.set_account(&pool_addr, pool);
+        cut
+    }
+
+    /// Pay `amount` of unbonded stake held by pool `name` to `to`.
+    pub fn release_stake(&mut self, name: &str, to: &Address, amount: u64) -> Result<(), String> {
+        let (pool_addr, _, _) = self.system_pool(name).map_err(|f| f.reason)?;
+        self.move_value(&pool_addr, to, amount)
+            .map_err(|f| f.reason)
+    }
+
+    /// Burn up to `amount` of the coins pool `name` holds for unbonding stake
+    /// (a slashed validator's). Returns what was burned.
+    pub fn burn_pool_funds(&mut self, name: &str, amount: u64) -> u64 {
+        let Ok((pool_addr, mut pool, _)) = self.system_pool(name) else {
+            return 0;
+        };
+        let burned = amount.min(pool.balance);
+        pool.balance -= burned;
+        self.set_account(&pool_addr, pool);
         burned
     }
 

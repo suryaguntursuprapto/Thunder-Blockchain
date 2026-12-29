@@ -1,6 +1,6 @@
 import { useSearchParams } from 'react-router-dom'
 import { Activity, Hourglass } from 'lucide-react'
-import { beforeParam, count, errorText, paths } from '../format'
+import { beforeParam, count, errorText, isSystemKind, paths } from '../format'
 import { useApi } from '../hooks'
 import type { BlockPage, Tx } from '../types'
 import { BlockItem, Card, Empty, PageTitle, Pager, Problem, Skeleton, TxItem } from '../ui'
@@ -44,7 +44,7 @@ export function Blocks() {
 export function Transactions() {
   const { page, blocks, before, range, newer, older } = usePage(PER_PAGE)
   const mempool = useApi<Tx[]>(before === undefined ? '/api/mempool' : null, 3000)
-  const txs = blocks.flatMap(b => b.transactions).filter(t => t.kind !== 'SystemReward')
+  const txs = blocks.flatMap(b => b.transactions).filter(t => !isSystemKind(t.kind))
   const pending = mempool.data ?? []
   return (
     <div className="ts-wrap">

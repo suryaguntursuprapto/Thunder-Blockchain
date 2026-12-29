@@ -13,7 +13,7 @@ use crate::crypto::{self, Address, Hash, PublicKey, Signature};
 // ── Transaction Kind ───────────────────────────────────────────────────────
 
 /// The purpose of a transaction.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum TransactionKind {
     /// Plain coin transfer.
     Transfer,
@@ -27,6 +27,15 @@ pub enum TransactionKind {
     Unstake,
     /// System-generated block reward transaction.
     SystemReward,
+    /// Unbonded stake paid back to its owner by the chain.
+    StakeRelease,
+}
+
+impl TransactionKind {
+    /// Made by the chain itself: unsigned, never submitted or executed.
+    pub fn is_system(self) -> bool {
+        matches!(self, Self::SystemReward | Self::StakeRelease)
+    }
 }
 
 // ── Transaction ────────────────────────────────────────────────────────────
@@ -188,6 +197,15 @@ impl Transaction {
         }
     }
 
+    /// Record of unbonded stake the chain pays back to `to`. `nonce` is the
+    /// block height, so every release has its own hash.
+    pub fn new_stake_release(chain_id: u64, nonce: u64, to: Address, amount: u64) -> Self {
+        Self {
+            kind: TransactionKind::StakeRelease,
+            ..Self::new_system_reward(chain_id, nonce, to, amount)
+        }
+    }
+
     /// Create a new **unsigned** system reward transaction.
     pub fn new_system_reward(chain_id: u64, nonce: u64, to: Address, amount: u64) -> Self {
         Self {
@@ -237,8 +255,8 @@ impl Transaction {
 
     /// Verify the attached signature.
     pub fn verify_signature(&self) -> bool {
-        // SystemReward transactions are unsigned system operations
-        if self.kind == TransactionKind::SystemReward {
+        // System transactions are unsigned.
+        if self.kind.is_system() {
             return self.from == [0u8; 32] && self.signature.is_empty();
         }
 
@@ -261,6 +279,7 @@ impl Transaction {
             TransactionKind::Stake => 3,
             TransactionKind::Unstake => 4,
             TransactionKind::SystemReward => 5,
+            TransactionKind::StakeRelease => 6,
         }
     }
 
@@ -275,7 +294,7 @@ impl Transaction {
             TransactionKind::ContractDeploy => {
                 53_000u64.saturating_add((self.data.len() as u64).saturating_mul(200))
             }
-            TransactionKind::SystemReward => 0,
+            TransactionKind::SystemReward | TransactionKind::StakeRelease => 0,
         }
     }
 
