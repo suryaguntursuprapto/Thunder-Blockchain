@@ -44,7 +44,7 @@ This project uses dual licensing and is being structured into the following modu
 
 ---
 
-## 🚀 CORE FEATURES (v1.1.6)
+## 🚀 CORE FEATURES (v2.3.0)
 
 ### ⚡ ThunderVM & ThunderScript
 - **Stack-based VM**: Extremely lightweight execution environment.
@@ -68,7 +68,7 @@ This project uses dual licensing and is being structured into the following modu
 
 ---
 
-## 🏆 ACHIEVED ROADMAP SUMMARY (v1.1.X)
+## 🏆 ACHIEVED ROADMAP SUMMARY (v2.3.X)
 
 - **✅ Phase 1: Core Foundation**
   Implementation of the DAG-based aBFT Consensus, ThunderScript Compiler, and Virtual Machine ecosystem.
@@ -82,21 +82,25 @@ This project uses dual licensing and is being structured into the following modu
 - **✅ Phase 4: Decentralized Testnet deployment**
   Production-grade 3-Node distributed matrix execution powered locally by native Docker Compose isolated topologies.
 
-## ⚠️ UPCOMING UPGRADES (v2.0.0+)
+- **✅ Phase 5: Ecosystem Tooling**
+  `ThunderScan` block explorer, the browser wallet extension and the JS/TS SDK.
 
-- **Phase 5: Ecosystem Tooling**
-  Launch of `ThunderScan` Block Explorer, Browser Wallet Extensions, and comprehensive Web3 SDK for JS/TS frontends.
+- **✅ Phase 6: Post-Quantum Cryptography**
+  Every transaction is signed with both Ed25519 and ML-DSA-65 (FIPS 204, CRYSTALS-Dilithium); a forged signature of either kind is refused.
 
-- **Phase 6: Post-Quantum Cryptography**
-  Migrating from Ed25519 to `CRYSTALS-Dilithium` lattice-based signatures to provide mathematical resistance against future quantum computer attacks (e.g., Shor's Algorithm).
-  
+- **✅ Phase 6.5: Validator Security (v2.3.0)**
+  Slashing of equivocating validators, genesis v2 (the file sets the network's rules), unbonding, encrypted node keystores, and `/health` and `/metrics` endpoints.
+
+## ⚠️ UPCOMING UPGRADES
+
+
 - **Phase 7: Extreme Scalability Architecture**
   Overhauling ThunderVM for **Object-Centric Parallel Execution** capable of scaling up to 400.000+ TPS via Dynamic State Sharding & ZK-Stateless architecture.
 
-## �️ QUICK START
+## 🛠️ QUICK START
 
 ### Prerequisites
-- **Rust**: Edition 2021 (v1.70+)
+- **Rust**: 1.101, pinned in `rust-toolchain.toml` (rustup installs it)
 - **OS**: Linux, macOS, or WSL2
 
 ### Building the Project
