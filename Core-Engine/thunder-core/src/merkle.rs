@@ -103,7 +103,7 @@ fn hash_pair(left: &Hash, right: &Hash) -> Hash {
     let mut combined = Vec::with_capacity(64);
     combined.extend_from_slice(left);
     combined.extend_from_slice(right);
-    crypto::hash_sha256(&combined)
+    crypto::hash_sha3_256(&combined)
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
@@ -111,7 +111,7 @@ fn hash_pair(left: &Hash, right: &Hash) -> Hash {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::hash_sha256;
+    use crate::crypto::hash_sha3_256 as hash_sha256;
 
     #[test]
     fn test_empty_tree() {

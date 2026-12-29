@@ -10,9 +10,22 @@ thunder-core = { path = "../thunder-core" }
 thunder-consensus = { path = "../thunder-consensus" }
 serde = { workspace = true }
 bincode = { workspace = true }
-libp2p = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 rand = { workspace = true }
+fips203 = { workspace = true }
+x25519-dalek = { workspace = true }
+hkdf = { workspace = true }
+sha2 = { workspace = true }
+sha3 = { workspace = true }
+hex = { workspace = true }
+chacha20poly1305 = { workspace = true }
 thunder-lang = { path = "../thunder-lang" }
+
+[dev-dependencies.thunder-vm]
+path = "../thunder-vm"
+features = ["fuzzing"]
+
+[dev-dependencies]
+serde_json = { workspace = true }

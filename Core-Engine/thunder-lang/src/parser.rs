@@ -11,12 +11,27 @@ use crate::lexer::{Token, TokenKind};
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    /// Current nesting depth of blocks and expressions.
+    depth: usize,
+    /// Operators seen in the current statement.
+    ops: usize,
 }
+
+/// Limits on source shape. Parsing, compiling and dropping the syntax tree are
+/// recursive, so unbounded input would overflow the stack and abort the node
+/// (the compiler is reachable through public RPC methods).
+const MAX_NESTING_DEPTH: usize = 64;
+const MAX_OPS_PER_STATEMENT: usize = 256;
 
 impl Parser {
     /// Create a new parser from a token stream.
     pub fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            depth: 0,
+            ops: 0,
+        }
     }
 
     /// Parse a full ThunderScript program.
@@ -167,6 +182,30 @@ impl Parser {
     }
 
     fn parse_statement(&mut self) -> Result<Statement, ParseError> {
+        self.enter()?;
+        self.ops = 0;
+        let statement = self.parse_statement_inner();
+        self.depth -= 1;
+        statement
+    }
+
+    fn enter(&mut self) -> Result<(), ParseError> {
+        if self.depth >= MAX_NESTING_DEPTH {
+            return Err(self.error("code is nested too deeply"));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn count_op(&mut self) -> Result<(), ParseError> {
+        self.ops += 1;
+        if self.ops > MAX_OPS_PER_STATEMENT {
+            return Err(self.error("statement has too many operators"));
+        }
+        Ok(())
+    }
+
+    fn parse_statement_inner(&mut self) -> Result<Statement, ParseError> {
         if self.check(TokenKind::Let) {
             self.parse_let()
         } else if self.check(TokenKind::If) {
@@ -346,6 +385,7 @@ impl Parser {
         let mut left = self.parse_and()?;
         while self.match_token(TokenKind::Or) {
             let right = self.parse_and()?;
+            self.count_op()?;
             left = Expression::BinaryOp {
                 left: Box::new(left),
                 op: BinaryOperator::Or,
@@ -359,6 +399,7 @@ impl Parser {
         let mut left = self.parse_equality()?;
         while self.match_token(TokenKind::And) {
             let right = self.parse_equality()?;
+            self.count_op()?;
             left = Expression::BinaryOp {
                 left: Box::new(left),
                 op: BinaryOperator::And,
@@ -373,6 +414,7 @@ impl Parser {
         loop {
             if self.match_token(TokenKind::Eq) {
                 let right = self.parse_comparison()?;
+                self.count_op()?;
                 left = Expression::BinaryOp {
                     left: Box::new(left),
                     op: BinaryOperator::Eq,
@@ -380,6 +422,7 @@ impl Parser {
                 };
             } else if self.match_token(TokenKind::Neq) {
                 let right = self.parse_comparison()?;
+                self.count_op()?;
                 left = Expression::BinaryOp {
                     left: Box::new(left),
                     op: BinaryOperator::Neq,
@@ -407,6 +450,7 @@ impl Parser {
                 break;
             };
             let right = self.parse_additive()?;
+            self.count_op()?;
             left = Expression::BinaryOp {
                 left: Box::new(left),
                 op,
@@ -427,6 +471,7 @@ impl Parser {
                 break;
             };
             let right = self.parse_multiplicative()?;
+            self.count_op()?;
             left = Expression::BinaryOp {
                 left: Box::new(left),
                 op,
@@ -449,6 +494,7 @@ impl Parser {
                 break;
             };
             let right = self.parse_unary()?;
+            self.count_op()?;
             left = Expression::BinaryOp {
                 left: Box::new(left),
                 op,
@@ -459,6 +505,14 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expression, ParseError> {
+        // Every nested expression passes through here.
+        self.enter()?;
+        let expr = self.parse_unary_inner();
+        self.depth -= 1;
+        expr
+    }
+
+    fn parse_unary_inner(&mut self) -> Result<Expression, ParseError> {
         if self.match_token(TokenKind::Not) {
             let operand = self.parse_unary()?;
             return Ok(Expression::UnaryOp {
@@ -480,6 +534,7 @@ impl Parser {
         let mut expr = self.parse_primary()?;
         while self.match_token(TokenKind::Dot) {
             let field = self.expect_identifier()?;
+            self.count_op()?;
             expr = Expression::StructFieldAccess {
                 target: Box::new(expr),
                 field,
@@ -674,6 +729,29 @@ mod tests {
         let tokens = lexer.tokenize().expect("lexer failed");
         let mut parser = Parser::new(tokens);
         parser.parse()
+    }
+
+    #[test]
+    fn test_pathological_nesting_is_an_error_not_a_crash() {
+        let wrap = |e: String| format!("contract A {{ fn f() -> u64 {{ return {}; }} }}", e);
+        let n = 20_000;
+        for expr in [
+            format!("{}1{}", "(".repeat(n), ")".repeat(n)),
+            format!("{}1", "!".repeat(n)),
+            format!("1{}", "+1".repeat(n)),
+            format!("a{}", ".b".repeat(n)),
+            format!("{}1{}", "f(".repeat(n), ")".repeat(n)),
+        ] {
+            assert!(parse_source(&wrap(expr)).is_err());
+        }
+        let blocks = format!(
+            "contract A {{ fn f() {{ {} {} }} }}",
+            "if (true) {".repeat(n),
+            "}".repeat(n)
+        );
+        assert!(parse_source(&blocks).is_err());
+        // Ordinary code is unaffected.
+        assert!(parse_source(&wrap(format!("((1{}))", "+1".repeat(100)))).is_ok());
     }
 
     #[test]

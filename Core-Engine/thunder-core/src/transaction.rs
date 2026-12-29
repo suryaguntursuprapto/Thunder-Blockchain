@@ -7,14 +7,13 @@
 // ---------------------------------------------------------------------------
 
 use serde::{Deserialize, Serialize};
-use serde_big_array::BigArray;
 
 use crate::crypto::{self, Address, Hash, PublicKey, Signature};
 
 // ── Transaction Kind ───────────────────────────────────────────────────────
 
 /// The purpose of a transaction.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum TransactionKind {
     /// Plain coin transfer.
     Transfer,
@@ -28,12 +27,21 @@ pub enum TransactionKind {
     Unstake,
     /// System-generated block reward transaction.
     SystemReward,
+    /// Unbonded stake paid back to its owner by the chain.
+    StakeRelease,
+}
+
+impl TransactionKind {
+    /// Made by the chain itself: unsigned, never submitted or executed.
+    pub fn is_system(self) -> bool {
+        matches!(self, Self::SystemReward | Self::StakeRelease)
+    }
 }
 
 // ── Transaction ────────────────────────────────────────────────────────────
 
 /// A single transaction on the Thunder Blockchain.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Transaction {
     /// Chain ID for replay protection (e.g., 1 = Mainnet, 2 = Testnet)
     pub chain_id: u64,
@@ -53,10 +61,9 @@ pub struct Transaction {
     pub gas_price: u64,
     /// Transaction variant.
     pub kind: TransactionKind,
-    /// Ed25519 signature over the transaction hash.
-    #[serde(with = "BigArray")]
+    /// Hybrid Ed25519 + ML-DSA-65 signature over the transaction hash.
     pub signature: Signature,
-    /// Sender's public key (needed for signature verification).
+    /// Sender's hybrid public key (needed for signature verification).
     pub public_key: PublicKey,
 }
 
@@ -83,8 +90,8 @@ impl Transaction {
             gas_limit,
             gas_price,
             kind: TransactionKind::Transfer,
-            signature: [0u8; 64],
-            public_key: [0u8; 32],
+            signature: Vec::new(),
+            public_key: Vec::new(),
         }
     }
 
@@ -101,18 +108,19 @@ impl Transaction {
             chain_id,
             nonce,
             from,
-            to: [0u8; 20], // zero-address → deploy
+            to: [0u8; 32], // zero-address → deploy
             value: 0,
             data: bytecode,
             gas_limit,
             gas_price,
             kind: TransactionKind::ContractDeploy,
-            signature: [0u8; 64],
-            public_key: [0u8; 32],
+            signature: Vec::new(),
+            public_key: Vec::new(),
         }
     }
 
     /// Create a new **unsigned** contract-call transaction.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_call(
         chain_id: u64,
         nonce: u64,
@@ -133,12 +141,13 @@ impl Transaction {
             gas_limit,
             gas_price,
             kind: TransactionKind::ContractCall,
-            signature: [0u8; 64],
-            public_key: [0u8; 32],
+            signature: Vec::new(),
+            public_key: Vec::new(),
         }
     }
 
     /// Create a new **unsigned** stake transaction.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_stake(
         chain_id: u64,
         nonce: u64,
@@ -159,8 +168,8 @@ impl Transaction {
             gas_limit,
             gas_price,
             kind: TransactionKind::Stake,
-            signature: [0u8; 64],
-            public_key: [0u8; 32],
+            signature: Vec::new(),
+            public_key: Vec::new(),
         }
     }
 
@@ -183,30 +192,34 @@ impl Transaction {
             gas_limit,
             gas_price,
             kind: TransactionKind::Unstake,
-            signature: [0u8; 64],
-            public_key: [0u8; 32],
+            signature: Vec::new(),
+            public_key: Vec::new(),
+        }
+    }
+
+    /// Record of unbonded stake the chain pays back to `to`. `nonce` is the
+    /// block height, so every release has its own hash.
+    pub fn new_stake_release(chain_id: u64, nonce: u64, to: Address, amount: u64) -> Self {
+        Self {
+            kind: TransactionKind::StakeRelease,
+            ..Self::new_system_reward(chain_id, nonce, to, amount)
         }
     }
 
     /// Create a new **unsigned** system reward transaction.
-    pub fn new_system_reward(
-        chain_id: u64,
-        nonce: u64,
-        to: Address,
-        amount: u64,
-    ) -> Self {
+    pub fn new_system_reward(chain_id: u64, nonce: u64, to: Address, amount: u64) -> Self {
         Self {
             chain_id,
             nonce,
-            from: [0u8; 20], // System address
+            from: [0u8; 32], // System address
             to,
             value: amount,
             data: Vec::new(),
             gas_limit: 0,
             gas_price: 0,
             kind: TransactionKind::SystemReward,
-            signature: [0u8; 64],
-            public_key: [0u8; 32],
+            signature: Vec::new(),
+            public_key: Vec::new(),
         }
     }
 
@@ -227,9 +240,9 @@ impl Transaction {
         buf
     }
 
-    /// Compute the transaction hash (SHA-256 of the signable bytes).
+    /// Compute the transaction hash (SHA3-256 of the signable bytes).
     pub fn hash(&self) -> Hash {
-        crypto::hash_sha256(&self.signable_bytes())
+        crypto::hash_sha3_256(&self.signable_bytes())
     }
 
     /// Sign the transaction in-place with the given key pair.
@@ -242,9 +255,9 @@ impl Transaction {
 
     /// Verify the attached signature.
     pub fn verify_signature(&self) -> bool {
-        // SystemReward transactions are unsigned system operations
-        if self.kind == TransactionKind::SystemReward {
-            return self.from == [0u8; 20] && self.signature == [0u8; 64];
+        // System transactions are unsigned.
+        if self.kind.is_system() {
+            return self.from == [0u8; 32] && self.signature.is_empty();
         }
 
         // Check that the from-address matches the public key.
@@ -266,6 +279,22 @@ impl Transaction {
             TransactionKind::Stake => 3,
             TransactionKind::Unstake => 4,
             TransactionKind::SystemReward => 5,
+            TransactionKind::StakeRelease => 6,
+        }
+    }
+
+    /// Gas charged before any execution (signature checks, storage of the
+    /// payload). A transaction whose gas_limit is below this is invalid.
+    pub fn intrinsic_gas(&self) -> u64 {
+        match self.kind {
+            TransactionKind::Transfer
+            | TransactionKind::ContractCall
+            | TransactionKind::Stake
+            | TransactionKind::Unstake => 21_000,
+            TransactionKind::ContractDeploy => {
+                53_000u64.saturating_add((self.data.len() as u64).saturating_mul(200))
+            }
+            TransactionKind::SystemReward | TransactionKind::StakeRelease => 0,
         }
     }
 
@@ -281,6 +310,29 @@ impl Transaction {
 mod tests {
     use super::*;
     use crate::crypto::KeyPair;
+
+    /// The SDK hard-codes both numberings; changing either breaks clients.
+    #[test]
+    fn test_kind_encodings_are_stable() {
+        let dummy = Transaction::new_transfer(1, 0, [0; 32], [0; 32], 0, 0, 0);
+        for (kind, bincode_index, signing_id) in [
+            (TransactionKind::Transfer, 0u32, 0u8),
+            (TransactionKind::ContractCall, 1, 2),
+            (TransactionKind::ContractDeploy, 2, 1),
+            (TransactionKind::Stake, 3, 3),
+            (TransactionKind::Unstake, 4, 4),
+        ] {
+            assert_eq!(
+                bincode::serialize(&kind).unwrap(),
+                bincode_index.to_le_bytes()
+            );
+            let tx = Transaction {
+                kind,
+                ..dummy.clone()
+            };
+            assert_eq!(tx.kind_id(), signing_id);
+        }
+    }
 
     #[test]
     fn test_transfer_sign_verify() {
@@ -320,7 +372,8 @@ mod tests {
     fn test_hash_deterministic() {
         let sender = KeyPair::generate();
         let recipient = KeyPair::generate();
-        let tx = Transaction::new_transfer(1, 0, sender.address(), recipient.address(), 100, 21000, 1);
+        let tx =
+            Transaction::new_transfer(1, 0, sender.address(), recipient.address(), 100, 21000, 1);
         assert_eq!(tx.hash(), tx.hash());
     }
 }

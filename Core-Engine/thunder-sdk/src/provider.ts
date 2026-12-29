@@ -1,22 +1,28 @@
-import axios from 'axios';
 import { Transaction } from './transaction';
+import { parseJsonExact } from './json';
+
+export interface ViewCallResult {
+    return_value: number | null;
+    reverted: boolean;
+    revert_reason: string | null;
+}
 
 export class ThunderProvider {
     constructor(public readonly rpcUrl: string) {}
 
     private async rpcCall<T>(method: string, params: any = {}): Promise<T> {
-        const response = await axios.post(this.rpcUrl, {
-            jsonrpc: "2.0",
-            method,
-            params,
-            id: Date.now(),
+        const response = await fetch(this.rpcUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ jsonrpc: "2.0", method, params, id: Date.now() }),
         });
-        
-        if (response.data.error) {
-            throw new Error(`RPC Error: ${response.data.error.message}`);
+        if (!response.ok) throw new Error(`RPC HTTP error ${response.status}`);
+
+        const body = parseJsonExact(await response.text());
+        if (body.error) {
+            throw new Error(`RPC Error: ${body.error.message}`);
         }
-        
-        return response.data.result;
+        return body.result;
     }
 
     async getChainId(): Promise<number> {
@@ -24,9 +30,10 @@ export class ThunderProvider {
         return res.chain_id ? Number(res.chain_id) : Number(res);
     }
 
-    async getBalance(addressHex: string): Promise<number> {
+    /** Balance in nano-THDR. A bigint, because u64 balances exceed what a JS number can hold. */
+    async getBalance(addressHex: string): Promise<bigint> {
         const res = await this.rpcCall<any>('thunder_getBalance', { address: addressHex });
-        return res.balance ? Number(res.balance) : 0;
+        return BigInt(res.balance ?? 0);
     }
 
     async getNonce(addressHex: string): Promise<number> {
@@ -41,14 +48,15 @@ export class ThunderProvider {
             .join('');
         
         // server.rs expects 'data' not 'tx'
-        return await this.rpcCall<string>('thunder_sendTransaction', { data: hex });
+        const res = await this.rpcCall<{ tx_hash: string }>('thunder_sendTransaction', { data: hex });
+        return res.tx_hash;
     }
 
-    async call(addressHex: string, publicKeyHex: string, dataHex: string): Promise<string> {
-        return await this.rpcCall<string>('thunder_call', {
-            address: addressHex,
-            public_key: publicKeyHex,
-            data: dataHex
+    /** Run a contract function read-only (no state change, no signature). */
+    async call(addressHex: string, functionName: string): Promise<ViewCallResult> {
+        return await this.rpcCall<ViewCallResult>('thunder_call', {
+            to: addressHex,
+            function: functionName
         });
     }
 

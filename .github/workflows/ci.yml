@@ -1,8 +1,10 @@
 name: Thunder Continuous Integration
 
+# Every push is checked, on any branch, so a branch is known to pass before
+# its pull request is opened. Images and releases come only from main and tags.
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "**" ]
     tags: [ "v*.*.*" ]
   pull_request:
     branches: [ "main" ]
@@ -15,52 +17,126 @@ jobs:
     name: Build & Test 🚀
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
+      # rust-toolchain.toml pins the version; rustup installs it on first use.
       - name: Cache Cargo via rust-cache
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: "thunder-rocksdb-cache"
 
       - name: Build Workspace
-        run: cargo build --workspace --verbose
+        run: cargo build --workspace --locked
 
       - name: Run Tests
-        run: cargo test --workspace --verbose
+        run: cargo test --workspace --locked
 
   security_audit:
     name: Security & Linters 🛡️
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Cache Cargo via rust-cache
         uses: Swatinem/rust-cache@v2
-        
+
       - name: Run Format Check
         run: cargo fmt --all -- --check
 
       - name: Run Cargo Clippy
-        run: cargo clippy --workspace -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Install Cargo Audit
-        run: cargo install cargo-audit
+        run: cargo install cargo-audit --locked
 
       - name: Run Security Vulnerability Audit
         run: cargo audit
 
+  explorer_api:
+    name: ThunderScan API (Go) 🐹
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: applications/website/backend
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: applications/website/backend/go.mod
+          cache-dependency-path: applications/website/backend/go.sum
+
+      - name: Format
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race ./...
+
+  website:
+    name: Website & ThunderScan 🌐
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: applications/website/frontend
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: applications/website/frontend/package-lock.json
+
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+
+  wallet:
+    name: Wallet extension 👛
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            applications/wallet-browser/package-lock.json
+            Core-Engine/thunder-sdk/package-lock.json
+
+      # The wallet compiles the SDK's sources, which import the SDK's own packages.
+      - name: Install SDK packages
+        working-directory: Core-Engine/thunder-sdk
+        run: npm ci
+
+      - name: Install wallet packages
+        working-directory: applications/wallet-browser
+        run: npm ci
+
+      - name: Test
+        working-directory: applications/wallet-browser
+        run: npm test
+
+      - name: Build
+        working-directory: applications/wallet-browser
+        run: npm run build
+
   docker_build_and_push:
     name: Build & Push Docker Image 🐳
-    needs: [build_and_test, security_audit]
+    needs: [build_and_test, security_audit, explorer_api, website, wallet]
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Log in to the Container registry
-        if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -75,7 +151,6 @@ jobs:
         run: docker build -t ghcr.io/${{ env.REPO_LC }}/thunder-node:latest -t ghcr.io/${{ env.REPO_LC }}/thunder-node:${{ github.sha }} .
 
       - name: Push Docker Image to GHCR
-        if: github.event_name != 'pull_request'
         run: |
           docker push ghcr.io/${{ env.REPO_LC }}/thunder-node:latest
           docker push ghcr.io/${{ env.REPO_LC }}/thunder-node:${{ github.sha }}
@@ -88,20 +163,20 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Cache Cargo via rust-cache
         uses: Swatinem/rust-cache@v2
 
       - name: Build Release Binary
-        run: cargo build --release -p thunder-cli
+        run: cargo build --release --locked -p thunder-cli
 
       - name: Package Binary
         run: |
           mkdir -p dist
           cp target/release/thunder-cli dist/
           tar -czvf thunder-cli-linux-x86_64.tar.gz -C dist thunder-cli
-          
+
       - name: Upload Release Asset
         uses: softprops/action-gh-release@v2
         with:

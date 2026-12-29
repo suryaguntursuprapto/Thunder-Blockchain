@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite'
+import { defineConfig } from 'vitest/config'
 import react from '@vitejs/plugin-react'
 import { resolve } from 'path'
 
@@ -7,6 +7,12 @@ export default defineConfig({
   plugins: [
     react(),
   ],
+  resolve: {
+    alias: {
+      // Signing code is shared with the SDK so the two cannot drift apart.
+      '@thunder-sdk': resolve(__dirname, '../../Core-Engine/thunder-sdk/src'),
+    },
+  },
   build: {
     rollupOptions: {
       input: {
@@ -21,5 +27,9 @@ export default defineConfig({
         assetFileNames: 'assets/[name].[ext]'
       }
     }
-  }
+  },
+  test: {
+    environment: 'node',
+    setupFiles: ['./src/test/setup.ts'],
+  },
 })

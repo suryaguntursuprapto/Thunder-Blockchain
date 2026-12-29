@@ -5,11 +5,10 @@
 //  slashing, and reward distribution.
 // ---------------------------------------------------------------------------
 
-use rand::Rng;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
-use thunder_core::crypto::{Address, Hash, PublicKey};
+use thunder_core::crypto::{self, Address, Hash, PublicKey};
 
 use crate::types::Validator;
 
@@ -19,7 +18,7 @@ use crate::types::Validator;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ValidatorSet {
     /// All registered validators, keyed by address.
-    validators: HashMap<Address, Validator>,
+    validators: BTreeMap<Address, Validator>,
     /// Minimum stake required to become a validator.
     pub min_stake: u64,
     /// Total staked coins across all validators.
@@ -30,7 +29,7 @@ impl ValidatorSet {
     /// Create a new, empty validator set with the given minimum stake.
     pub fn new(min_stake: u64) -> Self {
         Self {
-            validators: HashMap::new(),
+            validators: BTreeMap::new(),
             min_stake,
             total_stake: 0,
         }
@@ -56,9 +55,14 @@ impl ValidatorSet {
             return Err(StakeError::AlreadyRegistered);
         }
 
-        self.total_stake += stake;
-        self.validators
-            .insert(address, Validator::new(address, public_key, stake, 5, pool_duration));
+        self.total_stake = self
+            .total_stake
+            .checked_add(stake)
+            .ok_or(StakeError::StakeOverflow)?;
+        self.validators.insert(
+            address,
+            Validator::new(address, public_key, stake, 5, pool_duration),
+        );
         Ok(())
     }
 
@@ -68,8 +72,16 @@ impl ValidatorSet {
             .validators
             .get_mut(address)
             .ok_or(StakeError::NotRegistered)?;
-        v.stake += amount;
-        self.total_stake += amount;
+        let new_stake = v
+            .stake
+            .checked_add(amount)
+            .ok_or(StakeError::StakeOverflow)?;
+        let new_total = self
+            .total_stake
+            .checked_add(amount)
+            .ok_or(StakeError::StakeOverflow)?;
+        v.stake = new_stake;
+        self.total_stake = new_total;
         Ok(())
     }
 
@@ -79,7 +91,7 @@ impl ValidatorSet {
             .validators
             .remove(address)
             .ok_or(StakeError::NotRegistered)?;
-        self.total_stake -= v.stake;
+        self.total_stake = self.total_stake.saturating_sub(v.stake);
         Ok(v.stake)
     }
 
@@ -90,37 +102,44 @@ impl ValidatorSet {
     /// The `seed` should be derived from the previous block hash or a VRF
     /// output to ensure fairness.
     pub fn select_proposer(&self, seed: &Hash) -> Option<Address> {
-        let active: Vec<&Validator> = self.active_validators();
-        if active.is_empty() {
-            return None;
-        }
-
-        // Sum all active stakes.
-        let total: u64 = active.iter().map(|v| v.stake).sum();
+        let active = self.active_validators();
+        let total: u128 = active.iter().map(|v| v.stake as u128).sum();
         if total == 0 {
             return None;
         }
-
-        // Use the seed to derive a pseudo-random index.
-        let mut rng = Self::seeded_rng(seed);
-        let target: u64 = rng.gen_range(0..total);
-
-        let mut cumulative = 0u64;
+        // Plain arithmetic on a hash: library RNGs may change between versions,
+        // and nodes that disagree on the proposer split the chain.
+        let digest = crypto::hash_sha3_256(seed);
+        let mut target = u128::from_le_bytes(digest[..16].try_into().unwrap()) % total;
         for v in &active {
-            cumulative += v.stake;
-            if target < cumulative {
+            if target < v.stake as u128 {
                 return Some(v.address);
             }
+            target -= v.stake as u128;
         }
-
-        // Fallback (should not happen mathematically).
-        active.last().map(|v| v.address)
+        None
     }
 
-    /// Get all active validators sorted by stake (descending).
+    /// The `max` largest active validators as a set of their own. This is the
+    /// committee that runs consensus for one epoch.
+    pub fn committee(&self, max: usize) -> ValidatorSet {
+        let validators: BTreeMap<Address, Validator> = self
+            .active_validators()
+            .into_iter()
+            .take(max)
+            .map(|v| (v.address, v.clone()))
+            .collect();
+        ValidatorSet {
+            total_stake: validators.values().map(|v| v.stake).sum(),
+            validators,
+            min_stake: self.min_stake,
+        }
+    }
+
+    /// Get all active validators sorted by stake (descending), then address.
     pub fn active_validators(&self) -> Vec<&Validator> {
         let mut vs: Vec<&Validator> = self.validators.values().filter(|v| v.is_active).collect();
-        vs.sort_by_key(|b| std::cmp::Reverse(b.stake));
+        vs.sort_by_key(|v| (std::cmp::Reverse(v.stake), v.address));
         vs
     }
 
@@ -144,9 +163,15 @@ impl ValidatorSet {
         self.total_stake
     }
 
-    /// The supermajority threshold (⅔ of total stake).
+    /// The smallest stake that is strictly more than ⅔ of the total.
     pub fn supermajority(&self) -> u64 {
-        (self.total_stake * 2) / 3 + 1
+        (self.total_stake as u128 * 2 / 3 + 1) as u64
+    }
+
+    /// Whether `stake` is strictly more than ⅔ of the total. Always false for
+    /// an empty set: nobody can approve anything.
+    pub fn is_supermajority(&self, stake: u64) -> bool {
+        self.total_stake > 0 && stake >= self.supermajority()
     }
 
     // ── Slashing ───────────────────────────────────────────────────────
@@ -168,15 +193,6 @@ impl ValidatorSet {
 
         Ok(slash_amount)
     }
-
-    // ── Internal helpers ───────────────────────────────────────────────
-
-    /// Build a simple seeded RNG from a hash (ChaCha-like via `rand`).
-    fn seeded_rng(seed: &Hash) -> impl Rng {
-        use rand::rngs::StdRng;
-        use rand::SeedableRng;
-        StdRng::from_seed(*seed)
-    }
 }
 
 // ── Errors ─────────────────────────────────────────────────────────────────
@@ -191,6 +207,9 @@ pub enum StakeError {
 
     #[error("validator not registered")]
     NotRegistered,
+
+    #[error("stake total would overflow")]
+    StakeOverflow,
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
@@ -206,7 +225,8 @@ mod tests {
 
         for stake in [1000u64, 2000, 3000] {
             let kp = KeyPair::generate();
-            vs.register(kp.address(), kp.public_key(), stake, 0).unwrap();
+            vs.register(kp.address(), kp.public_key(), stake, 0)
+                .unwrap();
             kps.push(kp);
         }
 
@@ -268,5 +288,28 @@ mod tests {
     fn test_supermajority() {
         let (vs, _) = make_validator_set();
         assert_eq!(vs.supermajority(), 4001); // (6000 * 2 / 3) + 1
+    }
+
+    #[test]
+    fn test_empty_set_has_no_supermajority() {
+        let vs = ValidatorSet::new(100);
+        assert!(!vs.is_supermajority(0));
+        assert!(!vs.is_supermajority(u64::MAX));
+    }
+
+    #[test]
+    fn test_supermajority_is_strictly_more_than_two_thirds() {
+        let (vs, _) = make_validator_set();
+        assert!(!vs.is_supermajority(4000)); // exactly ⅔ of 6000
+        assert!(vs.is_supermajority(4001));
+    }
+
+    #[test]
+    fn test_committee_keeps_the_largest_stakes() {
+        let (vs, kps) = make_validator_set();
+        let committee = vs.committee(2);
+        assert_eq!(committee.count(), 2);
+        assert_eq!(committee.total_stake(), 5000);
+        assert!(committee.get(&kps[0].address()).is_none());
     }
 }

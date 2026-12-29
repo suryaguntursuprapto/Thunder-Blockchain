@@ -11,7 +11,9 @@ thunder-vm = { path = "../thunder-vm" }
 thunder-lang = { path = "../thunder-lang" }
 serde = { workspace = true }
 serde_json = { workspace = true }
-warp = { workspace = true }
+axum = { workspace = true }
+tower-http = { workspace = true }
+futures-util = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

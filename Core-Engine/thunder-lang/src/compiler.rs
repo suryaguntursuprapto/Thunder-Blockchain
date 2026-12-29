@@ -4,12 +4,11 @@
 //  Compiles a ThunderScript AST into Thunder VM bytecode.
 // ---------------------------------------------------------------------------
 
-use std::collections::{HashMap, BTreeMap};
+use std::collections::{BTreeMap, HashMap};
 
 use thunder_vm::opcode::{Instruction, OpCode};
 
 use crate::ast::*;
-
 
 pub use thunder_vm::CompiledContract;
 
@@ -118,8 +117,12 @@ impl Compiler {
     fn compile_statement(&mut self, stmt: &Statement) -> Result<(), CompileError> {
         match stmt {
             Statement::Let { name, value } => {
-                if let Expression::StructInit { name: struct_name, .. } = value {
-                    self.variable_types.insert(name.clone(), struct_name.clone());
+                if let Expression::StructInit {
+                    name: struct_name, ..
+                } = value
+                {
+                    self.variable_types
+                        .insert(name.clone(), struct_name.clone());
                 }
                 self.compile_expression(value)?;
                 let slot = self.alloc_local(name);
@@ -138,13 +141,11 @@ impl Compiler {
                     self.emit(Instruction::new(OpCode::SStore));
                 }
                 AssignTarget::StateMapEntry(field, key) => {
-                    // Storage key = state_slot * 1000000 + hash(key)
+                    // Storage key = map_storage_key(state_slot, key)
                     let slot = self.resolve_state_slot(field)?;
                     self.emit(Instruction::with_operand(OpCode::Push, slot));
-                    self.emit(Instruction::with_operand(OpCode::Push, 1_000_000));
-                    self.emit(Instruction::new(OpCode::Mul));
                     self.compile_expression(key)?;
-                    self.emit(Instruction::new(OpCode::Add)); // compound key on stack
+                    self.emit(Instruction::new(OpCode::MapKey)); // storage key on stack
                     self.compile_expression(value)?;
                     self.emit(Instruction::new(OpCode::SStore));
                 }
@@ -297,10 +298,8 @@ impl Compiler {
             Expression::StateMapAccess(field, key) => {
                 let slot = self.resolve_state_slot(field)?;
                 self.emit(Instruction::with_operand(OpCode::Push, slot));
-                self.emit(Instruction::with_operand(OpCode::Push, 1_000_000));
-                self.emit(Instruction::new(OpCode::Mul));
                 self.compile_expression(key)?;
-                self.emit(Instruction::new(OpCode::Add));
+                self.emit(Instruction::new(OpCode::MapKey));
                 self.emit(Instruction::new(OpCode::SLoad));
             }
             Expression::BinaryOp { left, op, right } => {
@@ -404,25 +403,33 @@ impl Compiler {
             }
             Expression::StructFieldAccess { target, field } => {
                 self.compile_expression(target)?;
-                
+
                 // Hack: If target is a variable, find its struct type and the field offset.
                 let offset = if let Expression::Variable(var_name) = &**target {
                     if let Some(struct_name) = self.variable_types.get(var_name) {
                         if let Some(struct_def) = self.struct_defs.get(struct_name) {
-                            if let Some(idx) = struct_def.fields.iter().position(|p| &p.name == field) {
+                            if let Some(idx) =
+                                struct_def.fields.iter().position(|p| &p.name == field)
+                            {
                                 (idx as u64) * 8
                             } else {
                                 0
                             }
-                        } else { 0 }
-                    } else { 0 }
-                } else { 0 };
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
 
                 if offset > 0 {
                     self.emit(Instruction::with_operand(OpCode::Push, offset));
                     self.emit(Instruction::new(OpCode::Add));
                 }
-                
+
                 self.emit(Instruction::new(OpCode::MLoad));
             }
         }
@@ -497,6 +504,85 @@ pub fn compile_source(source: &str) -> Result<CompiledContract, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SEEDS: [&str; 4] = [
+        include_str!("../../../examples/token.ths"),
+        include_str!("../../contracts/staking-pool/StakingPool.ths"),
+        include_str!("../../contracts/genesis/genesiscontract.ths"),
+        include_str!("../../thunder-sdk/example/Counter.ths"),
+    ];
+
+    /// A seed contract changed at random: bytes flipped, or whole tokens
+    /// dropped, repeated or taken from another seed.
+    fn mutated_source(rng: &mut thunder_vm::fuzzing::Rng) -> String {
+        let seed = SEEDS[rng.below(SEEDS.len())];
+        if rng.chance(2) {
+            let mut bytes = seed.as_bytes().to_vec();
+            rng.mutate(&mut bytes);
+            return String::from_utf8_lossy(&bytes).into_owned();
+        }
+        let mut tokens: Vec<&str> = seed
+            .split_inclusive(|c: char| !c.is_alphanumeric())
+            .collect();
+        for _ in 0..1 + rng.below(6) {
+            let i = rng.below(tokens.len());
+            match rng.below(3) {
+                0 => {
+                    tokens.remove(i);
+                }
+                1 => tokens.insert(i, tokens[i]),
+                _ => {
+                    let other: Vec<&str> = SEEDS[rng.below(SEEDS.len())]
+                        .split_inclusive(|c: char| !c.is_alphanumeric())
+                        .collect();
+                    tokens.insert(i, other[rng.below(other.len())]);
+                }
+            }
+            if tokens.is_empty() {
+                break;
+            }
+        }
+        tokens.concat()
+    }
+
+    /// Changed sources never crash the compiler (the RPC compiles what
+    /// clients send), compile the same way twice, and what compiles runs
+    /// in the VM without crashing.
+    #[test]
+    fn fuzz_compiler_with_mutated_sources() {
+        for seed in SEEDS {
+            compile_source(seed).expect("seed contracts compile");
+        }
+        thunder_vm::fuzzing::run("compiler", 1_500, |rng| {
+            let source = mutated_source(rng);
+            let Ok(compiled) = compile_source(&source) else {
+                return;
+            };
+            let again = compile_source(&source).unwrap();
+            assert_eq!(
+                format!("{:?}", compiled.instructions),
+                format!("{:?}", again.instructions)
+            );
+            for &entry in compiled.function_table.values() {
+                let ctx = thunder_vm::ExecutionContext {
+                    caller: [1; 32],
+                    contract_address: [2; 32],
+                    value: rng.interesting_u64(),
+                    timestamp: 1_700_000_000,
+                    block_height: 5,
+                };
+                let mut vm = thunder_vm::ThunderVm::new(
+                    compiled.instructions.clone(),
+                    ctx,
+                    1_000_000,
+                    1,
+                    Default::default(),
+                );
+                vm.set_pc(entry);
+                let _ = vm.execute();
+            }
+        });
+    }
 
     #[test]
     fn test_compile_empty_contract() {

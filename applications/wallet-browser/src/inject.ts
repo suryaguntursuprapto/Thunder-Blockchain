@@ -1,40 +1,25 @@
-// Injected into the page's main DOM context
+// Runs in the page itself and exposes window.thunder. Holds no secrets.
+// This file must not import anything: it is loaded as a classic script.
 
-class ThunderProvider {
-  isThunder = true;
-
-  async request(args: { method: string, params?: any[] }) {
+const provider = Object.freeze({
+  isThunder: true,
+  /**
+   * Methods: thunder_requestAccounts, thunder_accounts, and
+   * thunder_sendTransaction with { to, value: "<nano-THDR>", function?: "<name>" }.
+   */
+  request({ method, params }: { method: string; params?: unknown }): Promise<unknown> {
     return new Promise((resolve, reject) => {
-      // Create a unique ID for this request
-      const id = Date.now().toString() + Math.random().toString();
-      
+      const id = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`
       const listener = (event: MessageEvent) => {
-        if (event.source !== window || !event.data || event.data.type !== 'THUNDER_RESPONSE' || event.data.id !== id) {
-          return;
-        }
-        
-        window.removeEventListener('message', listener);
-        
-        if (event.data.error) {
-          reject(new Error(event.data.error));
-        } else {
-          resolve(event.data.result);
-        }
-      };
-      
-      window.addEventListener('message', listener);
-      
-      // Post the message to the content script
-      window.postMessage({
-        type: 'THUNDER_REQUEST',
-        id,
-        method: args.method,
-        params: args.params
-      }, '*');
-    });
-  }
-}
+        if (event.source !== window || event.data?.type !== 'THUNDER_RESPONSE' || event.data.id !== id) return
+        window.removeEventListener('message', listener)
+        if (event.data.error) reject(new Error(event.data.error))
+        else resolve(event.data.result)
+      }
+      window.addEventListener('message', listener)
+      window.postMessage({ type: 'THUNDER_REQUEST', id, method, params }, window.location.origin)
+    })
+  },
+})
 
-// Attach to window
-(window as any).thunder = new ThunderProvider();
-console.log('⚡ Thunder Provider injected into webpage');
+Object.defineProperty(window, 'thunder', { value: provider, configurable: true })

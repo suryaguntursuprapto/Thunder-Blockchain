@@ -7,15 +7,16 @@
     "dev": "vite",
     "build": "tsc -b && vite build && shx cp manifest.json dist/ && shx cp -r public/* dist/",
     "lint": "eslint .",
+    "test": "vitest run",
     "preview": "vite preview"
   },
   "dependencies": {
-    "ethers": "^6.17.0",
-    "framer-motion": "^13.1.1",
+    "@noble/hashes": "^1.8.2",
+    "@scure/bip39": "^1.6.0",
     "lucide-react": "^1.38.0",
+    "qrcode-generator": "^2.0.4",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1",
-    "react-router-dom": "^6.30.6"
+    "react-dom": "^18.3.1"
   },
   "devDependencies": {
     "@eslint/js": "^9.13.0",
@@ -30,6 +31,7 @@
     "shx": "^0.4.0",
     "typescript": "~5.6.2",
     "typescript-eslint": "^8.11.0",
-    "vite": "^5.4.10"
+    "vite": "^5.4.10",
+    "vitest": "^2.1.9"
   }
 }

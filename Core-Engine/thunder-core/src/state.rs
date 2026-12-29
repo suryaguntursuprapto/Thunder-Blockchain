@@ -6,12 +6,62 @@
 // ---------------------------------------------------------------------------
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::crypto::{self, Address, Hash};
+use crate::state_hash::StateHash;
 use crate::storage::Storage;
 use crate::transaction::{Transaction, TransactionKind};
-use thunder_vm::{ThunderVm, ExecutionContext};
+use thunder_vm::{CompiledContract, ExecutionContext, ThunderVm};
+
+/// Storage layout helper shared with native code that touches contract maps.
+pub use thunder_vm::map_storage_key;
+
+/// Lowest gas price a transaction may offer.
+pub const MIN_GAS_PRICE: u64 = 1;
+
+/// Highest gas limit of a single transaction. Execution holds the node's state
+/// lock, so an unlimited budget would let one transaction stall the node.
+pub const MAX_TX_GAS: u64 = 30_000_000;
+
+// ── Block context & receipts ───────────────────────────────────────────────
+
+/// Block-level values every node must agree on while executing a block.
+/// Execution must never read the local clock: nodes would disagree.
+#[derive(Debug, Clone, Copy)]
+pub struct BlockContext {
+    pub chain_id: u64,
+    pub height: u64,
+    pub timestamp: u64,
+}
+
+/// Result of executing a valid (block-includable) transaction.
+///
+/// A failed execution still consumes the sender's nonce and the gas it used,
+/// but every other state change it made is rolled back.
+#[derive(Debug, Clone)]
+pub struct Receipt {
+    pub success: bool,
+    pub gas_used: u64,
+    /// Fee actually paid: gas_used × gas_price.
+    pub fee: u64,
+    pub error: Option<String>,
+}
+
+/// Why execution failed, and how much execution gas it burned.
+struct ExecFailure {
+    gas_used: u64,
+    reason: String,
+}
+
+impl ExecFailure {
+    fn new(gas_used: u64, reason: impl Into<String>) -> Self {
+        Self {
+            gas_used,
+            reason: reason.into(),
+        }
+    }
+}
 
 // ── Account ────────────────────────────────────────────────────────────────
 
@@ -26,8 +76,9 @@ pub struct Account {
     pub code_hash: Hash,
     /// Contract bytecode (empty for plain accounts).
     pub code: Vec<u8>,
-    /// Contract key-value storage.
-    pub storage: HashMap<Vec<u8>, Vec<u8>>,
+    /// Contract key-value storage. Ordered, so that every node serialises (and
+    /// therefore hashes) an account to the same bytes.
+    pub storage: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 impl Account {
@@ -38,7 +89,7 @@ impl Account {
             nonce: 0,
             code_hash: [0u8; 32],
             code: Vec::new(),
-            storage: HashMap::new(),
+            storage: BTreeMap::new(),
         }
     }
 
@@ -70,21 +121,41 @@ pub struct WorldState {
     /// In-memory cache of modified accounts (flushed on commit).
     cache: HashMap<Address, Account>,
     /// Dynamically tracked system contracts (e.g. StakingPool)
-    pub system_contracts: HashMap<String, Address>,
+    pub system_contracts: BTreeMap<String, Address>,
+    /// While executing a transaction: the previous cache entry of every
+    /// account it modified, so a failed execution can be rolled back.
+    journal: Option<HashMap<Address, Option<Account>>>,
+    /// Uncommitted entries of the account-id registry (id → address).
+    id_cache: HashMap<u64, Address>,
+    /// Ids registered by the transaction being executed (for rollback).
+    id_journal: Option<Vec<u64>>,
+    /// Running hash of everything committed so far.
+    committed_hash: StateHash,
 }
+
+const SYSTEM_CONTRACTS_KEY: &[u8] = b"system_contracts";
+const STATE_HASH_KEY: &[u8] = b"state_hash";
 
 impl WorldState {
     /// Open or create the world state backed by LevelDB at the given path.
     pub fn new(db_path: &str) -> Self {
         let storage = Storage::new(db_path);
-        let system_contracts = match storage.get(b"system_contracts") {
+        let system_contracts = match storage.get(SYSTEM_CONTRACTS_KEY) {
             Some(bytes) => bincode::deserialize(&bytes).unwrap_or_default(),
-            None => HashMap::new(),
+            None => BTreeMap::new(),
         };
+        let committed_hash = storage
+            .get(STATE_HASH_KEY)
+            .and_then(|bytes| StateHash::from_bytes(&bytes))
+            .unwrap_or_default();
         Self {
             storage,
             cache: HashMap::new(),
             system_contracts,
+            journal: None,
+            id_cache: HashMap::new(),
+            id_journal: None,
+            committed_hash,
         }
     }
 
@@ -104,7 +175,47 @@ impl WorldState {
 
     /// Set an account in the cache (not yet persisted).
     pub fn set_account(&mut self, address: &Address, account: Account) {
+        if let Some(journal) = self.journal.as_mut() {
+            if !journal.contains_key(address) {
+                journal.insert(*address, self.cache.get(address).cloned());
+            }
+        }
         self.cache.insert(*address, account);
+    }
+
+    /// The address registered for a 64-bit VM account id, if any.
+    pub fn lookup_id(&self, id: u64) -> Option<Address> {
+        if let Some(addr) = self.id_cache.get(&id) {
+            return Some(*addr);
+        }
+        self.storage
+            .get(&Self::id_key(id))
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok())
+    }
+
+    /// Bind `address`'s 64-bit VM id to it. Fails if the id already belongs
+    /// to a different address, so contracts can trust `caller()` and
+    /// `transfer()` targets to name exactly one account.
+    ///
+    /// Only call this for addresses whose owner is proven: transaction senders
+    /// (by signature) and deployed contracts (address is a hash).
+    pub fn register_id(&mut self, address: &Address) -> Result<(), StateError> {
+        let id = thunder_vm::address_id(address);
+        match self.lookup_id(id) {
+            Some(existing) if existing == *address => Ok(()),
+            Some(_) => Err(StateError::InvalidTransaction(format!(
+                "account id {:#018x} of {} is already taken by another account",
+                id,
+                crypto::address_to_hex(address)
+            ))),
+            None => {
+                self.id_cache.insert(id, *address);
+                if let Some(journal) = self.id_journal.as_mut() {
+                    journal.push(id);
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Get the balance of an account.
@@ -112,27 +223,80 @@ impl WorldState {
         self.get_account(address).balance
     }
 
-    /// Apply a signed transfer transaction to the state.
-    /// Returns `Ok(gas_used)` on success.
-    pub fn apply_transaction(&mut self, tx: &Transaction) -> Result<u64, StateError> {
-        // 1. Verify signature.
+    /// Validate and execute a transaction.
+    ///
+    /// * `Err(_)`: the transaction is invalid (bad signature, chain id, nonce,
+    ///   gas or balance). Nothing changed and it must not go into a block.
+    /// * `Ok(receipt)`: the transaction is valid and belongs in the block. The
+    ///   nonce and used gas are always charged; if `receipt.success` is false
+    ///   all its other effects were rolled back.
+    pub fn apply_transaction(
+        &mut self,
+        tx: &Transaction,
+        block: &BlockContext,
+    ) -> Result<Receipt, StateError> {
+        // ── 1. Validation (no state changes) ───────────────────────────
+        if tx.kind.is_system() {
+            // Rewards and stake releases are made by the chain itself, never
+            // as a user transaction.
+            return Err(StateError::InvalidTransaction(format!(
+                "{:?} cannot be applied as a transaction",
+                tx.kind
+            )));
+        }
+        if tx.chain_id != block.chain_id {
+            return Err(StateError::InvalidChainId {
+                expected: block.chain_id,
+                got: tx.chain_id,
+            });
+        }
         if !tx.verify_signature() {
             return Err(StateError::InvalidSignature);
         }
+        let intrinsic = tx.intrinsic_gas();
+        if tx.gas_limit < intrinsic {
+            return Err(StateError::IntrinsicGasTooLow {
+                required: intrinsic,
+                provided: tx.gas_limit,
+            });
+        }
+        if tx.gas_limit > MAX_TX_GAS {
+            return Err(StateError::InvalidTransaction(format!(
+                "gas limit {} exceeds the maximum {}",
+                tx.gas_limit, MAX_TX_GAS
+            )));
+        }
+        if tx.gas_price < MIN_GAS_PRICE {
+            return Err(StateError::InvalidTransaction(format!(
+                "gas price must be at least {}",
+                MIN_GAS_PRICE
+            )));
+        }
 
-        // 2. Load sender account.
+        // The sender's 64-bit VM id must not belong to another account.
+        if let Some(owner) = self.lookup_id(thunder_vm::address_id(&tx.from)) {
+            if owner != tx.from {
+                return Err(StateError::InvalidTransaction(
+                    "sender's account id collides with an existing account".to_string(),
+                ));
+            }
+        }
+
         let mut sender = self.get_account(&tx.from);
-
-        // 3. Nonce check - Temperorarily disabled to allow CLI timestamp randomized burst nonces overriding Mempool hash checks.
-        // if tx.nonce != sender.nonce {
-        //     return Err(StateError::InvalidNonce {
-        //         expected: sender.nonce,
-        //         got: tx.nonce,
-        //     });
-        // }
-
-        // 4. Balance check (value + max fee).
-        let total_cost = tx.value.saturating_add(tx.max_fee());
+        // Strict nonce: blocks replays and contract-address reuse.
+        if tx.nonce != sender.nonce {
+            return Err(StateError::InvalidNonce {
+                expected: sender.nonce,
+                got: tx.nonce,
+            });
+        }
+        let max_fee = tx
+            .gas_limit
+            .checked_mul(tx.gas_price)
+            .ok_or_else(|| StateError::InvalidTransaction("fee overflows u64".to_string()))?;
+        let total_cost = tx.value.checked_add(max_fee).ok_or_else(|| {
+            StateError::InvalidTransaction("value + fee overflows u64".to_string())
+        })?;
         if sender.balance < total_cost {
             return Err(StateError::InsufficientBalance {
                 required: total_cost,
@@ -140,245 +304,501 @@ impl WorldState {
             });
         }
 
-        // 5. Deduct value + fee from sender, bump nonce.
-        let mut gas_used = self.base_gas_cost(tx);
-        let fee = gas_used.saturating_mul(tx.gas_price);
-        sender.balance = sender.balance.saturating_sub(tx.value + fee);
+        // ── 2. Buy gas and consume the nonce (kept even on failure) ────
+        sender.balance -= max_fee;
         sender.nonce += 1;
         self.set_account(&tx.from, sender);
+        self.register_id(&tx.from)?; // checked above, cannot fail
 
-        // 6. Type-specific logic.
-        match tx.kind {
-            TransactionKind::SystemReward => {
-                // SystemReward logic is handled natively in node.rs during block production/verification
-                // Here we just bypass it
-            }
-            TransactionKind::Transfer => {
-                let mut recipient = self.get_account(&tx.to);
-                recipient.balance = recipient.balance.saturating_add(tx.value);
-                self.set_account(&tx.to, recipient);
-            }
-            TransactionKind::ContractDeploy => {
-                let contract_addr = self.derive_contract_address(&tx.from, tx.nonce);
-                let mut contract = Account::new();
-                contract.code = tx.data.clone();
-                contract.code_hash = crypto::hash_sha256(&tx.data);
-                
-                // Automatically execute 'init' function if it exists
-                if let Ok(compiled) = bincode::deserialize::<thunder_vm::CompiledContract>(&tx.data) {
-                    if let Some(&start_pc) = compiled.function_table.get("init") {
-                        let ctx = ExecutionContext {
-                            caller: tx.from,
-                            contract_address: contract_addr,
-                            value: tx.value,
-                            timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-                            block_height: 0,
-                        };
+        // ── 3. Execute with rollback on failure ────────────────────────
+        let exec_gas_limit = tx.gas_limit - intrinsic;
+        let system_contracts_before = self.system_contracts.clone();
+        self.journal = Some(HashMap::new());
+        self.id_journal = Some(Vec::new());
+        // A bug that panics during execution becomes a failed transaction (and
+        // is rolled back) instead of poisoning the state lock.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.execute(tx, block, exec_gas_limit)
+        }))
+        .unwrap_or_else(|_| Err(ExecFailure::new(exec_gas_limit, "internal execution error")));
+        let journal = self.journal.take().unwrap_or_default();
+        let id_journal = self.id_journal.take().unwrap_or_default();
 
-                        let mut vm = ThunderVm::new(compiled.instructions.clone(), ctx, tx.max_fee(), 1, contract.storage.clone());
-                        vm.set_pc(start_pc);
-                        match vm.execute() {
-                            Ok(result) => {
-                                if !result.reverted {
-                                    contract.storage = result.storage;
-                                } else {
-                                    tracing::error!("Contract init reverted: {:?}", result.revert_reason);
-                                }
-                            },
-                            Err(e) => {
-                                tracing::error!("VM Execution failed during contract init: {:?}", e);
-                            }
+        let (success, exec_gas, error) = match outcome {
+            Ok(gas) => (true, gas, None),
+            Err(failure) => {
+                for (address, previous) in journal {
+                    match previous {
+                        Some(account) => {
+                            self.cache.insert(address, account);
+                        }
+                        None => {
+                            self.cache.remove(&address);
                         }
                     }
                 }
-                
-                self.set_account(&contract_addr, contract);
-            }
-            TransactionKind::Stake => {
-                // Staking is handled natively via the System Staking Contract.
-                let system_addr = match self.system_contracts.get("StakingPool") {
-                    Some(addr) => *addr,
-                    None => return Err(StateError::ExecutionError("StakingPool contract not registered".to_string())),
-                };
-                let mut contract = self.get_account(&system_addr);
-                
-                if !contract.code.is_empty() {
-                    match bincode::deserialize::<thunder_vm::CompiledContract>(&contract.code) {
-                        Ok(compiled) => {
-                            if let Some(&start_pc) = compiled.function_table.get("deposit") {
-                                let ctx = ExecutionContext {
-                                    caller: tx.from,
-                                    contract_address: system_addr,
-                                    value: tx.value,
-                                    timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-                                    block_height: 0,
-                                };
-
-                                let mut vm = ThunderVm::new(compiled.instructions.clone(), ctx, tx.max_fee(), 1, contract.storage.clone());
-                                vm.set_pc(start_pc);
-                                match vm.execute() {
-                                    Ok(result) => {
-                                        contract.storage = result.storage;
-                                        contract.balance = contract.balance.saturating_add(tx.value);
-                                        self.set_account(&system_addr, contract);
-                                    },
-                                    Err(e) => {
-                                        tracing::error!("VM Execution failed during Stake: {:?}", e);
-                                    }
-                                }
-                            } else {
-                                tracing::error!("'deposit' function not found in system staking contract.");
-                            }
-                        }
-                        Err(e) => {
-                            tracing::error!("Failed to deserialize system staking contract code: {:?}", e);
-                        }
-                    }
-                } else {
-                    tracing::error!("System staking contract code is empty.");
+                for id in id_journal {
+                    self.id_cache.remove(&id);
                 }
+                self.system_contracts = system_contracts_before;
+                (false, failure.gas_used, Some(failure.reason))
             }
-            TransactionKind::Unstake => {
-                let system_addr = match self.system_contracts.get("StakingPool") {
-                    Some(addr) => *addr,
-                    None => return Err(StateError::ExecutionError("StakingPool contract not registered".to_string())),
-                };
-                let mut contract = self.get_account(&system_addr);
-                if !contract.code.is_empty() {
-                    let compiled: Result<thunder_vm::CompiledContract, _> = bincode::deserialize(&contract.code);
-                    if let Ok(compiled) = compiled {
-                        if let Some(&start_pc) = compiled.function_table.get("withdraw_all") {
-                            // Read staked amount natively from contract storage
-                            let caller_key = u64::from_le_bytes(tx.from[..8].try_into().unwrap());
-                            let map_slot: u64 = 1; // stakes is the second state variable (slot 1)
-                            let map_key = map_slot * 1_000_000 + caller_key;
-                            let storage_key = map_key.to_le_bytes().to_vec();
-                            
-                            let staked_amount_bytes = contract.storage.get(&storage_key);
-                            let staked_amount = if let Some(bytes) = staked_amount_bytes {
-                                let mut arr = [0u8; 8];
-                                arr.copy_from_slice(&bytes[..8]);
-                                u64::from_le_bytes(arr)
-                            } else {
-                                0
-                            };
+        };
 
-                            if staked_amount > 0 {
-                                let ctx = thunder_vm::ExecutionContext {
-                                    caller: tx.from,
-                                    contract_address: system_addr,
-                                    value: 0,
-                                    timestamp: 0,
-                                    block_height: 0,
-                                };
-                                let mut vm = thunder_vm::ThunderVm::new(compiled.instructions, ctx, tx.gas_limit, tx.gas_price, contract.storage.clone());
-                                vm.set_pc(start_pc);
-                                
-                                match vm.execute() {
-                                    Ok(result) if !result.reverted => {
-                                        contract.storage = result.storage;
-                                        contract.balance = contract.balance.saturating_sub(staked_amount);
-                                        self.set_account(&system_addr, contract);
-                                        
-                                        // Give the tokens back to the user natively
-                                        let mut user = self.get_account(&tx.from);
-                                        user.balance = user.balance.saturating_add(staked_amount);
-                                        self.set_account(&tx.from, user);
-                                    }
-                                    Ok(result) => { tracing::error!("Unstaking reverted: {:?}", result.revert_reason); },
-                                    Err(e) => { tracing::error!("Unstaking VM error: {:?}", e); },
-                                }
-                            } else {
-                                tracing::error!("Unstaking failed: No staked balance");
-                            }
-                        } else {
-                            tracing::error!("withdraw_all function not found in StakingPool");
-                        }
-                    }
-                }
-            }
-            TransactionKind::ContractCall => {
-                let mut contract = self.get_account(&tx.to);
-                if contract.code.is_empty() {
-                    return Err(StateError::ExecutionError("Target is not a contract".to_string()));
-                }
-
-                // Decode program as CompiledContract
-                let compiled: thunder_vm::CompiledContract = bincode::deserialize(&contract.code)
-                    .map_err(|_| StateError::ExecutionError("Invalid contract bytecode".to_string()))?;
-
-                let function_name = String::from_utf8(tx.data.clone()).unwrap_or_else(|_| "init".to_string());
-                let start_pc = compiled.function_table.get(&function_name)
-                    .copied()
-                    .ok_or_else(|| StateError::ExecutionError(format!("Function {} not found", function_name)))?;
-
-                let ctx = ExecutionContext {
-                    caller: tx.from,
-                    contract_address: tx.to,
-                    value: tx.value,
-                    timestamp: 0, // Should be passed from block header
-                    block_height: 0,
-                };
-
-                let mut vm = ThunderVm::new(
-                    compiled.instructions,
-                    ctx,
-                    tx.gas_limit,
-                    tx.gas_price,
-                    contract.storage.clone(),
-                );
-                
-                // Set the starting instruction pointer
-                vm.set_pc(start_pc);
-
-                // Transfer value to contract
-                contract.balance = contract.balance.saturating_add(tx.value);
-
-                let result = vm.execute().map_err(|e| StateError::ExecutionError(format!("VM execution failed: {:?}", e)))?;
-
-                if !result.reverted {
-                    contract.storage = result.storage;
-                    self.set_account(&tx.to, contract);
-                    gas_used = result.gas_used;
-                } else {
-                    return Err(StateError::ExecutionError(format!("Contract reverted: {:?}", result.revert_reason)));
-                }
-            }
+        // ── 4. Refund unused gas ───────────────────────────────────────
+        let gas_used = intrinsic + exec_gas.min(exec_gas_limit);
+        let fee = gas_used * tx.gas_price; // <= max_fee, cannot overflow
+        let refund = max_fee - fee;
+        if refund > 0 {
+            let mut sender = self.get_account(&tx.from);
+            sender.balance = sender.balance.saturating_add(refund);
+            self.set_account(&tx.from, sender);
         }
 
+        Ok(Receipt {
+            success,
+            gas_used,
+            fee,
+            error,
+        })
+    }
+
+    /// Kind-specific execution. Returns the execution gas used (on top of the
+    /// intrinsic gas). Any state written here is rolled back on `Err`.
+    fn execute(
+        &mut self,
+        tx: &Transaction,
+        block: &BlockContext,
+        gas_limit: u64,
+    ) -> Result<u64, ExecFailure> {
+        match tx.kind {
+            TransactionKind::SystemReward | TransactionKind::StakeRelease => Err(ExecFailure::new(
+                0,
+                "system transactions are not executable",
+            )),
+            TransactionKind::Transfer => {
+                // Do NOT register `tx.to`: it is unproven, attacker-chosen bytes.
+                // Registering it would let anyone squat another account's id
+                // by sending to a forged address with the same first 8 bytes.
+                self.move_value(&tx.from, &tx.to, tx.value)?;
+                Ok(0)
+            }
+            TransactionKind::ContractDeploy => self.execute_deploy(tx, block, gas_limit),
+            TransactionKind::ContractCall => self.execute_call(tx, block, gas_limit),
+            TransactionKind::Stake => self.execute_stake(tx, block, gas_limit),
+            TransactionKind::Unstake => self.execute_unstake(tx, block, gas_limit),
+        }
+    }
+
+    fn execute_deploy(
+        &mut self,
+        tx: &Transaction,
+        block: &BlockContext,
+        gas_limit: u64,
+    ) -> Result<u64, ExecFailure> {
+        let compiled: CompiledContract = bincode::deserialize(&tx.data)
+            .map_err(|_| ExecFailure::new(0, "invalid contract bytecode"))?;
+
+        let contract_addr = self.derive_contract_address(&tx.from, tx.nonce);
+        let existing = self.get_account(&contract_addr);
+        if existing.is_contract() || existing.balance > 0 || existing.nonce > 0 {
+            return Err(ExecFailure::new(0, "contract address already in use"));
+        }
+        self.register_id(&contract_addr)
+            .map_err(|e| ExecFailure::new(0, e.to_string()))?;
+
+        let mut contract = Account::new();
+        contract.code = tx.data.clone();
+        contract.code_hash = crypto::hash_sha3_256(&tx.data);
+        self.set_account(&contract_addr, contract);
+        self.move_value(&tx.from, &contract_addr, tx.value)?;
+
+        match compiled.function_table.get("init") {
+            Some(&start_pc) => {
+                self.run_contract(&compiled, start_pc, tx, contract_addr, block, gas_limit)
+            }
+            None => Ok(0),
+        }
+    }
+
+    fn execute_call(
+        &mut self,
+        tx: &Transaction,
+        block: &BlockContext,
+        gas_limit: u64,
+    ) -> Result<u64, ExecFailure> {
+        if self.system_contracts.values().any(|a| *a == tx.to) {
+            return Err(ExecFailure::new(
+                0,
+                "system contracts cannot be called directly; use Stake/Unstake",
+            ));
+        }
+        let contract = self.get_account(&tx.to);
+        if !contract.is_contract() {
+            return Err(ExecFailure::new(0, "target is not a contract"));
+        }
+        let compiled: CompiledContract = bincode::deserialize(&contract.code)
+            .map_err(|_| ExecFailure::new(0, "invalid contract bytecode"))?;
+
+        let function_name = std::str::from_utf8(&tx.data)
+            .map_err(|_| ExecFailure::new(0, "call data is not a valid function name"))?;
+        if !is_externally_callable(function_name) {
+            return Err(ExecFailure::new(
+                0,
+                format!("function '{}' is not externally callable", function_name),
+            ));
+        }
+        let start_pc = *compiled.function_table.get(function_name).ok_or_else(|| {
+            ExecFailure::new(0, format!("function '{}' not found", function_name))
+        })?;
+
+        // Value arrives before the code runs, so the contract can spend it.
+        self.move_value(&tx.from, &tx.to, tx.value)?;
+        self.run_contract(&compiled, start_pc, tx, tx.to, block, gas_limit)
+    }
+
+    fn execute_stake(
+        &mut self,
+        tx: &Transaction,
+        block: &BlockContext,
+        gas_limit: u64,
+    ) -> Result<u64, ExecFailure> {
+        if tx.value == 0 {
+            return Err(ExecFailure::new(0, "stake amount must be greater than 0"));
+        }
+        // The genesis stake goes into GenesisPool, which has no withdraw
+        // function: it is locked by the contract itself. Only the genesis
+        // block may target it; every later stake goes to StakingPool.
+        let genesis_pool = self.system_contracts.get("GenesisPool").copied();
+        let pool_name = if block.height == 0 && genesis_pool == Some(tx.to) {
+            "GenesisPool"
+        } else {
+            "StakingPool"
+        };
+        let (pool_addr, _, compiled) = self.system_pool(pool_name)?;
+        let start_pc = *compiled
+            .function_table
+            .get("deposit")
+            .ok_or_else(|| ExecFailure::new(0, format!("'deposit' not found in {}", pool_name)))?;
+
+        self.move_value(&tx.from, &pool_addr, tx.value)?;
+        self.run_contract(&compiled, start_pc, tx, pool_addr, block, gas_limit)
+    }
+
+    /// Withdraw all of the sender's stake, from both pools, into unbonding.
+    /// The coins stay in the pools, where they can still be slashed, until the
+    /// node releases them with `release_stake`.
+    fn execute_unstake(
+        &mut self,
+        tx: &Transaction,
+        block: &BlockContext,
+        gas_limit: u64,
+    ) -> Result<u64, ExecFailure> {
+        let genesis = self.pool_stake("GenesisPool", &tx.from);
+        let (pool_addr, pool, compiled) = self.system_pool("StakingPool")?;
+        let staked = self.staked_amount(&pool, &compiled, &tx.from);
+        if staked == 0 && genesis == 0 {
+            return Err(ExecFailure::new(0, "no staked balance"));
+        }
+        let mut gas_used = 0;
+        if staked > 0 {
+            let start_pc = *compiled
+                .function_table
+                .get("withdraw_all")
+                .ok_or_else(|| ExecFailure::new(0, "'withdraw_all' not found in StakingPool"))?;
+            // Unstake carries no value: the VM must not see the tx value.
+            let mut call = tx.clone();
+            call.value = 0;
+            gas_used =
+                self.run_contract(&compiled, start_pc, &call, pool_addr, block, gas_limit)?;
+        }
+        if genesis > 0 {
+            // GenesisPool has no withdraw function: its record is cleared here.
+            self.reduce_stake_record("GenesisPool", &tx.from, 100, false);
+        }
         Ok(gas_used)
+    }
+
+    /// Run contract code at `contract_addr`, then persist its storage and
+    /// apply the coin transfers it requested. Any failure rolls everything back.
+    fn run_contract(
+        &mut self,
+        compiled: &CompiledContract,
+        start_pc: usize,
+        tx: &Transaction,
+        contract_addr: Address,
+        block: &BlockContext,
+        gas_limit: u64,
+    ) -> Result<u64, ExecFailure> {
+        let account = self.get_account(&contract_addr);
+        let ctx = ExecutionContext {
+            caller: tx.from,
+            contract_address: contract_addr,
+            value: tx.value,
+            timestamp: block.timestamp,
+            block_height: block.height,
+        };
+        let mut vm = ThunderVm::new(
+            compiled.instructions.clone(),
+            ctx,
+            gas_limit,
+            tx.gas_price,
+            account.storage.clone(),
+        );
+        vm.set_contract_balance(account.balance);
+        vm.set_pc(start_pc);
+        let result = match vm.execute() {
+            Ok(result) if !result.reverted => result,
+            Ok(result) => {
+                return Err(ExecFailure::new(
+                    result.gas_used,
+                    format!(
+                        "contract reverted: {}",
+                        result
+                            .revert_reason
+                            .unwrap_or_else(|| "no reason".to_string())
+                    ),
+                ))
+            }
+            // VM errors (out of gas, limits, bad ops) consume all execution gas.
+            Err(e) => return Err(ExecFailure::new(gas_limit, format!("VM error: {}", e))),
+        };
+        let gas_used = result.gas_used;
+
+        let mut account = account;
+        account.storage = result.storage;
+        self.set_account(&contract_addr, account);
+
+        for transfer in &result.transfers {
+            let to = self.lookup_id(transfer.to_id).ok_or_else(|| {
+                ExecFailure::new(
+                    gas_used,
+                    format!("transfer to unknown account id {:#018x}", transfer.to_id),
+                )
+            })?;
+            self.move_value(&contract_addr, &to, transfer.amount)
+                .map_err(|f| ExecFailure::new(gas_used, f.reason))?;
+        }
+        Ok(gas_used)
+    }
+
+    /// A registered system pool contract: its address, account and code.
+    fn system_pool(&self, name: &str) -> Result<(Address, Account, CompiledContract), ExecFailure> {
+        let pool_addr = *self
+            .system_contracts
+            .get(name)
+            .ok_or_else(|| ExecFailure::new(0, format!("{} contract not registered", name)))?;
+        let pool = self.get_account(&pool_addr);
+        let compiled: CompiledContract = bincode::deserialize(&pool.code)
+            .map_err(|_| ExecFailure::new(0, format!("{} code is missing or invalid", name)))?;
+        Ok((pool_addr, pool, compiled))
+    }
+
+    /// What `staker` has deposited in the system pool `pool_name`.
+    pub fn pool_stake(&self, pool_name: &str, staker: &Address) -> u64 {
+        self.system_pool(pool_name)
+            .map(|(_, pool, compiled)| self.staked_amount(&pool, &compiled, staker))
+            .unwrap_or(0)
+    }
+
+    fn staked_amount(&self, pool: &Account, compiled: &CompiledContract, staker: &Address) -> u64 {
+        let Some(&slot) = compiled.state_slots.get("stakes") else {
+            return 0;
+        };
+        let key = thunder_vm::map_storage_key(slot, thunder_vm::address_id(staker));
+        pool.storage
+            .get(key.to_le_bytes().as_slice())
+            .filter(|v| v.len() >= 8)
+            .map(|v| u64::from_le_bytes(v[..8].try_into().unwrap()))
+            .unwrap_or(0)
+    }
+
+    /// Burn `percent`% of what `staker` has deposited in the staking pools,
+    /// as punishment. Returns the amount burned. Pool balances and the pools'
+    /// own records shrink together, so a later unstake pays out the rest.
+    pub fn slash_stake(&mut self, staker: &Address, percent: u64) -> u64 {
+        ["GenesisPool", "StakingPool"]
+            .into_iter()
+            .map(|name| self.reduce_stake_record(name, staker, percent, true))
+            .sum()
+    }
+
+    /// Lower `staker`'s record in pool `name` (and the pool's total) by
+    /// `percent`%. With `burn` the coins leave the pool too; without, they stay
+    /// to be released later. Returns the amount taken off the record.
+    fn reduce_stake_record(
+        &mut self,
+        name: &str,
+        staker: &Address,
+        percent: u64,
+        burn: bool,
+    ) -> u64 {
+        let Ok((pool_addr, mut pool, compiled)) = self.system_pool(name) else {
+            return 0;
+        };
+        let (Some(&stakes), Some(&total)) = (
+            compiled.state_slots.get("stakes"),
+            compiled.state_slots.get("total_staked"),
+        ) else {
+            return 0;
+        };
+        let read = |pool: &Account, key: &[u8]| {
+            pool.storage
+                .get(key)
+                .and_then(|v| v.get(..8))
+                .map_or(0, |v| u64::from_le_bytes(v.try_into().unwrap()))
+        };
+        let stake_key = thunder_vm::map_storage_key(stakes, thunder_vm::address_id(staker))
+            .to_le_bytes()
+            .to_vec();
+        let total_key = total.to_le_bytes().to_vec();
+        let stake = read(&pool, &stake_key);
+        let cut = (stake as u128 * percent.min(100) as u128 / 100) as u64;
+        if cut == 0 || (burn && pool.balance < cut) {
+            return 0;
+        }
+        let remaining_total = read(&pool, &total_key).saturating_sub(cut);
+        pool.storage
+            .insert(stake_key, (stake - cut).to_le_bytes().to_vec());
+        pool.storage
+            .insert(total_key, remaining_total.to_le_bytes().to_vec());
+        if burn {
+            pool.balance -= cut;
+        }
+        self.set_account(&pool_addr, pool);
+        cut
+    }
+
+    /// Pay `amount` of unbonded stake held by pool `name` to `to`.
+    pub fn release_stake(&mut self, name: &str, to: &Address, amount: u64) -> Result<(), String> {
+        let (pool_addr, _, _) = self.system_pool(name).map_err(|f| f.reason)?;
+        self.move_value(&pool_addr, to, amount)
+            .map_err(|f| f.reason)
+    }
+
+    /// Burn up to `amount` of the coins pool `name` holds for unbonding stake
+    /// (a slashed validator's). Returns what was burned.
+    pub fn burn_pool_funds(&mut self, name: &str, amount: u64) -> u64 {
+        let Ok((pool_addr, mut pool, _)) = self.system_pool(name) else {
+            return 0;
+        };
+        let burned = amount.min(pool.balance);
+        pool.balance -= burned;
+        self.set_account(&pool_addr, pool);
+        burned
+    }
+
+    /// Move `amount` from one account to another, failing on insufficient funds.
+    fn move_value(&mut self, from: &Address, to: &Address, amount: u64) -> Result<(), ExecFailure> {
+        if amount == 0 {
+            return Ok(());
+        }
+        let mut source = self.get_account(from);
+        source.balance = source
+            .balance
+            .checked_sub(amount)
+            .ok_or_else(|| ExecFailure::new(0, "insufficient balance for value transfer"))?;
+        self.set_account(from, source);
+
+        let mut target = self.get_account(to);
+        target.balance = target
+            .balance
+            .checked_add(amount)
+            .ok_or_else(|| ExecFailure::new(0, "recipient balance overflow"))?;
+        self.set_account(to, target);
+        Ok(())
+    }
+
+    /// Run a genesis transaction. The genesis block is defined by the genesis
+    /// file, not signed by anyone, so signature, nonce and fees do not apply.
+    pub fn apply_genesis(&mut self, tx: &Transaction, block: &BlockContext) -> Result<(), String> {
+        self.execute(tx, block, MAX_TX_GAS)
+            .map(|_| ())
+            .map_err(|failure| failure.reason)
+    }
+
+    /// Uncommitted changes as raw key-value writes; unchanged values left out.
+    fn pending_writes(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let accounts = self.cache.iter().map(|(address, account)| {
+            let value = bincode::serialize(account).expect("serialize account");
+            (Self::account_key(address), value)
+        });
+        let ids = self
+            .id_cache
+            .iter()
+            .map(|(id, address)| (Self::id_key(*id), address.to_vec()));
+        let system_contracts = (
+            SYSTEM_CONTRACTS_KEY.to_vec(),
+            bincode::serialize(&self.system_contracts).expect("serialize system contracts"),
+        );
+        accounts
+            .chain(ids)
+            .chain([system_contracts])
+            .filter(|(key, value)| self.storage.get(key).as_ref() != Some(value))
+            .collect()
+    }
+
+    fn hash_with(&self, writes: &BTreeMap<Vec<u8>, Vec<u8>>) -> StateHash {
+        let mut hash = self.committed_hash.clone();
+        for (key, value) in writes {
+            if let Some(previous) = self.storage.get(key) {
+                hash.remove(key, &previous);
+            }
+            hash.add(key, value);
+        }
+        hash
+    }
+
+    /// Hash of the *entire* state including uncommitted changes. Any
+    /// difference in any account changes it.
+    pub fn compute_state_root(&self) -> Hash {
+        self.hash_with(&self.pending_writes()).root()
+    }
+
+    /// Persist all changes together with `extra` entries (such as the block
+    /// that caused them) in one atomic write.
+    pub fn commit_with(&mut self, extra: Vec<(Vec<u8>, Option<Vec<u8>>)>) {
+        let writes = self.pending_writes();
+        self.committed_hash = self.hash_with(&writes);
+        let mut batch: Vec<_> = writes.into_iter().map(|(k, v)| (k, Some(v))).collect();
+        batch.push((
+            STATE_HASH_KEY.to_vec(),
+            Some(self.committed_hash.to_bytes()),
+        ));
+        batch.extend(extra);
+        self.storage.write_batch(&batch);
+        self.cache.clear();
+        self.id_cache.clear();
     }
 
     /// Commit the in-memory cache to persistent storage.
     pub fn commit(&mut self) {
-        for (address, account) in self.cache.drain() {
-            let key = Self::account_key(&address);
-            let value = bincode::serialize(&account).expect("serialize account");
-            self.storage.put(&key, &value);
-        }
-        
-        let sys_value = bincode::serialize(&self.system_contracts).expect("serialize system contracts");
-        self.storage.put(b"system_contracts", &sys_value);
+        self.commit_with(Vec::new());
     }
 
-    /// Compute a simple state root (hash of all cached accounts).
-    pub fn compute_state_root(&self) -> Hash {
-        let mut data = Vec::new();
-        let mut sorted_keys: Vec<&Address> = self.cache.keys().collect();
-        sorted_keys.sort();
-        for addr in sorted_keys {
-            data.extend_from_slice(addr);
-            let account = &self.cache[addr];
-            let serialized = bincode::serialize(account).unwrap_or_default();
-            data.extend_from_slice(&serialized);
-        }
-        if data.is_empty() {
-            return [0u8; 32];
-        }
-        crypto::hash_sha256(&data)
+    /// Throw away every uncommitted change.
+    pub fn discard(&mut self) {
+        self.cache.clear();
+        self.id_cache.clear();
+        self.system_contracts = self
+            .storage
+            .get(SYSTEM_CONTRACTS_KEY)
+            .and_then(|bytes| bincode::deserialize(&bytes).ok())
+            .unwrap_or_default();
+    }
+
+    /// The database, for node data that must stay in step with the state.
+    pub fn storage(&self) -> &Storage {
+        &self.storage
     }
 
     // ── Internal helpers ───────────────────────────────────────────────
+
+    fn id_key(id: u64) -> Vec<u8> {
+        let mut key = b"account-id:".to_vec();
+        key.extend_from_slice(&id.to_le_bytes());
+        key
+    }
 
     fn account_key(address: &Address) -> Vec<u8> {
         let mut key = b"account:".to_vec();
@@ -390,22 +810,16 @@ impl WorldState {
         let mut data = Vec::new();
         data.extend_from_slice(creator);
         data.extend_from_slice(&nonce.to_le_bytes());
-        let hash = crypto::hash_sha256(&data);
-        let mut addr = [0u8; 20];
-        addr.copy_from_slice(&hash[..20]);
-        addr
+        crypto::hash_sha3_256(&data)
     }
+}
 
-    fn base_gas_cost(&self, tx: &Transaction) -> u64 {
-        match tx.kind {
-            TransactionKind::Transfer => 21_000,
-            TransactionKind::ContractDeploy => 53_000 + (tx.data.len() as u64 * 200),
-            TransactionKind::ContractCall => 21_000,
-            TransactionKind::Stake => 21_000,
-            TransactionKind::Unstake => 21_000,
-            TransactionKind::SystemReward => 0, // System transactions are free
-        }
-    }
+// ── Execution helpers ──────────────────────────────────────────────────────
+
+/// Whether a contract function may be invoked by a ContractCall transaction.
+/// `init` runs only once, at deploy time; names starting with `_` are internal.
+pub fn is_externally_callable(function_name: &str) -> bool {
+    function_name != "init" && !function_name.starts_with('_') && !function_name.is_empty()
 }
 
 // ── Errors ─────────────────────────────────────────────────────────────────
@@ -424,6 +838,15 @@ pub enum StateError {
 
     #[error("contract execution error: {0}")]
     ExecutionError(String),
+
+    #[error("invalid chain id: expected {expected}, got {got}")]
+    InvalidChainId { expected: u64, got: u64 },
+
+    #[error("gas limit {provided} is below the intrinsic gas {required}")]
+    IntrinsicGasTooLow { required: u64, provided: u64 },
+
+    #[error("invalid transaction: {0}")]
+    InvalidTransaction(String),
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
@@ -432,6 +855,441 @@ pub enum StateError {
 mod tests {
     use super::*;
     use crate::crypto::KeyPair;
+    use thunder_vm::{Instruction, OpCode};
+
+    const BLOCK: BlockContext = BlockContext {
+        chain_id: 1,
+        height: 1,
+        timestamp: 1_700_000_000,
+    };
+
+    /// Install a contract with `init`, `ok` (stores 42 at slot 0) and `fail`
+    /// (stores then reverts) entry points.
+    fn install_test_contract(state: &mut WorldState, addr: Address) {
+        let instructions = vec![
+            // 0: init / ok -> storage[0] = 42; halt
+            Instruction::with_operand(OpCode::Push, 0),
+            Instruction::with_operand(OpCode::Push, 42),
+            Instruction::new(OpCode::SStore),
+            Instruction::new(OpCode::Halt),
+            // 4: fail -> storage[1] = 7; revert
+            Instruction::with_operand(OpCode::Push, 1),
+            Instruction::with_operand(OpCode::Push, 7),
+            Instruction::new(OpCode::SStore),
+            Instruction::new(OpCode::Revert),
+        ];
+        let mut function_table = std::collections::BTreeMap::new();
+        function_table.insert("init".to_string(), 0);
+        function_table.insert("ok".to_string(), 0);
+        function_table.insert("_internal".to_string(), 0);
+        function_table.insert("fail".to_string(), 4);
+        let compiled = CompiledContract {
+            name: "Test".to_string(),
+            instructions,
+            function_table,
+            state_slots: Default::default(),
+        };
+        let mut account = Account::new();
+        account.code = bincode::serialize(&compiled).unwrap();
+        state.set_account(&addr, account);
+    }
+
+    /// Random and damaged contracts, deployed and called through the normal
+    /// transaction path, never panic, give the same result on two separate
+    /// states (consensus depends on it) and never create or destroy coins.
+    #[test]
+    fn fuzz_deploy_and_call_random_contracts() {
+        const START: u64 = 1_000_000_000_000;
+        let sender = KeyPair::from_secret_bytes(&[7; 32]);
+        thunder_vm::fuzzing::run("contracts", 200, |rng| {
+            let program = rng.program(40);
+            let mut function_table = std::collections::BTreeMap::new();
+            for name in ["init", "f"] {
+                if !rng.chance(4) {
+                    let entry = rng.below(program.len() + 2);
+                    function_table.insert(name.to_string(), entry);
+                }
+            }
+            let contract = thunder_vm::CompiledContract {
+                name: "Fuzz".to_string(),
+                instructions: program,
+                function_table,
+                state_slots: Default::default(),
+            };
+            let mut code = crate::codec::encode(&contract);
+            if rng.chance(3) {
+                rng.mutate(&mut code);
+            }
+            let mut deploy =
+                Transaction::new_deploy(1, 0, sender.address(), code.clone(), 2_000_000, 1);
+            deploy.sign(&sender);
+            let contract_address = {
+                let mut data = sender.address().to_vec();
+                data.extend_from_slice(&0u64.to_le_bytes());
+                crypto::hash_sha3_256(&data)
+            };
+            let mut call = Transaction::new_call(
+                1,
+                1,
+                sender.address(),
+                contract_address,
+                rng.below(1_000_000) as u64,
+                b"f".to_vec(),
+                2_000_000,
+                1,
+            );
+            call.sign(&sender);
+
+            let mut outcomes = Vec::new();
+            for _ in 0..2 {
+                let dir =
+                    std::env::temp_dir().join(format!("thunder_fuzz_{}", rand::random::<u64>()));
+                let mut state = WorldState::new(dir.to_str().unwrap());
+                state.set_account(&sender.address(), Account::with_balance(START));
+                state.register_id(&sender.address()).unwrap();
+                let mut fees = 0;
+                let mut receipts = Vec::new();
+                for tx in [&deploy, &call] {
+                    let receipt = state.apply_transaction(tx, &BLOCK);
+                    if let Ok(r) = &receipt {
+                        fees += r.fee;
+                        assert!(r.gas_used <= tx.gas_limit);
+                    }
+                    receipts.push(format!("{receipt:?}"));
+                }
+                let held =
+                    state.get_balance(&sender.address()) + state.get_balance(&contract_address);
+                assert_eq!(held + fees, START, "coins created or destroyed");
+                outcomes.push((receipts, state.compute_state_root()));
+                drop(state);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            assert_eq!(outcomes[0], outcomes[1], "not deterministic");
+        });
+    }
+
+    fn funded(state: &mut WorldState, balance: u64) -> KeyPair {
+        let kp = KeyPair::generate();
+        state.set_account(&kp.address(), Account::with_balance(balance));
+        kp
+    }
+
+    #[test]
+    fn test_transfer_charges_only_used_gas() {
+        let mut state = temp_state();
+        let sender = funded(&mut state, 1_000_000);
+        let to = [9u8; 32];
+        // Offer 100k gas; a transfer only uses 21k, the rest is refunded.
+        let mut tx = Transaction::new_transfer(1, 0, sender.address(), to, 500, 100_000, 2);
+        tx.sign(&sender);
+        let receipt = state.apply_transaction(&tx, &BLOCK).unwrap();
+        assert!(receipt.success);
+        assert_eq!(receipt.gas_used, 21_000);
+        assert_eq!(receipt.fee, 42_000);
+        assert_eq!(
+            state.get_balance(&sender.address()),
+            1_000_000 - 500 - 42_000
+        );
+        assert_eq!(state.get_balance(&to), 500);
+    }
+
+    #[test]
+    fn test_invalid_transactions_change_nothing() {
+        let mut state = temp_state();
+        let sender = funded(&mut state, 1_000_000);
+        let to = [9u8; 32];
+
+        let mut wrong_chain = Transaction::new_transfer(99, 0, sender.address(), to, 1, 21_000, 1);
+        wrong_chain.sign(&sender);
+        assert!(matches!(
+            state.apply_transaction(&wrong_chain, &BLOCK),
+            Err(StateError::InvalidChainId {
+                expected: 1,
+                got: 99
+            })
+        ));
+
+        let mut low_gas = Transaction::new_transfer(1, 0, sender.address(), to, 1, 20_999, 1);
+        low_gas.sign(&sender);
+        assert!(matches!(
+            state.apply_transaction(&low_gas, &BLOCK),
+            Err(StateError::IntrinsicGasTooLow { .. })
+        ));
+
+        let mut free = Transaction::new_transfer(1, 0, sender.address(), to, 1, 21_000, 0);
+        free.sign(&sender);
+        assert!(state.apply_transaction(&free, &BLOCK).is_err());
+
+        let reward = Transaction::new_system_reward(1, 0, to, 1_000);
+        assert!(state.apply_transaction(&reward, &BLOCK).is_err());
+
+        let account = state.get_account(&sender.address());
+        assert_eq!(account.balance, 1_000_000);
+        assert_eq!(account.nonce, 0);
+        assert_eq!(state.get_balance(&to), 0);
+    }
+
+    #[test]
+    fn test_reverted_call_rolls_back_value_and_storage() {
+        let mut state = temp_state();
+        let contract = [5u8; 32];
+        install_test_contract(&mut state, contract);
+        let sender = funded(&mut state, 10_000_000);
+
+        let mut tx = Transaction::new_call(
+            1,
+            0,
+            sender.address(),
+            contract,
+            1_000,
+            b"fail".to_vec(),
+            200_000,
+            1,
+        );
+        tx.sign(&sender);
+        let receipt = state.apply_transaction(&tx, &BLOCK).unwrap();
+        assert!(!receipt.success);
+        assert!(receipt.error.unwrap().contains("reverted"));
+
+        let after = state.get_account(&sender.address());
+        assert_eq!(after.nonce, 1, "nonce is consumed even on failure");
+        assert_eq!(
+            after.balance,
+            10_000_000 - receipt.fee,
+            "value is returned, only gas is paid"
+        );
+        let contract_acc = state.get_account(&contract);
+        assert_eq!(contract_acc.balance, 0);
+        assert!(
+            contract_acc.storage.is_empty(),
+            "storage writes are rolled back"
+        );
+    }
+
+    #[test]
+    fn test_successful_call_moves_value_and_charges_vm_gas() {
+        let mut state = temp_state();
+        let contract = [5u8; 32];
+        install_test_contract(&mut state, contract);
+        let sender = funded(&mut state, 10_000_000);
+
+        let mut tx = Transaction::new_call(
+            1,
+            0,
+            sender.address(),
+            contract,
+            1_000,
+            b"ok".to_vec(),
+            200_000,
+            1,
+        );
+        tx.sign(&sender);
+        let receipt = state.apply_transaction(&tx, &BLOCK).unwrap();
+        assert!(receipt.success, "{:?}", receipt.error);
+        assert!(
+            receipt.gas_used > 21_000,
+            "VM gas is charged on top of intrinsic gas"
+        );
+        assert_eq!(state.get_balance(&contract), 1_000);
+        assert_eq!(
+            state.get_balance(&sender.address()),
+            10_000_000 - 1_000 - receipt.fee
+        );
+    }
+
+    /// Contract whose `pay` sends `amount` to `to_id`, then halts.
+    fn install_payer(state: &mut WorldState, addr: Address, to_id: Option<u64>, amount: u64) {
+        let mut instructions = Vec::new();
+        match to_id {
+            Some(id) => instructions.push(Instruction::with_operand(OpCode::Push, id)),
+            None => instructions.push(Instruction::new(OpCode::Caller)),
+        }
+        instructions.push(Instruction::with_operand(OpCode::Push, amount));
+        instructions.push(Instruction::new(OpCode::Transfer));
+        instructions.push(Instruction::new(OpCode::Halt));
+        let mut function_table = std::collections::BTreeMap::new();
+        function_table.insert("pay".to_string(), 0);
+        let compiled = CompiledContract {
+            name: "Payer".to_string(),
+            instructions,
+            function_table,
+            state_slots: Default::default(),
+        };
+        let mut account = Account::new();
+        account.code = bincode::serialize(&compiled).unwrap();
+        state.set_account(&addr, account);
+        state.register_id(&addr).unwrap();
+    }
+
+    #[test]
+    fn test_contract_transfer_reaches_real_account() {
+        let mut state = temp_state();
+        let contract = [5u8; 32];
+        install_payer(&mut state, contract, None, 400);
+        let sender = funded(&mut state, 10_000_000);
+
+        // Send 1,000 in; the contract pays 400 back to caller().
+        let mut tx = Transaction::new_call(
+            1,
+            0,
+            sender.address(),
+            contract,
+            1_000,
+            b"pay".to_vec(),
+            200_000,
+            1,
+        );
+        tx.sign(&sender);
+        let receipt = state.apply_transaction(&tx, &BLOCK).unwrap();
+        assert!(receipt.success, "{:?}", receipt.error);
+        assert_eq!(state.get_balance(&contract), 600);
+        assert_eq!(
+            state.get_balance(&sender.address()),
+            10_000_000 - 600 - receipt.fee
+        );
+    }
+
+    #[test]
+    fn test_contract_transfer_to_unknown_id_fails_and_rolls_back() {
+        let mut state = temp_state();
+        let contract = [5u8; 32];
+        install_payer(&mut state, contract, Some(0xdead_beef), 400);
+        let sender = funded(&mut state, 10_000_000);
+
+        let mut tx = Transaction::new_call(
+            1,
+            0,
+            sender.address(),
+            contract,
+            1_000,
+            b"pay".to_vec(),
+            200_000,
+            1,
+        );
+        tx.sign(&sender);
+        let receipt = state.apply_transaction(&tx, &BLOCK).unwrap();
+        assert!(!receipt.success);
+        assert!(receipt.error.unwrap().contains("unknown account id"));
+        assert_eq!(state.get_balance(&contract), 0, "value sent in is returned");
+        assert_eq!(
+            state.get_balance(&sender.address()),
+            10_000_000 - receipt.fee
+        );
+    }
+
+    #[test]
+    fn test_account_id_collisions_are_rejected() {
+        let mut state = temp_state();
+        let sender = funded(&mut state, 1_000_000);
+
+        // Another address sharing the sender's first 8 bytes claims the id first.
+        let mut impostor = sender.address();
+        impostor[31] ^= 0xff;
+        state.register_id(&impostor).unwrap();
+        assert!(state.register_id(&sender.address()).is_err());
+
+        let mut tx = Transaction::new_transfer(1, 0, sender.address(), [9u8; 32], 1, 21_000, 1);
+        tx.sign(&sender);
+        assert!(state.apply_transaction(&tx, &BLOCK).is_err());
+        assert_eq!(state.get_account(&sender.address()).nonce, 0);
+    }
+
+    #[test]
+    fn test_transfer_to_forged_address_cannot_squat_an_id() {
+        let mut state = temp_state();
+        let attacker = funded(&mut state, 1_000_000);
+        let victim = funded(&mut state, 1_000_000);
+
+        let mut forged = victim.address();
+        forged[31] ^= 0xff;
+        let mut squat = Transaction::new_transfer(1, 0, attacker.address(), forged, 0, 21_000, 1);
+        squat.sign(&attacker);
+        assert!(state.apply_transaction(&squat, &BLOCK).unwrap().success);
+
+        // The victim can still use their account.
+        let mut tx = Transaction::new_transfer(1, 0, victim.address(), [9u8; 32], 1, 21_000, 1);
+        tx.sign(&victim);
+        assert!(state.apply_transaction(&tx, &BLOCK).unwrap().success);
+    }
+
+    #[test]
+    fn test_gas_limit_is_capped() {
+        let mut state = temp_state();
+        let sender = funded(&mut state, u64::MAX / 2);
+        let mut tx =
+            Transaction::new_transfer(1, 0, sender.address(), [9u8; 32], 1, MAX_TX_GAS + 1, 1);
+        tx.sign(&sender);
+        assert!(state.apply_transaction(&tx, &BLOCK).is_err());
+    }
+
+    #[test]
+    fn test_account_ids_persist_across_commit() {
+        let mut state = temp_state();
+        let addr = [3u8; 32];
+        state.register_id(&addr).unwrap();
+        state.commit();
+        assert_eq!(state.lookup_id(thunder_vm::address_id(&addr)), Some(addr));
+        let mut other = addr;
+        other[31] = 4;
+        assert!(state.register_id(&other).is_err());
+    }
+
+    #[test]
+    fn test_init_and_internal_functions_are_not_callable() {
+        let mut state = temp_state();
+        let contract = [5u8; 32];
+        install_test_contract(&mut state, contract);
+        let sender = funded(&mut state, 10_000_000);
+
+        for (nonce, name) in [(0u64, "init"), (1, "_internal")] {
+            let mut tx = Transaction::new_call(
+                1,
+                nonce,
+                sender.address(),
+                contract,
+                0,
+                name.as_bytes().to_vec(),
+                200_000,
+                1,
+            );
+            tx.sign(&sender);
+            let receipt = state.apply_transaction(&tx, &BLOCK).unwrap();
+            assert!(!receipt.success, "{} must not be callable", name);
+        }
+        assert!(state.get_account(&contract).storage.is_empty());
+    }
+
+    #[test]
+    fn test_deploy_runs_init_and_rejects_invalid_bytecode() {
+        let mut state = temp_state();
+        let sender = funded(&mut state, 1_000_000_000);
+
+        let mut bad = Transaction::new_deploy(1, 0, sender.address(), vec![1, 2, 3], 1_000_000, 1);
+        bad.sign(&sender);
+        let receipt = state.apply_transaction(&bad, &BLOCK).unwrap();
+        assert!(!receipt.success);
+        assert!(!state
+            .get_account(&state.derive_contract_address(&sender.address(), 0))
+            .is_contract());
+
+        let source = [7u8; 32];
+        install_test_contract(&mut state, source);
+        let code = state.get_account(&source).code;
+        let mut deploy = Transaction::new_deploy(
+            1,
+            1,
+            sender.address(),
+            code.clone(),
+            53_000 + code.len() as u64 * 200 + 100_000,
+            1,
+        );
+        deploy.sign(&sender);
+        let receipt = state.apply_transaction(&deploy, &BLOCK).unwrap();
+        assert!(receipt.success, "{:?}", receipt.error);
+        let deployed = state.get_account(&state.derive_contract_address(&sender.address(), 1));
+        assert!(deployed.is_contract());
+        assert_eq!(deployed.storage.len(), 1, "init ran at deploy time");
+    }
 
     fn temp_state() -> WorldState {
         let dir = std::env::temp_dir().join(format!("thunder_test_{}", rand::random::<u64>()));
@@ -441,7 +1299,7 @@ mod tests {
     #[test]
     fn test_default_account() {
         let state = temp_state();
-        let addr = [1u8; 20];
+        let addr = [1u8; 32];
         let account = state.get_account(&addr);
         assert_eq!(account.balance, 0);
         assert_eq!(account.nonce, 0);
@@ -450,7 +1308,7 @@ mod tests {
     #[test]
     fn test_set_and_get_account() {
         let mut state = temp_state();
-        let addr = [2u8; 20];
+        let addr = [2u8; 32];
         let mut account = Account::with_balance(1_000_000);
         account.nonce = 5;
         state.set_account(&addr, account.clone());
@@ -470,7 +1328,8 @@ mod tests {
         state.set_account(&sender_kp.address(), Account::with_balance(1_000_000));
 
         // Create and sign a transfer.
-        let mut tx = Transaction::new_transfer(1, 
+        let mut tx = Transaction::new_transfer(
+            1,
             0,
             sender_kp.address(),
             recipient_kp.address(),
@@ -480,7 +1339,7 @@ mod tests {
         );
         tx.sign(&sender_kp);
 
-        let result = state.apply_transaction(&tx);
+        let result = state.apply_transaction(&tx, &BLOCK);
         assert!(result.is_ok());
 
         let sender_acc = state.get_account(&sender_kp.address());
@@ -492,6 +1351,36 @@ mod tests {
     }
 
     #[test]
+    fn test_replayed_transaction_is_rejected() {
+        let mut state = temp_state();
+        let sender_kp = KeyPair::generate();
+        let recipient_kp = KeyPair::generate();
+        state.set_account(&sender_kp.address(), Account::with_balance(1_000_000));
+
+        let mut tx = Transaction::new_transfer(
+            1,
+            0,
+            sender_kp.address(),
+            recipient_kp.address(),
+            500,
+            21_000,
+            1,
+        );
+        tx.sign(&sender_kp);
+
+        assert!(state.apply_transaction(&tx, &BLOCK).is_ok());
+        // Same signed tx again must fail: its nonce is already used.
+        assert!(matches!(
+            state.apply_transaction(&tx, &BLOCK),
+            Err(StateError::InvalidNonce {
+                expected: 1,
+                got: 0
+            })
+        ));
+        assert_eq!(state.get_account(&recipient_kp.address()).balance, 500);
+    }
+
+    #[test]
     fn test_insufficient_balance() {
         let mut state = temp_state();
         let sender_kp = KeyPair::generate();
@@ -499,7 +1388,8 @@ mod tests {
 
         state.set_account(&sender_kp.address(), Account::with_balance(100));
 
-        let mut tx = Transaction::new_transfer(1, 
+        let mut tx = Transaction::new_transfer(
+            1,
             0,
             sender_kp.address(),
             recipient_kp.address(),
@@ -509,10 +1399,67 @@ mod tests {
         );
         tx.sign(&sender_kp);
 
-        let result = state.apply_transaction(&tx);
+        let result = state.apply_transaction(&tx, &BLOCK);
         assert!(matches!(
             result,
             Err(StateError::InsufficientBalance { .. })
         ));
+    }
+
+    #[test]
+    fn test_state_root_covers_the_whole_state() {
+        let a = [1u8; 32];
+        let b = [2u8; 32];
+        // The same final state must give the same root, however it was built.
+        let mut one = temp_state();
+        one.set_account(&a, Account::with_balance(5));
+        one.set_account(&b, Account::with_balance(7));
+        let uncommitted = one.compute_state_root();
+        one.commit();
+        assert_eq!(one.compute_state_root(), uncommitted);
+
+        let mut two = temp_state();
+        two.set_account(&b, Account::with_balance(99));
+        two.commit();
+        two.set_account(&b, Account::with_balance(7));
+        two.commit();
+        two.set_account(&a, Account::with_balance(5));
+        assert_eq!(two.compute_state_root(), uncommitted);
+
+        // A difference in an account no recent block touched still shows.
+        let mut three = temp_state();
+        three.set_account(&a, Account::with_balance(6));
+        three.commit();
+        three.set_account(&b, Account::with_balance(7));
+        assert_ne!(three.compute_state_root(), uncommitted);
+    }
+
+    #[test]
+    fn test_state_root_ignores_storage_insertion_order() {
+        let root = |keys: &[u8]| {
+            let mut state = temp_state();
+            let mut account = Account::new();
+            for k in keys {
+                account.storage.insert(vec![*k], vec![*k]);
+            }
+            state.set_account(&[1; 32], account);
+            state.compute_state_root()
+        };
+        let forward: Vec<u8> = (0..50).collect();
+        let backward: Vec<u8> = (0..50).rev().collect();
+        assert_eq!(root(&forward), root(&backward));
+    }
+
+    #[test]
+    fn test_discard_restores_the_committed_state() {
+        let mut state = temp_state();
+        state.set_account(&[1; 32], Account::with_balance(5));
+        state.commit();
+        let root = state.compute_state_root();
+        state.set_account(&[1; 32], Account::with_balance(6));
+        state.system_contracts.insert("X".into(), [3; 32]);
+        state.discard();
+        assert_eq!(state.compute_state_root(), root);
+        assert_eq!(state.get_balance(&[1; 32]), 5);
     }
 }

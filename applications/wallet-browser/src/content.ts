@@ -1,27 +1,22 @@
-// Inject the inject.ts script into the main DOM
-const script = document.createElement('script');
-script.src = chrome.runtime.getURL('assets/inject.js');
-(document.head || document.documentElement).appendChild(script);
+// Relays requests between the page and the background worker. The page is
+// untrusted: everything is validated in background.ts.
+// This file must not import anything: content scripts are not ES modules.
 
-// Relay messages from the injected script to the background service worker
-window.addEventListener('message', (event) => {
-  if (event.source !== window || !event.data || event.data.type !== 'THUNDER_REQUEST') {
-    return;
-  }
+const post = (message: object) => window.postMessage(message, window.location.origin)
 
-  // Send to background script
-  chrome.runtime.sendMessage(
-    { method: event.data.method, params: event.data.params },
-    (response: any) => {
-      // Send the response back to the injected script
-      window.postMessage(
-        {
-          type: 'THUNDER_RESPONSE',
-          id: event.data.id,
-          result: response
-        },
-        '*'
-      );
-    }
-  );
-});
+window.addEventListener('message', event => {
+  if (event.source !== window || event.data?.type !== 'THUNDER_REQUEST') return
+  const { id, method, params } = event.data
+  chrome.runtime.sendMessage({ type: 'THUNDER_DAPP_REQUEST', id, method, params }).then(
+    answer => {
+      // { pending: true } means the user is deciding; the answer arrives below.
+      if (!answer?.pending) post({ type: 'THUNDER_RESPONSE', id, result: answer?.result, error: answer?.error })
+    },
+    () => post({ type: 'THUNDER_RESPONSE', id, error: 'Thunder Wallet is unavailable; reload the page' }),
+  )
+})
+
+chrome.runtime.onMessage.addListener(msg => {
+  if (msg?.type !== 'THUNDER_DAPP_RESULT') return
+  post({ type: 'THUNDER_RESPONSE', id: msg.id, result: msg.result, error: msg.error })
+})

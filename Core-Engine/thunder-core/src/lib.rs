@@ -8,8 +8,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod block;
+pub mod codec;
 pub mod crypto;
+pub mod evidence;
 pub mod merkle;
 pub mod state;
+pub mod state_hash;
 pub mod storage;
 pub mod transaction;

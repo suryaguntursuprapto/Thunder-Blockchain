@@ -119,6 +119,13 @@ pub enum OpCode {
     // ── Assertions ─────────────────────────────────────────────────────
     /// Require condition (revert if top of stack is 0).
     Require = 0xA0,
+
+    // ── Storage layout ─────────────────────────────────────────────────
+    // NOTE: new variants must be appended at the end so existing bincode-
+    // serialized bytecode keeps decoding to the same opcodes.
+    /// Pop (slot, key), push the storage key of `map[slot][key]`
+    /// (domain-separated SHA3-256, see `vm::map_storage_key`).
+    MapKey = 0xB0,
 }
 
 impl OpCode {
@@ -178,6 +185,8 @@ impl OpCode {
             0x90 => Some(Self::Log),
 
             0xA0 => Some(Self::Require),
+
+            0xB0 => Some(Self::MapKey),
 
             _ => None,
         }
@@ -244,6 +253,7 @@ mod tests {
             OpCode::Caller,
             OpCode::Log,
             OpCode::Require,
+            OpCode::MapKey,
         ];
         for op in opcodes {
             let byte = op.to_byte();

@@ -38,13 +38,17 @@ pub fn gas_cost(opcode: OpCode) -> u64 {
         OpCode::SStore => 5_000,
 
         // Blockchain context — moderate.
-        OpCode::Caller | OpCode::Timestamp | OpCode::BlockHeight | OpCode::SelfAddress | OpCode::CallValue => 2,
+        OpCode::Caller
+        | OpCode::Timestamp
+        | OpCode::BlockHeight
+        | OpCode::SelfAddress
+        | OpCode::CallValue => 2,
         OpCode::Balance => 100,
         OpCode::Transfer => 9_000,
 
         // Data & Cryptography.
         OpCode::PushBytes => 3,
-        OpCode::Hash | OpCode::Keccak256 => 30,
+        OpCode::Hash | OpCode::Keccak256 | OpCode::MapKey => 30,
         OpCode::VerifySig => 3_000,
 
         // Events.
@@ -138,13 +142,17 @@ impl GasMarket {
         if block_gas_used > self.target_gas_per_block {
             let gas_used_delta = block_gas_used - self.target_gas_per_block;
             let fee_delta = std::cmp::max(
-                (self.current_base_fee * gas_used_delta) / self.target_gas_per_block / self.base_fee_max_change_denominator,
+                (self.current_base_fee * gas_used_delta)
+                    / self.target_gas_per_block
+                    / self.base_fee_max_change_denominator,
                 1,
             );
             self.current_base_fee + fee_delta
         } else {
             let gas_used_delta = self.target_gas_per_block - block_gas_used;
-            let fee_delta = (self.current_base_fee * gas_used_delta) / self.target_gas_per_block / self.base_fee_max_change_denominator;
+            let fee_delta = (self.current_base_fee * gas_used_delta)
+                / self.target_gas_per_block
+                / self.base_fee_max_change_denominator;
             self.current_base_fee.saturating_sub(fee_delta)
         }
     }

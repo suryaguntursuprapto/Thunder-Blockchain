@@ -16,10 +16,13 @@ async function run() {
         return;
     }
 
-    // 2. Generate the Genesis Wallet (which has 1B THDR)
-    const seed = new Uint8Array(32);
-    seed[31] = 1; // 000...001
-    const wallet = new Wallet(seed);
+    // 2. Load a funded developer wallet (fund it from the testnet faucet).
+    const secret = process.env.THUNDER_SECRET;
+    if (!secret || !/^[0-9a-fA-F]{64}$/.test(secret)) {
+        console.error("❌ Set THUNDER_SECRET to a funded wallet's 32-byte hex secret key.");
+        return;
+    }
+    const wallet = new Wallet(new Uint8Array(Buffer.from(secret, 'hex')));
     console.log("🔑 Developer Wallet Address:", wallet.getAddressHex());
 
     // 3. Load the ThunderScript file
@@ -40,7 +43,7 @@ async function run() {
     // 5. Deploy the Contract
     console.log("🚀 Deploying Contract to the blockchain...");
     try {
-        const txHash = await Contract.deploy(provider, wallet, compiledBytecode, 100000n, 1n);
+        const txHash = await Contract.deploy(provider, wallet, compiledBytecode, undefined, 1n);
         console.log("✅ Deployment Transaction Sent! TxHash:", txHash);
         
         // Normally we'd wait for consensus here, but since this is an example:

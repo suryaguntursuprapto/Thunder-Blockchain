@@ -53,18 +53,18 @@ This project uses dual licensing and is being structured into the following modu
 
 ### 🏛️ Directed Acyclic Graph (DAG) aBFT Consensus
 - **Virtual Voting**: Nodes do not need to send voting messages across the network. By gossiping "Events" containing 2 hashes (Self-Parent & Other-Parent), every node can mathematically calculate what everyone else would vote for.
-- **Leaderless**: No block producers or leaders to attack. All nodes produce events continually.
-- **Absolute Finality**: Transactions reach 100% mathematical finality without probabilistic rollbacks.
+- **Leaderless ordering**: Every validator creates events; each node derives the same blocks from them.
+- **Finality**: A block is final once validators holding more than 2/3 of the stake have signed it. This is safe while less than 1/3 of the stake is dishonest. If 1/3 or more is offline, the chain stops until it returns; it does not split.
 
 ### 🔐 Cryptography & Storage
-- **Ed25519 Signatures**: Ultra-fast signature verification using `ed25519-dalek`.
-- **SHA-256 State Roots**: Strong 256-bit cryptographic Merkle Trees for state validation.
+- **Hybrid signatures**: Ed25519 together with ML-DSA-65; both must be valid.
+- **State roots**: Each block commits to the entire state with an incremental lattice hash (LtHash over SHAKE256).
 - **RocksDB State**: High-performance multithreaded raw block and world-state persistent storage (`rust-rocksdb`) built natively via C++ bindings for blazing fast disk I/O.
 
 ### 🌐 Peer-to-Peer Network
-- **LibP2P Integration**: Secure and modular networking via `libp2p`.
-- **GossipSub Integration**: Decentralized event propagation with mesh networking.
-- **Kademlia DHT**: Node discovery without centralized bootstrap servers.
+- **Encrypted links**: Every connection starts with a hybrid (classical + post-quantum) handshake in which both sides prove their node key. Nodes of a different network are refused.
+- **Event gossip**: Nodes send each other the consensus events the other side lacks; blocks and their certificates are synced the same way.
+- **Peer discovery**: A node starts from the addresses passed with `--bootnode` and learns more from its peers. It only passes on addresses it has connected to itself, keeps at most 8 addresses and 2 incoming connections per IP address, and gives validators of the current committee priority, so one machine cannot surround it with its own nodes. Bootnodes are always redialed.
 
 ---
 
@@ -76,8 +76,8 @@ This project uses dual licensing and is being structured into the following modu
 - **✅ Phase 2: High Performance Engine**
   Implementation of multithreading state querying and the transition to high-throughput RocksDB caching architectures.
   
-- **✅ Phase 3: Cross-Chain Validation**
-  Deployment of the `thunder-relayer` Ethereum Bridge oracle natively wired via JSON-RPC, featuring VM-level Cryptographic bridging (`VerifySig`, `MStore`).
+- **🚧 Phase 3: Cross-Chain Validation**
+  VM-level cryptography for bridging is in place (`VerifySig`, `Keccak256`, `MStore`). The Ethereum bridge itself is **not implemented**: `thunder-relayer` is a skeleton that refuses to start, and the node has no mint endpoint for bridged assets.
   
 - **✅ Phase 4: Decentralized Testnet deployment**
   Production-grade 3-Node distributed matrix execution powered locally by native Docker Compose isolated topologies.
@@ -108,44 +108,165 @@ cargo build --release
 
 ### Running the Node
 ```bash
-# Start a node with the CLI
-cargo run -p thunder-cli -- node start --port 9000
+# 1. Create a node key once, encrypted with a password (asked for twice)
+mkdir -p secrets
+cargo run -p thunder-cli -- node keystore --out secrets/node.keystore
 
-# Start a JSON-RPC Server
-cargo run -p thunder-rpc
+# 2. Start a node with the CLI (JSON-RPC binds to 127.0.0.1:8080 by default)
+cargo run -p thunder-cli -- node start --port 9000 --keystore secrets/node.keystore
 ```
+
+The keystore is encrypted with scrypt (128 MiB) and XChaCha20-Poly1305 and only its
+owner can read the file; the password is asked for at start, or read from
+`--password-file` or `THUNDER_KEYSTORE_PASSWORD` for unattended starts. An existing
+plain key can be encrypted with `node keystore --secret-file <file> --out <keystore>`.
+`--secret-file` still works, but warns that the key is not encrypted. `tx` and
+`wallet` take `--keystore` too.
+
+Without `--genesis` the node starts a network of its own, with itself as the only
+validator. Its genesis is written to `<data-dir>/genesis.json` on the first start and
+read from there afterwards.
+
+### Running a Network of Several Nodes
+All nodes must use the same genesis file. It lists the first validators by public
+key (printed by `wallet create`); nobody has to share a secret key. It also holds the
+network's rules and the compiled system contracts, so every node, whatever version
+built it, derives the same block 0.
+
+```bash
+# 1. Once, on any machine; then copy genesis.json to every node
+thunder-cli node genesis --chain-id 4242 --out genesis.json \
+  --validator <public-key-1> --validator <public-key-2> \
+  --validator <public-key-3> --validator <public-key-4>
+#    It prints the network id (the hash of block 0). Publish it with the file.
+
+# 2. On every node, listing the addresses of some others
+thunder-cli node start --genesis genesis.json --genesis-hash <network-id> \
+  --secret-file secrets/node_secret --p2p-host 0.0.0.0 --port 9000 \
+  --bootnode 203.0.113.10:9000
+```
+
+- **Chain id:** a transaction signed for one network is valid on every network with
+  the same chain id, so give each network its own. 100 is the Thunder testnet, the
+  chain the browser wallet signs for.
+- **Rules** (`params` in the file, flags of `node genesis`): `--min-stake` (THDR,
+  default 1000), `--epoch-rounds` (default 200), `--block-subsidy` (THDR per block,
+  default 0.01; half goes to a validator picked by stake, half is burned with half the
+  fees), `--slash-percent` (default 10) and `--unbonding-epochs` (default 2, at least
+  2). `--validator-stake` and
+  `--validator-balance` set what each validator starts with (default: 200,000,000 THDR
+  staked and 1,000,000,000 spendable, split equally); `--account ADDRESS=THDR` funds
+  any other account, such as a treasury or a faucet. Every node checks the file before
+  it starts.
+- `--genesis-hash` makes a node refuse a genesis file that is not the network's,
+  before it writes anything. Nodes of other networks cannot connect either: the P2P
+  handshake is signed over the network id.
+- Use at least 4 validators with equal stake: that is the smallest network that
+  keeps running when one of them fails.
+- P2P listens on `127.0.0.1` unless `--p2p-host` says otherwise.
+- A node whose key is not a validator follows the chain. It becomes a validator by
+  staking at least the minimum stake with that key, which takes effect in the next
+  epoch:
+  `thunder-cli tx --rpc-url http://127.0.0.1:8080 --chain-id 4242 --keystore secrets/node.keystore stake --amount 1000`.
+  While a stake, an unstake or an unbonding waits for an epoch to end, validators keep
+  the rounds going even when there are no transactions; otherwise an idle network
+  rests.
+- **Unstaking** (`tx unstake`) withdraws all of the stake, genesis stake included, and
+  the validator leaves the committee at the next epoch. The coins are paid out (as a
+  `StakeRelease` transaction) at the end of the `--unbonding-epochs`-th epoch after the
+  unstake (default 2); until then they can still be slashed, so a validator cannot
+  escape punishment by unstaking. The last validator cannot unstake.
+- Never run two nodes with the same key: they sign conflicting events. That is
+  punished like an attack: the slash percent of the validator's stake, unbonding coins
+  included, is burned and its address can never be a validator again. The rest of its
+  stake can still be unstaked.
+- Data directories and genesis files of older versions are refused. They are not
+  deleted; create a new genesis file and pass a new `--data-dir`.
+
+### Sending Transactions with the CLI
+`wallet`, `tx` and `contract` talk to the node at `--rpc-url` (or `THUNDER_RPC_URL`;
+default `http://127.0.0.1:8080`). They sign for the chain id that node reports; pass
+`--chain-id` (or `THUNDER_CHAIN_ID`) whenever the node is not your own, and the CLI
+refuses to sign if the node is on another chain. The gas price is the node's
+suggestion unless `--gas-price` is given.
+
+### Checking a Running Node
+```bash
+thunder-cli node status            # height, epoch, peers, mempool, role
+thunder-cli tx send --to <address> --amount 2.5   # amounts in THDR; asks for the key
+curl http://127.0.0.1:8080/health  # 200 while the node works, 503 once it cannot
+curl http://127.0.0.1:8080/metrics # Prometheus: height, epoch, peers, mempool, …
+```
+A request that hits an internal error gets JSON-RPC error -32603 instead of a dropped
+connection, and is counted in `thunder_rpc_internal_errors_total`.
+
+### Tests and Fuzzing
+The Rust version is pinned in `rust-toolchain.toml` (rustup installs it), so local
+builds and CI see the same lints. CI also runs the Go, website and wallet checks on
+every push.
+```bash
+cargo test --workspace   # includes a crash test that kills the node with SIGKILL
+# The fuzz tests run a short session by default. For a longer one:
+THUNDER_FUZZ_ITERS=20000 cargo test -p thunder-network fuzz
+# A failure prints the seed that replays it:
+THUNDER_FUZZ_SEED=<seed> THUNDER_FUZZ_ITERS=1 cargo test -p thunder-network fuzz
+```
+They cover damaged and forged P2P messages fed to a node, random and damaged contracts
+deployed and called through the state machine, random VM programs, and mutated
+ThunderScript sources. They run on stable Rust; no `cargo-fuzz` is needed.
+
+### Running ThunderScan
+The explorer is a Go API (`applications/website/backend`) in front of one node, and a
+React app (`applications/website/frontend`).
+```bash
+cd applications/website/backend && go run .          # API on 127.0.0.1:5050
+cd applications/website/frontend && npm run dev       # explorer on localhost:5173
+```
+The API caches what it asks the node, so visitors do not multiply the node's load.
+It reads `THUNDER_RPC_URL`, `THUNDER_API_ADDR`, `THUNDER_CORS_ORIGINS`,
+`THUNDER_TRUSTED_PROXIES` (reverse proxies whose `X-Forwarded-For` it believes, for
+per-visitor rate limits) and `DB_HOST`/`DB_PORT`/`DB_SSLMODE` besides the `DB_*`
+credentials; see `.env.example`. Without PostgreSQL it keeps verified sources in
+memory. Build the frontend with `VITE_THUNDERSCAN_API=https://your-api` to publish it.
+Every view has its own URL, so links can be shared: `/thunderscan/testnet/block/<height>`,
+`/tx/<hash>`, `/address/<address>`, `/blocks?before=<height>`, `/txs`, `/validators` and
+`/developers` (older `?tx=<hash>` links still work).
 
 ---
 
 ## 📚 API REFERENCE (JSON-RPC 2.0)
 
-Nodes expose a JSON-RPC endpoint at `http://127.0.0.1:8080`.
+Nodes expose a JSON-RPC endpoint at `http://127.0.0.1:8080`. It only listens on
+localhost unless you pass `--rpc-host 0.0.0.0`; do that only behind a firewall or
+reverse proxy.
+
+- **Browsers:** web pages cannot call the RPC unless you allow their origin with
+  `--rpc-cors-origin https://your.site` (repeatable; `*` allows every site). The
+  browser wallet extension is not affected.
+- **Faucet:** `thunder_requestFaucet` pays from the node's own balance, so it is off
+  unless the node is started with `--faucet`. A request may ask for any amount up to
+  `--faucet-max` (THDR, default 1000), once per `--faucet-cooldown` minutes per address
+  (default 60; 0 for no wait). `thunder_faucetInfo` tells a page those limits.
+- **Staking:** `thunder_getValidators` lists the stakers, the slashed addresses and the
+  `unbonding` coins with the epoch each is paid out in.
+- **Amounts** (`value`, `stake`, `balance`, `fee`, `reward`) are decimal strings of
+  nano-THDR (10⁻⁹ THDR): they can exceed what a JavaScript number holds exactly.
+- **Outcomes:** transactions carry `status` (`success`, `failed`, `pending`, or
+  `unknown` for ones finalised before nodes recorded outcomes), `gas_used`, `fee`
+  and `error`. Outcomes are kept by each node; blocks do not commit to them.
 
 **Check Balance:**
 ```json
 {
   "jsonrpc": "2.0",
-  "method": "get_balance",
-  "params": ["<address>"],
+  "method": "thunder_getBalance",
+  "params": { "address": "<address>" },
   "id": 1
 }
 ```
 
-**Send Transaction:**
-```json
-{
-  "jsonrpc": "2.0",
-  "method": "send_transaction",
-  "params": [{
-    "sender": "<address>",
-    "recipient": "<address>",
-    "amount": 1000,
-    "nonce": 1,
-    "signature": "<hex_signature>"
-  }],
-  "id": 2
-}
-```
+**Send Transaction:** transactions are signed on the client with both key types; use
+the SDK in `Core-Engine/thunder-sdk` to build and submit them.
 
 ---
 

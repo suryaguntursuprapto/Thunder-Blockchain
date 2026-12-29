@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use thunder_core::transaction::TransactionKind;
 use tokio::sync::RwLock;
 
 // ── JSON-RPC Types ─────────────────────────────────────────────────────────
@@ -62,32 +63,224 @@ fn derive_contract_address(creator: &thunder_core::crypto::Address, nonce: u64) 
     let mut data = Vec::new();
     data.extend_from_slice(creator);
     data.extend_from_slice(&nonce.to_le_bytes());
-    let hash = thunder_core::crypto::hash_sha256(&data);
-    let mut addr = [0u8; 20];
-    addr.copy_from_slice(&hash[..20]);
+    let addr = thunder_core::crypto::hash_sha3_256(&data);
     thunder_core::crypto::address_to_hex(&addr)
+}
+
+fn hash_hex(hash: &thunder_core::crypto::Hash) -> String {
+    format!("0x{}", thunder_core::crypto::hash_to_hex(hash))
+}
+
+/// A transaction as every RPC method shows it. Amounts are decimal strings:
+/// u64 nano-THDR does not fit in a JavaScript number.
+///
+/// `status` is "pending" outside a block, otherwise "success" or "failed",
+/// or "unknown" for transactions finalised before nodes kept outcomes.
+fn tx_json(
+    tx: &thunder_core::transaction::Transaction,
+    block: Option<&thunder_core::block::BlockHeader>,
+    outcome: Option<&thunder_network::node::TxOutcome>,
+) -> serde_json::Value {
+    let status = match (block, outcome) {
+        (None, _) => "pending",
+        (Some(_), _) if tx.kind.is_system() => "success",
+        (Some(_), Some(o)) if o.success => "success",
+        (Some(_), Some(_)) => "failed",
+        (Some(_), None) => "unknown",
+    };
+    serde_json::json!({
+        "hash": hash_hex(&tx.hash()),
+        "from": thunder_core::crypto::address_to_hex(&tx.from),
+        "to": thunder_core::crypto::address_to_hex(&tx.to),
+        "value": tx.value.to_string(),
+        "nonce": tx.nonce,
+        "gas_limit": tx.gas_limit,
+        "gas_price": tx.gas_price,
+        "kind": format!("{:?}", tx.kind),
+        "contract_address": (tx.kind == TransactionKind::ContractDeploy)
+            .then(|| derive_contract_address(&tx.from, tx.nonce)),
+        "block_height": block.map(|h| h.height),
+        "timestamp": block.map(|h| h.timestamp),
+        "status": status,
+        "gas_used": outcome.map(|o| o.gas_used),
+        "fee": outcome.map(|o| o.fee.to_string()),
+        "error": outcome.and_then(|o| o.error.clone()),
+    })
 }
 
 // ── RPC Context (Infura Foundation) ────────────────────────────────────────
 
 /// Shared state context injected into the RPC Server.
 pub struct RpcContext {
-    pub chain_id: u64,
-    pub genesis_addr: String,
+    /// The node; also the only source of the chain id and network id.
     pub node: std::sync::Arc<std::sync::RwLock<thunder_network::node::Node>>,
+    pub faucet: std::sync::Mutex<FaucetLimiter>,
+    /// Whether `thunder_requestFaucet` may pay out of this node's balance.
+    pub faucet_enabled: bool,
+    /// How much one faucet request may ask for, and how often.
+    pub faucet_limits: FaucetLimits,
+    pub peer_count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Choices of the node operator for the RPC server.
+#[derive(Debug, Clone, Default)]
+pub struct RpcOptions {
+    /// Pay testnet coins from the node's own balance on request. Off by
+    /// default: anyone who can reach the RPC could drain that balance.
+    pub faucet: bool,
+    /// The faucet's largest payout and the wait between payouts to one address.
+    pub faucet_limits: FaucetLimits,
+    /// Web origins whose pages may call the RPC from a browser ("*" for any).
+    /// Empty by default, so a web page the user happens to visit cannot use
+    /// a node on their computer. Browser extensions are not affected.
+    pub cors_origins: Vec<String>,
+    /// Number of connected peers, kept up to date by the P2P layer.
+    pub peer_count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+// ── Faucet limits ──────────────────────────────────────────────────────────
+
+/// Gas budget of a read-only `thunder_call`.
+const VIEW_CALL_GAS: u64 = 5_000_000;
+
+/// Default largest amount one faucet request may pay out (1,000 THDR in nano-THDR).
+pub const FAUCET_MAX_AMOUNT: u64 = 1_000 * 1_000_000_000;
+/// Default wait for a recipient address between faucet payouts.
+pub const FAUCET_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// What the node operator allows the faucet to pay (`--faucet-max`,
+/// `--faucet-cooldown`). Whatever they are, a request picks any amount from
+/// 1 nano-THDR up to `max_amount`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FaucetLimits {
+    /// Largest payout of one request, in nano-THDR.
+    pub max_amount: u64,
+    /// How long one address waits between payouts; zero for no wait.
+    pub cooldown: std::time::Duration,
+}
+
+impl Default for FaucetLimits {
+    fn default() -> Self {
+        Self {
+            max_amount: FAUCET_MAX_AMOUNT,
+            cooldown: FAUCET_COOLDOWN,
+        }
+    }
+}
+
+/// nano-THDR as THDR, exactly: 1500000000 → "1.5".
+fn thdr(nano: u64) -> String {
+    let (whole, fraction) = (nano / 1_000_000_000, nano % 1_000_000_000);
+    if fraction == 0 {
+        return whole.to_string();
+    }
+    let digits = format!("{:09}", fraction);
+    format!("{}.{}", whole, digits.trim_end_matches('0'))
+}
+
+/// The amount of a faucet request: nano-THDR as a decimal string or a number,
+/// or the most allowed when it is left out.
+fn faucet_amount(value: Option<&serde_json::Value>, max: u64) -> Result<u64, ()> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(max),
+        Some(serde_json::Value::String(s))
+            if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            s.parse().map_err(|_| ())
+        }
+        Some(v) => v.as_u64().ok_or(()),
+    }
+}
+/// Most faucet payouts allowed across all recipients per window.
+pub const FAUCET_GLOBAL_MAX_PER_WINDOW: usize = 30;
+pub const FAUCET_GLOBAL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Tracks faucet payouts so the faucet cannot be drained by repeated requests.
+pub struct FaucetLimiter {
+    cooldown: std::time::Duration,
+    last_payout: std::collections::HashMap<thunder_core::crypto::Address, std::time::Instant>,
+    recent: std::collections::VecDeque<std::time::Instant>,
+}
+
+impl Default for FaucetLimiter {
+    fn default() -> Self {
+        Self::new(FAUCET_COOLDOWN)
+    }
+}
+
+impl FaucetLimiter {
+    pub fn new(cooldown: std::time::Duration) -> Self {
+        Self {
+            cooldown,
+            last_payout: Default::default(),
+            recent: Default::default(),
+        }
+    }
+
+    /// How long `addr` still has to wait before its next payout, if at all.
+    pub fn wait_for(
+        &self,
+        addr: &thunder_core::crypto::Address,
+        now: std::time::Instant,
+    ) -> Option<std::time::Duration> {
+        let elapsed = now.duration_since(*self.last_payout.get(addr)?);
+        (elapsed < self.cooldown).then(|| self.cooldown - elapsed)
+    }
+
+    /// Record a payout for `addr` if allowed, otherwise explain why not.
+    pub fn try_acquire(
+        &mut self,
+        addr: &thunder_core::crypto::Address,
+        now: std::time::Instant,
+    ) -> Result<(), String> {
+        while let Some(t) = self.recent.front() {
+            if now.duration_since(*t) >= FAUCET_GLOBAL_WINDOW {
+                self.recent.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.recent.len() >= FAUCET_GLOBAL_MAX_PER_WINDOW {
+            return Err("Faucet is busy, try again in a minute".to_string());
+        }
+        if let Some(wait) = self.wait_for(addr, now) {
+            let minutes = wait.as_secs() / 60 + 1;
+            return Err(format!(
+                "Faucet cooldown: try again in {} minute(s)",
+                minutes
+            ));
+        }
+        // Drop expired entries so the map cannot grow without bound.
+        let cooldown = self.cooldown;
+        self.last_payout
+            .retain(|_, t| now.duration_since(*t) < cooldown);
+        self.last_payout.insert(*addr, now);
+        self.recent.push_back(now);
+        Ok(())
+    }
+
+    /// Undo a payout reservation (e.g. when the tx was rejected).
+    pub fn release(&mut self, addr: &thunder_core::crypto::Address) {
+        self.last_payout.remove(addr);
+        self.recent.pop_back();
+    }
 }
 
 impl RpcContext {
-    pub fn new(
-        chain_id: u64,
-        genesis_addr: String,
-        node: std::sync::Arc<std::sync::RwLock<thunder_network::node::Node>>,
-    ) -> Self {
+    pub fn new(node: std::sync::Arc<std::sync::RwLock<thunder_network::node::Node>>) -> Self {
         Self {
-            chain_id,
-            genesis_addr,
             node,
+            faucet: std::sync::Mutex::new(FaucetLimiter::default()),
+            faucet_enabled: false,
+            faucet_limits: FaucetLimits::default(),
+            peer_count: Arc::default(),
         }
+    }
+
+    /// Use these faucet limits from now on; payouts so far are forgotten.
+    pub fn set_faucet_limits(&mut self, limits: FaucetLimits) {
+        self.faucet_limits = limits;
+        self.faucet = std::sync::Mutex::new(FaucetLimiter::new(limits.cooldown));
     }
 }
 
@@ -104,23 +297,55 @@ impl RpcHandler {
         match request.method.as_str() {
             "thunder_chainId" => JsonRpcResponse::success(
                 request.id,
-                serde_json::json!({ "chain_id": context.chain_id }),
+                serde_json::json!({ "chain_id": context.node.read().unwrap().chain_id }),
             ),
 
             "thunder_getSystemInfo" => {
                 let node = context.node.read().unwrap();
                 let state = node.state.read().unwrap();
-                
+
                 // Collect system contracts as a JSON object
                 let mut contracts_json = serde_json::Map::new();
                 for (name, address) in &state.system_contracts {
-                    contracts_json.insert(name.clone(), serde_json::json!(thunder_core::crypto::address_to_hex(address)));
+                    contracts_json.insert(
+                        name.clone(),
+                        serde_json::json!(thunder_core::crypto::address_to_hex(address)),
+                    );
                 }
 
+                let p = node.params;
                 JsonRpcResponse::success(
                     request.id,
                     serde_json::json!({
+                        "chain_id": node.chain_id,
+                        "network_id": format!("0x{}", hex::encode(node.network_id())),
+                        "params": {
+                            "min_stake": p.min_stake.to_string(),
+                            "epoch_rounds": p.epoch_rounds,
+                            "block_subsidy": p.block_subsidy.to_string(),
+                            "slash_percent": p.slash_percent,
+                            "unbonding_epochs": p.unbonding_epochs,
+                        },
                         "system_contracts": contracts_json,
+                    }),
+                )
+            }
+
+            "thunder_nodeStatus" => {
+                let node = context.node.read().unwrap();
+                JsonRpcResponse::success(
+                    request.id,
+                    serde_json::json!({
+                        "chain_id": node.chain_id,
+                        "network_id": format!("0x{}", hex::encode(node.network_id())),
+                        "height": node.height(),
+                        "epoch": node.consensus.epoch,
+                        "round": node.consensus.last_decided_round(),
+                        "mempool": node.mempool.len(),
+                        "peers": context.peer_count.load(std::sync::atomic::Ordering::Relaxed),
+                        "is_validator": node.is_validator(),
+                        "committee_size": node.consensus.committee().count(),
+                        "faucet": context.faucet_enabled,
                     }),
                 )
             }
@@ -171,9 +396,9 @@ impl RpcHandler {
                         .read()
                         .unwrap()
                         .get_account(&addr);
-                    
+
                     let is_contract = !account.code.is_empty();
-                    
+
                     JsonRpcResponse::success(
                         request.id,
                         serde_json::json!({
@@ -249,17 +474,10 @@ impl RpcHandler {
                     .and_then(|v| v.as_str())
                     .unwrap_or("0x0");
 
+                // Next usable nonce, including the sender's pending mempool txs.
                 let mut nonce = 0;
                 if let Ok(addr) = thunder_core::crypto::address_from_hex(address_str) {
-                    let account = context
-                        .node
-                        .read()
-                        .unwrap()
-                        .state
-                        .read()
-                        .unwrap()
-                        .get_account(&addr);
-                    nonce = account.nonce;
+                    nonce = context.node.read().unwrap().next_nonce(&addr);
                 }
 
                 JsonRpcResponse::success(
@@ -270,13 +488,11 @@ impl RpcHandler {
 
             "thunder_gasPrice" => {
                 let node = context.node.read().unwrap();
-                // Dynamic EIP-1559 logic: Base 1 Gwei + 5 Gwei penalty per pending mempool transaction (Congestion/Difficulty)
-                let congestion_penalty = (node.mempool.len() as u64) * 5;
-                let dynamic_gwei = 1 + congestion_penalty;
-                JsonRpcResponse::success(
-                    request.id,
-                    serde_json::json!({ "gas_price": dynamic_gwei }),
-                )
+                // A suggestion, in nano-THDR per gas: the minimum, plus 5 for
+                // every pending transaction so a busy mempool is outbid.
+                let suggested = thunder_core::state::MIN_GAS_PRICE
+                    .saturating_add((node.mempool.len() as u64).saturating_mul(5));
+                JsonRpcResponse::success(request.id, serde_json::json!({ "gas_price": suggested }))
             }
 
             "thunder_sendTransaction" => {
@@ -289,20 +505,26 @@ impl RpcHandler {
                 let parse_res = hex::decode(data)
                     .map_err(|_| "Invalid Hex")
                     .and_then(|bytes| {
-                        bincode::deserialize::<thunder_core::transaction::Transaction>(&bytes)
-                            .map_err(|_| "Deserialization failed")
+                        thunder_core::codec::decode::<thunder_core::transaction::Transaction>(
+                            &bytes,
+                        )
+                        .map_err(|_| "Deserialization failed")
                     });
 
                 match parse_res {
                     Ok(tx) => {
-                        if tx.chain_id != context.chain_id {
+                        let chain_id = context.node.read().unwrap().chain_id;
+                        if tx.chain_id != chain_id {
                             return JsonRpcResponse::error(
                                 request.id,
                                 -32000,
-                                &format!("Invalid Chain ID. Expected {}, got {}", context.chain_id, tx.chain_id),
+                                &format!(
+                                    "Invalid Chain ID. Expected {}, got {}",
+                                    chain_id, tx.chain_id
+                                ),
                             );
                         }
-                        
+
                         let hash = thunder_core::crypto::hash_to_hex(&tx.hash());
                         match context.node.write().unwrap().add_transaction(tx) {
                             Ok(_) => JsonRpcResponse::success(
@@ -316,188 +538,181 @@ impl RpcHandler {
                 }
             }
 
-            "thunder_registerValidator" => {
-                let address_hex = request
-                    .params
-                    .get("address")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let pubkey_hex = request
-                    .params
-                    .get("public_key")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let stake = request
-                    .params
-                    .get("stake")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-
-                match (
-                    thunder_core::crypto::address_from_hex(address_hex),
-                    hex::decode(pubkey_hex),
-                ) {
-                    (Ok(addr), Ok(pk_bytes)) if pk_bytes.len() == 32 => {
-                        let mut pk = [0u8; 32];
-                        pk.copy_from_slice(&pk_bytes);
-
-                        let mut n = context.node.write().unwrap();
-
-                        if let Err(e) = n.validator_set.register(addr, pk, stake, 0) {
-                            return JsonRpcResponse::error(request.id, -32000, &e.to_string());
-                        }
-
-                        n.consensus.validators = n
-                            .validator_set
-                            .active_validators()
-                            .iter()
-                            .map(|v| v.address)
-                            .collect();
-
-                        JsonRpcResponse::success(
-                            request.id,
-                            serde_json::json!("Validator Registered Successfully"),
-                        )
-                    }
-                    _ => JsonRpcResponse::error(request.id, -32602, "Invalid address or pubkey"),
-                }
-            }
-
             "thunder_requestFaucet" => {
+                if !context.faucet_enabled {
+                    return JsonRpcResponse::error(
+                        request.id,
+                        -32004,
+                        "the faucet is disabled on this node (start it with --faucet)",
+                    );
+                }
                 let recipient_hex = request
                     .params
                     .get("address")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let requested_amount = request
-                    .params
-                    .get("amount")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(100000);
-                let dynamic_gas = request
-                    .params
-                    .get("gas_price")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(1);
+                let max = context.faucet_limits.max_amount;
+                let requested_amount = match faucet_amount(request.params.get("amount"), max) {
+                    Ok(n) if (1..=max).contains(&n) => n,
+                    _ => {
+                        return JsonRpcResponse::error(
+                            request.id,
+                            -32602,
+                            &format!(
+                                "Faucet amount must be between 0.000000001 and {} THDR ({} nano-THDR)",
+                                thdr(max),
+                                max
+                            ),
+                        );
+                    }
+                };
                 match thunder_core::crypto::address_from_hex(recipient_hex) {
                     Ok(to_addr) => {
-                        let mut n = context.node.write().unwrap();
-                        let unique_nonce = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
+                        if let Err(e) = context
+                            .faucet
+                            .lock()
                             .unwrap()
-                            .subsec_nanos() as u64;
-                        let mut tx = thunder_core::transaction::Transaction::new_transfer(1, 
-                            unique_nonce,
-                            n.key_pair.address(),
+                            .try_acquire(&to_addr, std::time::Instant::now())
+                        {
+                            return JsonRpcResponse::error(request.id, -32005, &e);
+                        }
+
+                        let mut n = context.node.write().unwrap();
+                        let faucet_addr = n.key_pair.address();
+                        let nonce = n.next_nonce(&faucet_addr);
+                        // Gas price is fixed: the requester must not choose how
+                        // much of the faucet's balance is spent on fees.
+                        // Signed for the chain the node is on, which is the one it accepts.
+                        let mut tx = thunder_core::transaction::Transaction::new_transfer(
+                            n.chain_id,
+                            nonce,
+                            faucet_addr,
                             to_addr,
                             requested_amount,
                             21000,
-                            dynamic_gas,
+                            1,
                         );
-                        // Node securely signs testnet funds with the master Genesis KeyPair
                         tx.sign(&n.key_pair);
                         let hash = thunder_core::crypto::hash_to_hex(&tx.hash());
                         match n.add_transaction(tx) {
                             Ok(_) => JsonRpcResponse::success(
                                 request.id,
-                                serde_json::json!({ "tx_hash": format!("0x{}", hash), "amount": requested_amount }),
+                                serde_json::json!({ "tx_hash": format!("0x{}", hash), "amount": requested_amount.to_string() }),
                             ),
-                            Err(e) => JsonRpcResponse::error(request.id, -32001, &e),
+                            Err(e) => {
+                                context.faucet.lock().unwrap().release(&to_addr);
+                                JsonRpcResponse::error(request.id, -32001, &e)
+                            }
                         }
                     }
                     Err(_) => JsonRpcResponse::error(request.id, -32602, "Invalid Address Format"),
                 }
             }
 
+            // What the faucet allows, so a page can offer exactly that; with an
+            // address, also how long that address still has to wait.
+            "thunder_faucetInfo" => {
+                if !context.faucet_enabled {
+                    return JsonRpcResponse::success(
+                        request.id,
+                        serde_json::json!({ "enabled": false }),
+                    );
+                }
+                let wait = match request.params.get("address").and_then(|v| v.as_str()) {
+                    None => None,
+                    Some(hex) => match thunder_core::crypto::address_from_hex(hex) {
+                        Ok(addr) => context
+                            .faucet
+                            .lock()
+                            .unwrap()
+                            .wait_for(&addr, std::time::Instant::now()),
+                        Err(_) => {
+                            return JsonRpcResponse::error(
+                                request.id,
+                                -32602,
+                                "Invalid Address Format",
+                            )
+                        }
+                    },
+                };
+                let node = context.node.read().unwrap();
+                let address = node.key_pair.address();
+                let balance = node.state.read().unwrap().get_balance(&address);
+                let limits = context.faucet_limits;
+                JsonRpcResponse::success(
+                    request.id,
+                    serde_json::json!({
+                        "enabled": true,
+                        "max_amount": limits.max_amount.to_string(),
+                        "cooldown_secs": limits.cooldown.as_secs(),
+                        "address": thunder_core::crypto::address_to_hex(&address),
+                        "balance": balance.to_string(),
+                        "wait_secs": wait.map(|w| w.as_secs() + u64::from(w.subsec_nanos() > 0)),
+                    }),
+                )
+            }
+
             "thunder_getMempool" => {
                 let node = context.node.read().unwrap();
-                let mempool = &node.mempool;
-
-                let mapped_pool: Vec<serde_json::Value> = mempool
+                let pending: Vec<serde_json::Value> = node
+                    .mempool
                     .iter()
-                    .map(|tx| {
-                        serde_json::json!({
-                            "hash": format!("0x{}", thunder_core::crypto::hash_to_hex(&tx.hash())),
-                            "from": thunder_core::crypto::address_to_hex(&tx.from),
-                            "to": thunder_core::crypto::address_to_hex(&tx.to),
-                            "value": tx.value,
-                            "gas_limit": tx.gas_limit,
-                            "gas_price": tx.gas_price,
-                                "kind": match tx.kind {
-                                    thunder_core::transaction::TransactionKind::Transfer => "Transfer".to_string(),
-                                    thunder_core::transaction::TransactionKind::ContractDeploy => "ContractDeploy".to_string(),
-                                    thunder_core::transaction::TransactionKind::ContractCall { .. } => "ContractCall".to_string(),
-                                    thunder_core::transaction::TransactionKind::Stake => "Stake".to_string(),
-                                    thunder_core::transaction::TransactionKind::Unstake => "Unstake".to_string(),
-                                    thunder_core::transaction::TransactionKind::SystemReward => "SystemReward".to_string(),
-                                },
-                            "contract_address": if tx.kind == thunder_core::transaction::TransactionKind::ContractDeploy { Some(derive_contract_address(&tx.from, tx.nonce)) } else { None }
-                        })
-                    })
+                    .map(|tx| tx_json(tx, None, None))
                     .collect();
-
-                JsonRpcResponse::success(request.id, serde_json::json!({ "mempool": mapped_pool }))
+                JsonRpcResponse::success(request.id, serde_json::json!({ "mempool": pending }))
             }
 
             "thunder_getBlock" => {
-                let height = request
-                    .params
-                    .get("height")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-
-                let node = context.node.read().unwrap();
-                if let Some(block) = node.get_block(height) {
-                    let mut gas_used = 0u64;
-                    let mut fees_nanothdr = 0u64;
-
-                    let mapped_txs: Vec<serde_json::Value> = block.transactions.iter().map(|tx| {
-                        gas_used += tx.gas_limit;
-                        fees_nanothdr += tx.gas_limit * tx.gas_price;
-
-                        serde_json::json!({
-                            "hash": format!("0x{}", thunder_core::crypto::hash_to_hex(&tx.hash())),
-                            "from": thunder_core::crypto::address_to_hex(&tx.from),
-                            "to": thunder_core::crypto::address_to_hex(&tx.to),
-                            "value": tx.value,
-                            "gas_limit": tx.gas_limit,
-                            "gas_price": tx.gas_price,
-                                "kind": match tx.kind {
-                                    thunder_core::transaction::TransactionKind::Transfer => "Transfer".to_string(),
-                                    thunder_core::transaction::TransactionKind::ContractDeploy => "ContractDeploy".to_string(),
-                                    thunder_core::transaction::TransactionKind::ContractCall { .. } => "ContractCall".to_string(),
-                                    thunder_core::transaction::TransactionKind::Stake => "Stake".to_string(),
-                                    thunder_core::transaction::TransactionKind::Unstake => "Unstake".to_string(),
-                                    thunder_core::transaction::TransactionKind::SystemReward => "SystemReward".to_string(),
-                                },
-                            "contract_address": if tx.kind == thunder_core::transaction::TransactionKind::ContractDeploy { Some(derive_contract_address(&tx.from, tx.nonce)) } else { None },
-                            "time": 0,
-                            "timestamp": block.header.timestamp
-                        })
-                    }).collect();
-
-                    let block_size = 1284 + (block.transactions.len() * 256);
-                    let final_reward = block.header.reward as f64 / 1_000_000_000.0;
-
-                    JsonRpcResponse::success(
+                let Some(height) = request.params.get("height").and_then(|v| v.as_u64()) else {
+                    return JsonRpcResponse::error(
                         request.id,
-                        serde_json::json!({
-                            "height": block.header.height,
-                            "hash": format!("0x{}", thunder_core::crypto::hash_to_hex(&block.hash())),
-                            "transactions": mapped_txs,
-                            "timestamp": block.header.timestamp,
-                            "validator": thunder_core::crypto::address_to_hex(&block.header.validator),
-                            "txn_count": block.transactions.len(),
-                            "gas_used": gas_used,
-                            "gas_limit": 30_000_000,
-                            "base_fee": block.header.base_fee,
-                            "reward": final_reward,
-                            "size": block_size
-                        }),
-                    )
-                } else {
-                    JsonRpcResponse::error(request.id, -32602, "block not found")
-                }
+                        -32602,
+                        "\"height\" must be a number",
+                    );
+                };
+                let node = context.node.read().unwrap();
+                let Some(block) = node.get_block(height) else {
+                    return JsonRpcResponse::error(request.id, -32602, "block not found");
+                };
+                let header = &block.header;
+                let mut gas_used = Some(0u64);
+                let txs: Vec<serde_json::Value> = block
+                    .transactions
+                    .iter()
+                    .map(|tx| {
+                        let outcome = node.transaction_outcome(&tx.hash());
+                        if !tx.kind.is_system() {
+                            gas_used = match (&outcome, gas_used) {
+                                (Some(o), Some(sum)) => Some(sum + o.gas_used),
+                                _ => None,
+                            };
+                        }
+                        tx_json(tx, Some(header), outcome.as_ref())
+                    })
+                    .collect();
+                JsonRpcResponse::success(
+                    request.id,
+                    serde_json::json!({
+                        "height": header.height,
+                        "hash": hash_hex(&block.hash()),
+                        "prev_hash": hash_hex(&header.prev_hash),
+                        "state_root": hash_hex(&header.state_root),
+                        "timestamp": header.timestamp,
+                        "epoch": header.epoch,
+                        "round": header.round,
+                        "validator": thunder_core::crypto::address_to_hex(&header.validator),
+                        "transactions": txs,
+                        "txn_count": block.transactions.len(),
+                        // Unknown for blocks stored before nodes kept outcomes.
+                        "gas_used": gas_used,
+                        "gas_limit": thunder_network::node::BLOCK_GAS_LIMIT,
+                        "base_fee": header.base_fee,
+                        "reward": header.reward.to_string(),
+                        "signatures": block.certificate.len(),
+                        "evidence": block.evidence.len(),
+                        "size": thunder_core::codec::encode(&block).len(),
+                    }),
+                )
             }
 
             "thunder_getTransactionByHash" => {
@@ -507,77 +722,25 @@ impl RpcHandler {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
 
+                let Some(hash) = tx_hash_str
+                    .strip_prefix("0x")
+                    .and_then(|h| hex::decode(h).ok())
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                else {
+                    return JsonRpcResponse::error(request.id, -32602, "invalid transaction hash");
+                };
+
                 let node = context.node.read().unwrap();
-                let mut found_tx = None;
-
-                // Check Mempool First
-                for tx in &node.mempool {
-                    if format!("0x{}", thunder_core::crypto::hash_to_hex(&tx.hash())) == tx_hash_str
-                    {
-                        found_tx = Some((tx.clone(), None));
-                        break;
-                    }
+                if let Some((tx, header)) = node.find_transaction(&hash) {
+                    let outcome = node.transaction_outcome(&hash);
+                    return JsonRpcResponse::success(
+                        request.id,
+                        tx_json(&tx, Some(&header), outcome.as_ref()),
+                    );
                 }
-
-                // Check Historical Blocks
-                if found_tx.is_none() {
-                    for block in node.chain.iter().rev() {
-                        if let Some(tx) = block.transactions.iter().find(|t| {
-                            format!("0x{}", thunder_core::crypto::hash_to_hex(&t.hash()))
-                                == tx_hash_str
-                        }) {
-                            found_tx = Some((
-                                tx.clone(),
-                                Some((block.header.height, block.header.timestamp)),
-                            ));
-                            break;
-                        }
-                    }
-                }
-
-                if let Some((tx, height_opt)) = found_tx {
-                    let mut payload = serde_json::json!({
-                        "hash": format!("0x{}", thunder_core::crypto::hash_to_hex(&tx.hash())),
-                        "from": thunder_core::crypto::address_to_hex(&tx.from),
-                        "to": thunder_core::crypto::address_to_hex(&tx.to),
-                        "value": tx.value,
-                        "gas_limit": tx.gas_limit,
-                        "gas_price": tx.gas_price,
-                                                    "kind": match tx.kind {
-                                thunder_core::transaction::TransactionKind::Transfer => "Transfer".to_string(),
-                                thunder_core::transaction::TransactionKind::ContractDeploy => "ContractDeploy".to_string(),
-                                thunder_core::transaction::TransactionKind::ContractCall { .. } => "ContractCall".to_string(),
-                                thunder_core::transaction::TransactionKind::Stake => "Stake".to_string(),
-                                thunder_core::transaction::TransactionKind::Unstake => "Unstake".to_string(),
-                                thunder_core::transaction::TransactionKind::SystemReward => "SystemReward".to_string(),
-                            },
-                            "contract_address": if tx.kind == thunder_core::transaction::TransactionKind::ContractDeploy { Some(derive_contract_address(&tx.from, tx.nonce)) } else { None },
-                        "time": 0
-                    });
-
-                    if let Some((h, ts)) = height_opt {
-                        payload
-                            .as_object_mut()
-                            .unwrap()
-                            .insert("block_height".to_string(), serde_json::json!(h));
-                        payload
-                            .as_object_mut()
-                            .unwrap()
-                            .insert("timestamp".to_string(), serde_json::json!(ts));
-                    } else {
-                        payload
-                            .as_object_mut()
-                            .unwrap()
-                            .insert("block_height".to_string(), serde_json::json!(null));
-                        payload
-                            .as_object_mut()
-                            .unwrap()
-                            .insert("timestamp".to_string(), serde_json::json!(null));
-                    }
-
-                    JsonRpcResponse::success(request.id, payload)
-                } else {
-                    JsonRpcResponse::error(request.id, -32602, "transaction not found")
+                match node.mempool.iter().find(|tx| tx.hash() == hash) {
+                    Some(tx) => JsonRpcResponse::success(request.id, tx_json(tx, None, None)),
+                    None => JsonRpcResponse::error(request.id, -32602, "transaction not found"),
                 }
             }
 
@@ -589,68 +752,94 @@ impl RpcHandler {
                     .and_then(|v| v.as_str())
                     .unwrap_or("0x0");
 
+                let Ok(address) = thunder_core::crypto::address_from_hex(address_str) else {
+                    return JsonRpcResponse::error(request.id, -32602, "invalid address");
+                };
+                let limit = request
+                    .params
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map_or(thunder_network::node::MAX_ADDRESS_HISTORY, |l| l as usize);
+
                 let node = context.node.read().unwrap();
-                let mut txs = Vec::new();
-
-                for (i, block) in node.chain.iter().rev().enumerate() {
-                    if i > 100 {
-                        break;
-                    } // Limit deep historical scans temporarily
-                    for tx in block.transactions.iter().rev() {
-                        let from_hex = thunder_core::crypto::address_to_hex(&tx.from);
-                        let to_hex = thunder_core::crypto::address_to_hex(&tx.to);
-                        
-                        let contract_addr = if tx.kind == thunder_core::transaction::TransactionKind::ContractDeploy {
-                            Some(derive_contract_address(&tx.from, tx.nonce))
-                        } else {
-                            None
-                        };
-
-                        if from_hex == address_str || to_hex == address_str || (contract_addr.is_some() && contract_addr.as_ref().unwrap() == address_str) {
-                            txs.push(serde_json::json!({
-                                "hash": format!("0x{}", thunder_core::crypto::hash_to_hex(&tx.hash())),
-                                "from": from_hex,
-                                "to": to_hex,
-                                "value": tx.value,
-                                "gas_limit": tx.gas_limit,
-                                "gas_price": tx.gas_price,
-                                                            "kind": match tx.kind {
-                                thunder_core::transaction::TransactionKind::Transfer => "Transfer".to_string(),
-                                thunder_core::transaction::TransactionKind::ContractDeploy => "ContractDeploy".to_string(),
-                                thunder_core::transaction::TransactionKind::ContractCall { .. } => "ContractCall".to_string(),
-                                thunder_core::transaction::TransactionKind::Stake => "Stake".to_string(),
-                                thunder_core::transaction::TransactionKind::Unstake => "Unstake".to_string(),
-                                thunder_core::transaction::TransactionKind::SystemReward => "SystemReward".to_string(),
-                            },
-                            "contract_address": contract_addr,
-                                "time": 0,
-                                "timestamp": block.header.timestamp,
-                                "block_height": block.header.height
-                            }));
-                        }
-                    }
-                }
+                let txs: Vec<serde_json::Value> = node
+                    .transactions_of(&address, limit)
+                    .iter()
+                    .map(|(tx, header)| {
+                        let outcome = node.transaction_outcome(&tx.hash());
+                        tx_json(tx, Some(header), outcome.as_ref())
+                    })
+                    .collect();
                 JsonRpcResponse::success(request.id, serde_json::json!({ "transactions": txs }))
             }
 
             "thunder_getValidators" => {
                 let node = context.node.read().unwrap();
-                let mut vals = Vec::new();
-                for val in node.validator_set.active_validators() {
-                    vals.push(serde_json::json!({
-                        "address": thunder_core::crypto::address_to_hex(&val.address),
-                        "name": "ThunderNode (Testnet)",
-                        "public_key": format!("0x{}", thunder_core::crypto::hash_to_hex(&[0; 32])), // Fallback dummy public key print
-                        "stake": val.stake,
-                        "is_active": true
-                    }));
-                }
-
+                let committee = node.consensus.committee();
+                let vals: Vec<serde_json::Value> = node
+                    .validator_set
+                    .active_validators()
+                    .into_iter()
+                    .map(|val| {
+                        serde_json::json!({
+                            "address": thunder_core::crypto::address_to_hex(&val.address),
+                            "public_key": format!("0x{}", hex::encode(&val.public_key)),
+                            "stake": val.stake.to_string(),
+                            "is_active": true,
+                            // Votes in the current epoch.
+                            "in_committee": committee.get(&val.address).is_some(),
+                        })
+                    })
+                    .collect();
+                let slashed: Vec<String> = node
+                    .tombstoned
+                    .iter()
+                    .map(thunder_core::crypto::address_to_hex)
+                    .collect();
+                // Unstaked coins still slashable, and when each is paid out.
+                let unbonding: Vec<serde_json::Value> = node
+                    .unbonding
+                    .iter()
+                    .map(|u| {
+                        serde_json::json!({
+                            "address": thunder_core::crypto::address_to_hex(&u.address),
+                            "amount": u.amount().to_string(),
+                            "release_epoch": u.release_epoch,
+                        })
+                    })
+                    .collect();
                 JsonRpcResponse::success(
                     request.id,
                     serde_json::json!({
-                        "validators": vals
+                        "validators": vals,
+                        "epoch": node.consensus.epoch,
+                        "slashed": slashed,
+                        "unbonding": unbonding,
                     }),
+                )
+            }
+
+            "thunder_getCode" => {
+                let address_str = request
+                    .params
+                    .get("address")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let Ok(address) = thunder_core::crypto::address_from_hex(address_str) else {
+                    return JsonRpcResponse::error(request.id, -32602, "invalid address");
+                };
+                let code = context
+                    .node
+                    .read()
+                    .unwrap()
+                    .state
+                    .read()
+                    .unwrap()
+                    .get_account(&address)
+                    .code;
+                JsonRpcResponse::success(
+                    request.id,
+                    serde_json::json!({ "address": address_str, "code": format!("0x{}", hex::encode(code)) }),
                 )
             }
 
@@ -675,70 +864,85 @@ impl RpcHandler {
                                 "bytecode": bytecode,
                             }),
                         )
-                    },
+                    }
                     Err(e) => JsonRpcResponse::error(request.id, -32000, &e),
                 }
             }
 
+            // Read-only call of a contract function; nothing is persisted.
             "thunder_call" => {
                 let to_hex = request
                     .params
                     .get("to")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let data = request
+                let function = request
                     .params
-                    .get("data")
+                    .get("function")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                    .unwrap_or("")
+                    .to_string();
+                let Ok(to_addr) = thunder_core::crypto::address_from_hex(to_hex) else {
+                    return JsonRpcResponse::error(request.id, -32602, "Invalid address format");
+                };
+                if !thunder_core::state::is_externally_callable(&function) {
+                    return JsonRpcResponse::error(
+                        request.id,
+                        -32602,
+                        "Missing or non-callable 'function'",
+                    );
+                }
 
-                match (thunder_core::crypto::address_from_hex(to_hex), hex::decode(data)) {
-                    (Ok(to_addr), Ok(_call_data)) => {
-                        let node = context.node.read().unwrap();
-                        let state = node.state.read().unwrap();
+                // Copy what execution needs, then release the node locks.
+                let (account, height, timestamp) = {
+                    let node = context.node.read().unwrap();
+                    let account = node.state.read().unwrap().get_account(&to_addr);
+                    let header = &node.latest_block().header;
+                    (account, header.height, header.timestamp)
+                };
 
-                        let account = state.get_account(&to_addr);
-                        if !account.code.is_empty() {
-                            let bytecode = &account.code;
-                            match bincode::deserialize::<thunder_lang::compiler::CompiledContract>(bytecode) {
-                                Ok(compiled) => {
-                                    let ctx = thunder_vm::vm::ExecutionContext {
-                                        caller: [0u8; 20],
-                                        contract_address: to_addr,
-                                        value: 0,
-                                        timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-                                        block_height: node.height(),
-                                    };
-                                        
-                                        // A real system would map call_data to arguments and set the PC to the requested function
-                                        // For now, we just run the bytecode from start
-                                        let mut vm = thunder_vm::vm::ThunderVm::new(
-                                            compiled.instructions,
-                                            ctx,
-                                            10_000_000,
-                                            1,
-                                            account.storage.clone()
-                                        );
-                                        
-                                        match vm.execute() {
-                                            Ok(res) => JsonRpcResponse::success(
-                                                request.id,
-                                                serde_json::json!({
-                                                    "return_value": res.return_value,
-                                                    "reverted": res.reverted,
-                                                    "revert_reason": res.revert_reason,
-                                                })
-                                            ),
-                                            Err(e) => JsonRpcResponse::error(request.id, -32000, &format!("VM Error: {:?}", e)),
-                                        }
-                                    },
-                                    Err(_) => JsonRpcResponse::error(request.id, -32000, "Failed to deserialize contract code"),
-                                }
-                            } else {
-                                JsonRpcResponse::error(request.id, -32000, "Address is not a contract")
-                            }
-                    },
-                    _ => JsonRpcResponse::error(request.id, -32602, "Invalid arguments"),
+                let outcome = tokio::task::spawn_blocking(move || {
+                    if account.code.is_empty() {
+                        return Err("Address is not a contract".to_string());
+                    }
+                    let compiled: thunder_lang::compiler::CompiledContract =
+                        bincode::deserialize(&account.code)
+                            .map_err(|_| "Failed to deserialize contract code".to_string())?;
+                    let start_pc = *compiled
+                        .function_table
+                        .get(&function)
+                        .ok_or_else(|| format!("Function '{}' not found", function))?;
+                    let ctx = thunder_vm::vm::ExecutionContext {
+                        caller: [0u8; 32],
+                        contract_address: to_addr,
+                        value: 0,
+                        timestamp,
+                        block_height: height,
+                    };
+                    let mut vm = thunder_vm::vm::ThunderVm::new(
+                        compiled.instructions,
+                        ctx,
+                        VIEW_CALL_GAS,
+                        1,
+                        account.storage,
+                    );
+                    vm.set_contract_balance(account.balance);
+                    vm.set_pc(start_pc);
+                    vm.execute().map_err(|e| format!("VM Error: {}", e))
+                })
+                .await;
+
+                match outcome {
+                    Ok(Ok(res)) => JsonRpcResponse::success(
+                        request.id,
+                        serde_json::json!({
+                            "return_value": res.return_value,
+                            "reverted": res.reverted,
+                            "revert_reason": res.revert_reason,
+                        }),
+                    ),
+                    Ok(Err(e)) => JsonRpcResponse::error(request.id, -32000, &e),
+                    Err(_) => JsonRpcResponse::error(request.id, -32603, "Internal error"),
                 }
             }
 
@@ -749,6 +953,324 @@ impl RpcHandler {
             ),
         }
     }
+}
+
+// ── HTTP API Server (axum) ─────────────────────────────────────────────────
+
+use axum::{
+    extract::{DefaultBodyLimit, State},
+    http::{header, HeaderMap, Method, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use futures_util::FutureExt;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tower_http::{cors::CorsLayer, timeout::TimeoutLayer};
+
+/// Largest accepted JSON-RPC request body (hex-encoded txs double in size).
+const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+/// Longest time one request may take, body upload included.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Most requests handled at the same time; more wait for a free slot.
+const MAX_CONCURRENT_REQUESTS: usize = 256;
+
+#[derive(Clone)]
+struct ServerState {
+    ctx: Arc<RwLock<RpcContext>>,
+    slots: Arc<tokio::sync::Semaphore>,
+    counters: Arc<Counters>,
+}
+
+/// Request counts for /metrics.
+#[derive(Default)]
+struct Counters {
+    requests: AtomicU64,
+    /// Requests that hit a bug or a node stopped by one.
+    internal_errors: AtomicU64,
+}
+
+/// One JSON-RPC call: the body is parsed here, so a malformed request gets a
+/// JSON-RPC error instead of a plain-text HTTP rejection.
+async fn rpc_endpoint(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            v.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("application/json")
+        })
+        .unwrap_or(false);
+    if !is_json {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json",
+        )
+            .into_response();
+    }
+    let request: JsonRpcRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            let res = JsonRpcResponse::error(0, -32700, &format!("parse error: {}", e));
+            return (StatusCode::BAD_REQUEST, Json(res)).into_response();
+        }
+    };
+    let Ok(_slot) = state.slots.acquire().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    state.counters.requests.fetch_add(1, Ordering::Relaxed);
+    // A panic here (a bug, or node state left unusable by an earlier panic)
+    // becomes an error the caller can read, not a dropped connection.
+    let id = request.id;
+    match std::panic::AssertUnwindSafe(RpcHandler::handle(&request, state.ctx))
+        .catch_unwind()
+        .await
+    {
+        Ok(response) => Json(response).into_response(),
+        Err(_) => {
+            state
+                .counters
+                .internal_errors
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::error!("JSON-RPC {} failed with an internal error", request.method);
+            let res = JsonRpcResponse::error(
+                id,
+                -32603,
+                "internal error: the node cannot answer; check its log",
+            );
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(res)).into_response()
+        }
+    }
+}
+
+/// What a load balancer or monitor needs: 200 while the node works, 503 once
+/// its state is unusable (a panic left a lock poisoned).
+async fn health_endpoint(State(state): State<ServerState>) -> Response {
+    let ctx = state.ctx.read().await;
+    let snapshot = node_snapshot(&ctx);
+    match snapshot {
+        Some(s) => Json(serde_json::json!({
+            "ok": true,
+            "height": s.height,
+            "epoch": s.epoch,
+            "round": s.round,
+            "peers": s.peers,
+            "is_validator": s.is_validator,
+            "last_block_time": s.last_block_time,
+        }))
+        .into_response(),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "ok": false, "error": "node state is unusable after an internal error" })),
+        )
+            .into_response(),
+    }
+}
+
+/// The node's numbers in the Prometheus text format.
+async fn metrics_endpoint(State(state): State<ServerState>) -> Response {
+    let ctx = state.ctx.read().await;
+    let mut out = String::new();
+    let mut metric = |name: &str, kind: &str, help: &str, value: u64| {
+        out.push_str(&format!(
+            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"
+        ));
+    };
+    let up = node_snapshot(&ctx);
+    metric(
+        "thunder_up",
+        "gauge",
+        "1 while the node state is usable.",
+        up.is_some() as u64,
+    );
+    if let Some(s) = up {
+        metric(
+            "thunder_block_height",
+            "gauge",
+            "Height of the newest final block.",
+            s.height,
+        );
+        metric(
+            "thunder_last_block_timestamp_seconds",
+            "gauge",
+            "Unix time of the newest final block.",
+            s.last_block_time,
+        );
+        metric("thunder_epoch", "gauge", "Current epoch.", s.epoch);
+        metric(
+            "thunder_round",
+            "gauge",
+            "Last decided round of the epoch.",
+            s.round,
+        );
+        metric("thunder_peers", "gauge", "Connected peers.", s.peers);
+        metric(
+            "thunder_mempool_transactions",
+            "gauge",
+            "Transactions waiting for a block.",
+            s.mempool,
+        );
+        metric(
+            "thunder_committee_size",
+            "gauge",
+            "Validators voting this epoch.",
+            s.committee,
+        );
+        metric(
+            "thunder_is_validator",
+            "gauge",
+            "1 if this node votes this epoch.",
+            s.is_validator as u64,
+        );
+        metric(
+            "thunder_unbonding_entries",
+            "gauge",
+            "Unstakes waiting to be paid out.",
+            s.unbonding,
+        );
+        metric(
+            "thunder_slashed_validators",
+            "gauge",
+            "Validators punished for equivocation.",
+            s.slashed,
+        );
+    }
+    metric(
+        "thunder_rpc_requests_total",
+        "counter",
+        "JSON-RPC requests handled.",
+        state.counters.requests.load(Ordering::Relaxed),
+    );
+    metric(
+        "thunder_rpc_internal_errors_total",
+        "counter",
+        "JSON-RPC requests that failed with an internal error.",
+        state.counters.internal_errors.load(Ordering::Relaxed),
+    );
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], out).into_response()
+}
+
+struct NodeSnapshot {
+    height: u64,
+    last_block_time: u64,
+    epoch: u64,
+    round: u64,
+    peers: u64,
+    mempool: u64,
+    committee: u64,
+    is_validator: bool,
+    unbonding: u64,
+    slashed: u64,
+}
+
+/// The numbers health and metrics report; `None` if the node lock is poisoned.
+fn node_snapshot(ctx: &RpcContext) -> Option<NodeSnapshot> {
+    let node = ctx.node.read().ok()?;
+    Some(NodeSnapshot {
+        height: node.height(),
+        last_block_time: node.latest_block().header.timestamp,
+        epoch: node.consensus.epoch,
+        round: node.consensus.last_decided_round(),
+        peers: ctx.peer_count.load(Ordering::Relaxed) as u64,
+        mempool: node.mempool.len() as u64,
+        committee: node.consensus.committee().count() as u64,
+        is_validator: node.is_validator(),
+        unbonding: node.unbonding.len() as u64,
+        slashed: node.tombstoned.len() as u64,
+    })
+}
+
+/// CORS rules for the allowed origins; `None` sends no CORS headers at all,
+/// so browsers refuse cross-origin calls (they need a preflight, because the
+/// server only takes `application/json`).
+fn cors_layer(origins: &[String]) -> std::io::Result<Option<CorsLayer>> {
+    if origins.is_empty() {
+        return Ok(None);
+    }
+    let allow = if origins.iter().any(|o| o == "*") {
+        tower_http::cors::AllowOrigin::any()
+    } else {
+        let values = origins
+            .iter()
+            .map(|o| {
+                axum::http::HeaderValue::from_str(o.trim_end_matches('/')).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("invalid CORS origin '{}'", o),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        tower_http::cors::AllowOrigin::list(values)
+    };
+    Ok(Some(
+        CorsLayer::new()
+            .allow_origin(allow)
+            .allow_methods([Method::POST, Method::OPTIONS])
+            .allow_headers([header::CONTENT_TYPE]),
+    ))
+}
+
+/// The HTTP routes of the JSON-RPC server.
+fn router(context: Arc<RwLock<RpcContext>>, cors: Option<CorsLayer>) -> Router {
+    let router = Router::new()
+        .route("/", post(rpc_endpoint))
+        .route("/health", get(health_endpoint))
+        .route("/metrics", get(metrics_endpoint))
+        .with_state(ServerState {
+            ctx: context,
+            slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            counters: Arc::default(),
+        })
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            REQUEST_TIMEOUT,
+        ));
+    match cors {
+        Some(cors) => router.layer(cors),
+        None => router,
+    }
+}
+
+/// Start the JSON-RPC API server. Returns only if it cannot run.
+pub async fn start_server(
+    host: std::net::IpAddr,
+    port: u16,
+    shared_node: Arc<std::sync::RwLock<thunder_network::node::Node>>,
+    options: RpcOptions,
+) -> std::io::Result<()> {
+    let mut context = RpcContext::new(shared_node);
+    context.faucet_enabled = options.faucet;
+    context.set_faucet_limits(options.faucet_limits);
+    context.peer_count = options.peer_count.clone();
+    let context = Arc::new(RwLock::new(context));
+    let cors = cors_layer(&options.cors_origins)?;
+    if options.faucet {
+        tracing::warn!(
+            "Faucet enabled: anyone who reaches the RPC can request this node's coins (up to {} THDR, every {} min per address)",
+            thdr(options.faucet_limits.max_amount),
+            options.faucet_limits.cooldown.as_secs() / 60
+        );
+    }
+
+    let addr = SocketAddr::new(host, port);
+    if !host.is_loopback() {
+        tracing::warn!(
+            "JSON-RPC is listening on {} (not loopback): make sure a firewall or reverse proxy protects it",
+            host
+        );
+    }
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("Starting Thunder JSON-RPC node on http://{} ⚡", addr);
+    axum::serve(listener, router(context, cors)).await
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
@@ -767,9 +1289,9 @@ mod tests {
     }
 
     async fn get_ctx() -> Arc<RwLock<RpcContext>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use thunder_core::crypto::KeyPair;
         use thunder_network::node::NodeConfig;
-        use std::sync::atomic::{AtomicUsize, Ordering};
 
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let id = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -783,27 +1305,227 @@ mod tests {
                     .as_nanos(),
                 id
             ),
-            listen_port: 3000,
-            max_peers: 5,
-            min_stake: 1000,
         };
         let kp = KeyPair::generate();
-        let node = std::sync::Arc::new(std::sync::RwLock::new(thunder_network::node::Node::new(
-            kp, config,
-        )));
-        Arc::new(RwLock::new(RpcContext::new(
-            1,
-            "0x0".to_string(),
-            node,
-        )))
+        let genesis = thunder_network::genesis::Genesis::single(&kp);
+        let node = thunder_network::node::Node::open(kp, config, &genesis).unwrap();
+        let node = std::sync::Arc::new(std::sync::RwLock::new(node));
+        let mut ctx = RpcContext::new(node);
+        ctx.faucet_enabled = true;
+        Arc::new(RwLock::new(ctx))
     }
 
     #[tokio::test]
     async fn test_chain_id() {
         let req = make_request("thunder_chainId", serde_json::json!({}));
         let res = RpcHandler::handle(&req, get_ctx().await).await;
-        assert!(res.result.is_some());
-        assert_eq!(res.result.unwrap()["chain_id"], 1);
+        assert_eq!(
+            res.result.unwrap()["chain_id"],
+            thunder_network::genesis::DEFAULT_CHAIN_ID
+        );
+    }
+
+    #[tokio::test]
+    async fn test_system_info_tells_the_network_and_its_rules() {
+        let ctx = get_ctx().await;
+        let (network_id, params) = {
+            let c = ctx.read().await;
+            let node = c.node.read().unwrap();
+            (format!("0x{}", hex::encode(node.network_id())), node.params)
+        };
+        let req = make_request("thunder_getSystemInfo", serde_json::json!({}));
+        let info = RpcHandler::handle(&req, ctx.clone()).await.result.unwrap();
+        assert_eq!(info["network_id"], network_id);
+        assert_eq!(info["chain_id"], thunder_network::genesis::DEFAULT_CHAIN_ID);
+        assert_eq!(info["params"]["min_stake"], params.min_stake.to_string());
+        assert_eq!(info["params"]["epoch_rounds"], params.epoch_rounds);
+        assert!(info["system_contracts"]["StakingPool"].is_string());
+
+        let req = make_request("thunder_nodeStatus", serde_json::json!({}));
+        let status = RpcHandler::handle(&req, ctx).await.result.unwrap();
+        assert_eq!(status["network_id"], network_id);
+    }
+
+    #[tokio::test]
+    async fn test_register_validator_is_not_exposed() {
+        let req = make_request(
+            "thunder_registerValidator",
+            serde_json::json!({ "address": "0x00", "public_key": "", "stake": 1 }),
+        );
+        let res = RpcHandler::handle(&req, get_ctx().await).await;
+        assert_eq!(res.error.unwrap().code, -32601);
+    }
+
+    #[tokio::test]
+    async fn test_view_call_runs_the_requested_function() {
+        let ctx = get_ctx().await;
+        let source = "contract V { fn one() -> u64 { return 1; } fn two() -> u64 { return 2; } }";
+        let code = bincode::serialize(&thunder_lang::compile_source(source).unwrap()).unwrap();
+        let addr = [5u8; 32];
+        {
+            let c = ctx.read().await;
+            let node = c.node.read().unwrap();
+            let mut account = thunder_core::state::Account::new();
+            account.code = code;
+            node.state.write().unwrap().set_account(&addr, account);
+        }
+        let call = |function: &str| {
+            make_request(
+                "thunder_call",
+                serde_json::json!({ "to": thunder_core::crypto::address_to_hex(&addr), "function": function }),
+            )
+        };
+        let res = RpcHandler::handle(&call("two"), ctx.clone()).await;
+        assert_eq!(res.result.unwrap()["return_value"], 2);
+        assert!(RpcHandler::handle(&call("init"), ctx.clone())
+            .await
+            .error
+            .is_some());
+        assert!(RpcHandler::handle(&call("nope"), ctx).await.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_transactions_show_their_outcome_and_exact_amounts() {
+        use thunder_core::crypto::KeyPair;
+        use thunder_core::transaction::Transaction;
+        let ctx = get_ctx().await;
+        // More than 2^53 nano-THDR: a JSON number would round it.
+        let value: u64 = (1 << 53) + 1;
+        let user = KeyPair::generate();
+        let (ok, failed) = {
+            let c = ctx.read().await;
+            let mut node = c.node.write().unwrap();
+            node.state.write().unwrap().set_account(
+                &user.address(),
+                thunder_core::state::Account::with_balance(value * 2),
+            );
+            let mut ok = Transaction::new_transfer(
+                node.chain_id,
+                0,
+                user.address(),
+                [7; 32],
+                value,
+                21_000,
+                1,
+            );
+            ok.sign(&user);
+            // Valid, but there is no contract at [7; 32] to call.
+            let mut failed = Transaction::new_call(
+                node.chain_id,
+                1,
+                user.address(),
+                [7; 32],
+                0,
+                vec![1],
+                50_000,
+                1,
+            );
+            failed.sign(&user);
+            node.add_transaction(ok.clone()).unwrap();
+            node.add_transaction(failed.clone()).unwrap();
+            for _ in 0..20 {
+                if !node.needs_event() {
+                    break;
+                }
+                node.create_event().unwrap();
+                node.process_consensus();
+            }
+            (ok, failed)
+        };
+        let get = |hash: &thunder_core::crypto::Hash| {
+            make_request(
+                "thunder_getTransactionByHash",
+                serde_json::json!({ "hash": hash_hex(hash) }),
+            )
+        };
+        let tx = RpcHandler::handle(&get(&ok.hash()), ctx.clone())
+            .await
+            .result
+            .unwrap();
+        assert_eq!(tx["status"], "success");
+        assert_eq!(tx["value"], value.to_string());
+        assert_eq!(tx["gas_used"], 21_000);
+        assert_eq!(tx["fee"], "21000");
+        let tx = RpcHandler::handle(&get(&failed.hash()), ctx.clone())
+            .await
+            .result
+            .unwrap();
+        assert_eq!(tx["status"], "failed");
+        assert!(tx["error"].as_str().is_some());
+
+        let height = tx["block_height"].as_u64().unwrap();
+        let req = make_request("thunder_getBlock", serde_json::json!({ "height": height }));
+        let block = RpcHandler::handle(&req, ctx.clone()).await.result.unwrap();
+        let block_hash = block["hash"].as_str().unwrap().to_string();
+        let stored = ctx
+            .read()
+            .await
+            .node
+            .read()
+            .unwrap()
+            .get_block(height)
+            .unwrap();
+        assert_eq!(block_hash, hash_hex(&stored.hash()));
+        assert_eq!(block["size"], thunder_core::codec::encode(&stored).len());
+        assert_eq!(block["reward"], stored.header.reward.to_string());
+        assert!(block["gas_used"].as_u64().unwrap() > 21_000);
+
+        let req = make_request(
+            "thunder_getTransactionsByAddress",
+            serde_json::json!({ "address": thunder_core::crypto::address_to_hex(&user.address()) }),
+        );
+        let history = RpcHandler::handle(&req, ctx.clone()).await.result.unwrap();
+        assert_eq!(history["transactions"].as_array().unwrap().len(), 2);
+
+        // Code is returned as it is stored.
+        let addr = [5u8; 32];
+        {
+            let c = ctx.read().await;
+            let node = c.node.read().unwrap();
+            let mut account = thunder_core::state::Account::new();
+            account.code = vec![0xde, 0xad];
+            node.state.write().unwrap().set_account(&addr, account);
+        }
+        let req = make_request(
+            "thunder_getCode",
+            serde_json::json!({ "address": thunder_core::crypto::address_to_hex(&addr) }),
+        );
+        let code = RpcHandler::handle(&req, ctx).await.result.unwrap();
+        assert_eq!(code["code"], "0xdead");
+    }
+
+    #[tokio::test]
+    async fn test_faucet_rejects_amount_above_cap() {
+        let req = make_request(
+            "thunder_requestFaucet",
+            serde_json::json!({ "address": format!("0x{}", "11".repeat(32)), "amount": FAUCET_MAX_AMOUNT + 1 }),
+        );
+        let res = RpcHandler::handle(&req, get_ctx().await).await;
+        assert_eq!(res.error.unwrap().code, -32602);
+    }
+
+    #[test]
+    fn test_faucet_limiter_cooldown_and_global_cap() {
+        let mut limiter = FaucetLimiter::default();
+        let now = std::time::Instant::now();
+        let a = [1u8; 32];
+        assert!(limiter.try_acquire(&a, now).is_ok());
+        // Same address within cooldown is refused.
+        assert!(limiter.try_acquire(&a, now).is_err());
+        // After cooldown it is allowed again.
+        assert!(limiter.try_acquire(&a, now + FAUCET_COOLDOWN).is_ok());
+
+        // Global cap per window.
+        let mut limiter = FaucetLimiter::default();
+        for i in 0..FAUCET_GLOBAL_MAX_PER_WINDOW {
+            let mut addr = [0u8; 32];
+            addr[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            assert!(limiter.try_acquire(&addr, now).is_ok());
+        }
+        assert!(limiter.try_acquire(&[0xffu8; 32], now).is_err());
+        assert!(limiter
+            .try_acquire(&[0xffu8; 32], now + FAUCET_GLOBAL_WINDOW)
+            .is_ok());
     }
 
     #[tokio::test]
@@ -813,54 +1535,295 @@ mod tests {
         assert!(res.error.is_some());
         assert_eq!(res.error.unwrap().code, -32601);
     }
-}
 
-// ── HTTP API Server (Warp) ─────────────────────────────────────────────────
+    /// Send one raw HTTP/1.1 request to a running server; returns the status
+    /// code and body.
+    async fn http(addr: SocketAddr, raw: String) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        conn.write_all(raw.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        conn.read_to_end(&mut out).await.unwrap();
+        let text = String::from_utf8_lossy(&out).to_string();
+        let status = text[9..12].parse().unwrap();
+        let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+        (status, body)
+    }
 
-use std::net::SocketAddr;
-use warp::Filter;
+    /// The `Access-Control-Allow-Origin` a preflight from `origin` gets.
+    async fn preflight(addr: SocketAddr, origin: &str) -> Option<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let raw = format!(
+            "OPTIONS / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nOrigin: {}\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type\r\n\r\n",
+            origin
+        );
+        conn.write_all(raw.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        conn.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).lines().find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("access-control-allow-origin:")
+                .map(|v| v.trim().to_string())
+        })
+    }
 
-/// Helper to inject context into warp requests
-fn with_context(
-    ctx: Arc<RwLock<RpcContext>>,
-) -> impl Filter<Extract = (Arc<RwLock<RpcContext>>,), Error = std::convert::Infallible> + Clone {
-    warp::any().map(move || ctx.clone())
-}
-
-/// Start the JSON-RPC API Server asynchronously (The Infura node).
-/// Start the JSON-RPC API Server asynchronously (The Infura node).
-pub async fn start_server(
-    port: u16,
-    chain_id: u64,
-    genesis_addr: String,
-    shared_node: Arc<std::sync::RwLock<thunder_network::node::Node>>,
-) {
-    let context = Arc::new(RwLock::new(RpcContext::new(
-        chain_id,
-        genesis_addr,
-        shared_node,
-    )));
-
-    let cors = warp::cors()
-        .allow_any_origin()
-        .allow_methods(vec!["POST", "OPTIONS"])
-        .allow_headers(vec!["content-type"]);
-
-    let route = warp::post()
-        .and(warp::body::json())
-        .and(with_context(context))
-        .then(
-            |req: JsonRpcRequest, ctx: Arc<RwLock<RpcContext>>| async move {
-                let res = RpcHandler::handle(&req, ctx).await;
-                warp::reply::json(&res)
-            },
+    fn post(content_type: &str, body: &str) -> String {
+        format!(
+            "POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n{}",
+            content_type,
+            body.len(),
+            body
         )
-        .with(cors);
+    }
 
-    let addr: SocketAddr = ([0, 0, 0, 0], port).into();
-    tracing::info!(
-        "Starting Thunder JSON-RPC Testnet Node on http://{} ⚡",
+    async fn serve() -> SocketAddr {
+        serve_with_cors(&["http://a.example"]).await
+    }
+
+    async fn serve_with_cors(origins: &[&str]) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origins: Vec<String> = origins.iter().map(|o| o.to_string()).collect();
+        let app = router(get_ctx().await, cors_layer(&origins).unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
         addr
-    );
-    warp::serve(route).run(addr).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_http_server() {
+        let addr = serve().await;
+
+        let call = r#"{"jsonrpc":"2.0","method":"thunder_chainId","params":{},"id":7}"#;
+        let (status, body) = http(addr, post("application/json", call)).await;
+        assert_eq!(status, 200);
+        let res: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(res["id"], 7);
+        assert!(res.get("result").is_some(), "{}", body);
+
+        let (status, body) = http(addr, post("application/json", "{not json")).await;
+        assert_eq!(status, 400);
+        let res: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(res["error"]["code"], -32700);
+
+        let (status, _) = http(addr, post("text/plain", call)).await;
+        assert_eq!(status, 415);
+
+        // Deeply nested input must be refused, not crash the server.
+        let nested = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        let (status, _) = http(addr, post("application/json", &nested)).await;
+        assert_eq!(status, 400);
+
+        let big = format!("\"{}\"", "a".repeat(MAX_REQUEST_BODY_BYTES + 1));
+        let (status, _) = http(addr, post("application/json", &big)).await;
+        assert_eq!(status, 413);
+
+        let (status, _) = http(
+            addr,
+            "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".to_string(),
+        )
+        .await;
+        assert_eq!(status, 405);
+
+        let (status, _) = http(
+            addr,
+            "OPTIONS / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nOrigin: http://a.example\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type\r\n\r\n".to_string(),
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        // The server still answers after all of the above.
+        let (status, _) = http(addr, post("application/json", call)).await;
+        assert_eq!(status, 200);
+    }
+
+    fn get_request(path: &str) -> String {
+        format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_health_and_metrics_tell_when_the_node_breaks() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ctx = get_ctx().await;
+        let node = ctx.read().await.node.clone();
+        tokio::spawn(async move { axum::serve(listener, router(ctx, None)).await });
+
+        let (status, body) = http(addr, get_request("/health")).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"ok\":true"), "{body}");
+        let (status, body) = http(addr, get_request("/metrics")).await;
+        assert_eq!(status, 200);
+        for line in [
+            "thunder_up 1",
+            "thunder_block_height 0",
+            "# TYPE thunder_rpc_requests_total counter",
+        ] {
+            assert!(body.contains(line), "{line} missing in\n{body}");
+        }
+
+        // A panic while the node is locked leaves its state unusable.
+        let poisoner = node.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.write().unwrap();
+            panic!("simulated bug");
+        })
+        .join();
+        assert!(node.is_poisoned());
+
+        let call = r#"{"jsonrpc":"2.0","method":"thunder_blockNumber","params":{},"id":3}"#;
+        let (status, body) = http(addr, post("application/json", call)).await;
+        assert_eq!(status, 500, "{body}");
+        let res: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (res["id"].as_u64(), res["error"]["code"].as_i64()),
+            (Some(3), Some(-32603))
+        );
+        let (status, _) = http(addr, get_request("/health")).await;
+        assert_eq!(status, 503);
+        let (_, body) = http(addr, get_request("/metrics")).await;
+        assert!(
+            body.contains("thunder_up 0") && body.contains("thunder_rpc_internal_errors_total 1"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_cors_allows_only_configured_origins() {
+        let none = serve_with_cors(&[]).await;
+        assert_eq!(preflight(none, "http://evil.example").await, None);
+
+        let listed = serve_with_cors(&["http://a.example/", "http://b.example"]).await;
+        assert_eq!(
+            preflight(listed, "http://a.example").await.as_deref(),
+            Some("http://a.example")
+        );
+        assert_eq!(
+            preflight(listed, "http://b.example").await.as_deref(),
+            Some("http://b.example")
+        );
+        assert_eq!(preflight(listed, "http://evil.example").await, None);
+
+        let any = serve_with_cors(&["*"]).await;
+        assert_eq!(
+            preflight(any, "http://evil.example").await.as_deref(),
+            Some("*")
+        );
+
+        assert!(cors_layer(&["bad\norigin".to_string()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_faucet_pays_any_amount_up_to_the_operators_limit() {
+        let ctx = get_ctx().await;
+        ctx.write().await.set_faucet_limits(FaucetLimits {
+            max_amount: 2_500_000_000,
+            cooldown: std::time::Duration::ZERO,
+        });
+        let to = |b: &str| format!("0x{}", b.repeat(32));
+        let ask = |address: String, amount: serde_json::Value| {
+            make_request(
+                "thunder_requestFaucet",
+                serde_json::json!({ "address": address, "amount": amount }),
+            )
+        };
+
+        // The page learns the limits before asking.
+        let info = RpcHandler::handle(
+            &make_request("thunder_faucetInfo", serde_json::json!({})),
+            ctx.clone(),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(info["enabled"], true);
+        assert_eq!(info["max_amount"], "2500000000");
+        assert_eq!(info["cooldown_secs"], 0);
+        assert!(info["wait_secs"].is_null());
+
+        // Any amount within it, as an exact string or a number.
+        for (who, amount) in [
+            ("21", serde_json::json!("1")),
+            ("22", serde_json::json!("2500000000")),
+            ("23", serde_json::json!(123)),
+        ] {
+            let res = RpcHandler::handle(&ask(to(who), amount.clone()), ctx.clone()).await;
+            assert!(
+                res.error.is_none(),
+                "{amount}: {:?}",
+                res.error.map(|e| e.message)
+            );
+        }
+        // Over it, zero, negative, fractional or not a number: refused, naming the limit.
+        for amount in [
+            serde_json::json!("2500000001"),
+            serde_json::json!("0"),
+            serde_json::json!(-1),
+            serde_json::json!("1.5"),
+            serde_json::json!("lots"),
+        ] {
+            let err = RpcHandler::handle(&ask(to("24"), amount), ctx.clone())
+                .await
+                .error
+                .unwrap();
+            assert_eq!(err.code, -32602);
+            assert!(err.message.contains("2.5 THDR"), "{}", err.message);
+        }
+        // With no cooldown the same address may ask again at once.
+        assert!(
+            RpcHandler::handle(&ask(to("21"), serde_json::json!("1")), ctx.clone())
+                .await
+                .error
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_faucet_info_tells_an_address_how_long_to_wait() {
+        let ctx = get_ctx().await;
+        let address = format!("0x{}", "31".repeat(32));
+        let paid = make_request(
+            "thunder_requestFaucet",
+            serde_json::json!({ "address": address, "amount": "5" }),
+        );
+        assert!(RpcHandler::handle(&paid, ctx.clone()).await.error.is_none());
+        let info = make_request(
+            "thunder_faucetInfo",
+            serde_json::json!({ "address": address }),
+        );
+        let wait = RpcHandler::handle(&info, ctx.clone()).await.result.unwrap()["wait_secs"]
+            .as_u64()
+            .unwrap();
+        assert!(wait > 3500 && wait <= 3600, "{wait}");
+
+        ctx.write().await.faucet_enabled = false;
+        let off = RpcHandler::handle(
+            &make_request("thunder_faucetInfo", serde_json::json!({})),
+            ctx,
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(off, serde_json::json!({ "enabled": false }));
+    }
+
+    #[test]
+    fn test_thdr_is_exact() {
+        assert_eq!(thdr(0), "0");
+        assert_eq!(thdr(1), "0.000000001");
+        assert_eq!(thdr(1_500_000_000), "1.5");
+        assert_eq!(thdr(u64::MAX), "18446744073.709551615");
+    }
+
+    #[tokio::test]
+    async fn test_faucet_is_off_unless_enabled() {
+        let ctx = get_ctx().await;
+        ctx.write().await.faucet_enabled = false;
+        let req = make_request(
+            "thunder_requestFaucet",
+            serde_json::json!({ "address": format!("0x{}", "11".repeat(32)), "amount": 1 }),
+        );
+        let res = RpcHandler::handle(&req, ctx).await;
+        assert_eq!(res.error.unwrap().code, -32004);
+    }
 }

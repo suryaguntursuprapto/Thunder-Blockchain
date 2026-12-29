@@ -5,9 +5,10 @@
 // ---------------------------------------------------------------------------
 
 use serde::{Deserialize, Serialize};
-use serde_big_array::BigArray;
 
-use thunder_core::crypto::{Address, Hash, PublicKey, Signature};
+use thunder_core::crypto::{self, Address, Hash, KeyPair, PublicKey, Signature};
+use thunder_core::evidence::{EquivocationProof, EventHeader};
+use thunder_core::transaction::Transaction;
 
 // ── Validator ──────────────────────────────────────────────────────────────
 
@@ -16,7 +17,7 @@ use thunder_core::crypto::{Address, Hash, PublicKey, Signature};
 pub struct Validator {
     /// On-chain address.
     pub address: Address,
-    /// Ed25519 public key.
+    /// Hybrid Ed25519 + ML-DSA-65 public key.
     pub public_key: PublicKey,
     /// Amount of coins staked directly by the Operator.
     pub stake: u64,
@@ -25,20 +26,26 @@ pub struct Validator {
     /// Duration of the staking pool (in days, 0 = flexible).
     pub pool_duration: u32,
     /// Address mappings of Retail Delegators to their absolute staked THDR pools.
-    pub delegators: std::collections::HashMap<Address, u64>,
+    pub delegators: std::collections::BTreeMap<Address, u64>,
     /// Whether this validator is currently active.
     pub is_active: bool,
 }
 
 impl Validator {
-    pub fn new(address: Address, public_key: PublicKey, stake: u64, commission_rate: u8, pool_duration: u32) -> Self {
+    pub fn new(
+        address: Address,
+        public_key: PublicKey,
+        stake: u64,
+        commission_rate: u8,
+        pool_duration: u32,
+    ) -> Self {
         Self {
             address,
             public_key,
             stake,
             commission_rate,
             pool_duration,
-            delegators: std::collections::HashMap::new(),
+            delegators: std::collections::BTreeMap::new(),
             is_active: true,
         }
     }
@@ -46,90 +53,139 @@ impl Validator {
 
 // ── DAG Event ──────────────────────────────────────────────────────────────
 
-/// A single event in the aBFT Directed Acyclic Graph.
+pub use thunder_core::evidence::{MAX_EVENT_TXS, MAX_EVIDENCE_PER_EVENT};
+/// Largest total size of the transactions in one event.
+pub const MAX_EVENT_BYTES: usize = 1024 * 1024;
+
+/// A signed node of the aBFT hashgraph.
 ///
-/// Each event references two parents (self-parent from the same creator and
-/// an other-parent from a different creator) and optionally carries
-/// transaction payloads.
+/// It carries whole transactions, not hashes: a validator could otherwise get
+/// a hash ordered whose transaction nobody else can obtain. Rounds, fame and
+/// order are never part of an event; every node derives them itself.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
-    /// Unique hash identifying this event.
+    /// SHA3-256 of `signable_bytes`.
     pub hash: Hash,
-    /// Address of the validator who created this event.
+    /// Validator that created this event.
     pub creator: Address,
-    /// Hash of the creator's previous event (self-parent).  Zero for the
-    /// first event by this creator.
+    /// Validator epoch this event belongs to.
+    pub epoch: u64,
+    /// The creator's previous event in this epoch; zero for its first.
     pub self_parent: Hash,
-    /// Hash of an event from another validator (other-parent).  Zero for
-    /// the very first event in the DAG.
+    /// Latest event known from another validator; zero if none.
     pub other_parent: Hash,
-    /// Transaction hashes bundled into this event.
-    pub payload: Vec<Hash>,
-    /// Consensus round number (computed by `divide_rounds`).
-    pub round: u64,
-    /// Whether this event is a *witness* (first event by its creator in its
-    /// round).
-    pub is_witness: bool,
-    /// Fame status: `None` = undecided, `Some(true)` = famous,
-    /// `Some(false)` = not famous.
-    pub is_famous: Option<bool>,
-    /// Consensus timestamp once ordering is finalised.
-    pub consensus_timestamp: u64,
-    /// The real-world timestamp when the event was created.
+    pub payload: Vec<Transaction>,
+    /// Equivocations of other validators this event reports.
+    pub evidence: Vec<EquivocationProof>,
+    /// Creator's clock in Unix seconds. Untrusted: only medians are used.
     pub timestamp: u64,
-    /// Ed25519 signature over the event hash.
-    #[serde(with = "BigArray")]
+    /// Hybrid Ed25519 + ML-DSA-65 signature over the event hash.
     pub signature: Signature,
-    /// Topological round-received (set during `find_order`).
-    pub round_received: Option<u64>,
 }
 
 impl Event {
-    /// Create a new event (hash and signature are computed externally).
-    pub fn new(
-        creator: Address,
+    /// Create and sign an event. `network_id` is the genesis block hash, which
+    /// keeps events of one network from being replayed on another.
+    pub fn new_signed(
+        key_pair: &KeyPair,
+        network_id: &Hash,
+        epoch: u64,
         self_parent: Hash,
         other_parent: Hash,
-        payload: Vec<Hash>,
+        payload: Vec<Transaction>,
         timestamp: u64,
     ) -> Self {
-        Self {
-            hash: [0u8; 32], // filled in later
-            creator,
+        Self::new_signed_with_evidence(
+            key_pair,
+            network_id,
+            epoch,
             self_parent,
             other_parent,
             payload,
-            round: 0,
-            is_witness: false,
-            is_famous: None,
-            consensus_timestamp: 0,
+            Vec::new(),
             timestamp,
-            signature: [0u8; 64],
-            round_received: None,
+        )
+    }
+
+    /// Like `new_signed`, also reporting equivocations of other validators.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_signed_with_evidence(
+        key_pair: &KeyPair,
+        network_id: &Hash,
+        epoch: u64,
+        self_parent: Hash,
+        other_parent: Hash,
+        payload: Vec<Transaction>,
+        evidence: Vec<EquivocationProof>,
+        timestamp: u64,
+    ) -> Self {
+        let mut event = Self {
+            hash: [0u8; 32],
+            creator: key_pair.address(),
+            epoch,
+            self_parent,
+            other_parent,
+            payload,
+            evidence,
+            timestamp,
+            signature: Vec::new(),
+        };
+        event.hash = event.header().hash(network_id);
+        event.signature = key_pair.sign(&event.hash);
+        event
+    }
+
+    /// The signed part of the event. Its hash is the event hash, so a header
+    /// alone proves what the creator signed.
+    pub fn header(&self) -> EventHeader {
+        EventHeader {
+            creator: self.creator,
+            epoch: self.epoch,
+            self_parent: self.self_parent,
+            other_parent: self.other_parent,
+            timestamp: self.timestamp,
+            // The full encoding: `tx.hash()` leaves out the signature, so two
+            // nodes could hold different bodies under one event hash.
+            payload: self
+                .payload
+                .iter()
+                .map(|tx| crypto::hash_sha3_256(&bincode::serialize(tx).expect("serialize tx")))
+                .collect(),
+            evidence: self.evidence.iter().map(EquivocationProof::id).collect(),
+            signature: self.signature.clone(),
         }
     }
 
-    /// Compute the bytes to be hashed / signed.
-    pub fn signable_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&self.creator);
-        buf.extend_from_slice(&self.self_parent);
-        buf.extend_from_slice(&self.other_parent);
-        for h in &self.payload {
-            buf.extend_from_slice(h);
-        }
-        buf.extend_from_slice(&self.timestamp.to_le_bytes());
-        buf
+    /// The bytes that are hashed and signed.
+    pub fn signable_bytes(&self, network_id: &Hash) -> Vec<u8> {
+        self.header().signable_bytes(network_id)
+    }
+
+    pub fn payload_bytes(&self) -> usize {
+        self.payload
+            .iter()
+            .map(|tx| bincode::serialized_size(tx).unwrap_or(u64::MAX) as usize)
+            .fold(0, usize::saturating_add)
+    }
+
+    /// What the event's transactions and proofs take up, for budgets.
+    pub fn data_bytes(&self) -> usize {
+        let evidence = bincode::serialized_size(&self.evidence).unwrap_or(u64::MAX) as usize;
+        self.payload_bytes().saturating_add(evidence)
     }
 }
 
 // ── Consensus Result ───────────────────────────────────────────────────────
 
-/// The output of the consensus engine after processing events.
-#[derive(Debug, Clone)]
-pub struct ConsensusOutput {
-    /// Transaction hashes in the finalised total order.
-    pub ordered_tx_hashes: Vec<Hash>,
-    /// The consensus round that was just decided.
-    pub round_decided: u64,
+/// Everything finalised by one decided round, identical on every node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoundOutput {
+    pub round: u64,
+    /// Stake-weighted median clock of the round's famous witnesses.
+    pub timestamp: u64,
+    /// Transactions in final order. They are ordered but not yet validated.
+    pub transactions: Vec<Transaction>,
+    /// Equivocation proofs in final order, at most one per offender. Checked
+    /// when their events arrived.
+    pub evidence: Vec<EquivocationProof>,
 }
