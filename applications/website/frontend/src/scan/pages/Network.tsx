@@ -1,0 +1,146 @@
+import { Link } from 'react-router-dom'
+import { ShieldAlert, ShieldCheck, Zap } from 'lucide-react'
+import { API_BASE, formatTHDR, toNano } from '../../lib/api'
+import { count, errorText, NETWORK_BASE } from '../format'
+import { useApi } from '../hooks'
+import type { Validators as ValidatorList } from '../types'
+import { AddressLink, Avatar, Card, CopyButton, Empty, PageTitle, Problem, Skeleton } from '../ui'
+
+// ── Validators ──────────────────────────────────────────────────────────
+
+export function Validators() {
+  const res = useApi<ValidatorList>('/api/validators', 10000)
+  const list = res.data?.validators ?? []
+  const total = list.reduce((sum, v) => sum + toNano(v.stake), 0n)
+  const inCommittee = list.filter(v => v.in_committee).length
+  const sorted = [...list].sort((a, b) => (toNano(b.stake) > toNano(a.stake) ? 1 : toNano(b.stake) < toNano(a.stake) ? -1 : 0))
+
+  return (
+    <div className="ts-wrap">
+      <PageTitle
+        title="Validators"
+        sub={res.data ? `Epoch ${count(res.data.epoch)} · ${inCommittee} in the committee of ${list.length} staking · ${formatTHDR(total, 0)} THDR staked` : '\u00a0'}
+      />
+      <Card flush>
+        {res.error !== undefined && !res.data ? <Problem text={errorText(res.error)} onRetry={res.refresh} />
+          : res.loading ? <Skeleton rows={4} />
+            : sorted.length === 0 ? <Empty icon={<ShieldCheck size={20} />} title="No validators are staking" />
+              : sorted.map((v, i) => {
+                const share = total > 0n ? Number((toNano(v.stake) * 10000n) / total) / 100 : 0
+                return (
+                  <div className="ts-item ts-validator" key={v.address}>
+                    <span className="ts-rank">{i + 1}</span>
+                    <Avatar address={v.address} size={34} />
+                    <div className="ts-item-main">
+                      <AddressLink address={v.address} />
+                      <span className={`ts-badge ${v.in_committee ? 'status-success' : ''}`}>
+                        {v.in_committee ? 'In the committee' : 'Staking, not in the committee this epoch'}
+                      </span>
+                    </div>
+                    <div className="ts-share">
+                      <div className="ts-share-text"><b>{formatTHDR(v.stake, 2)}</b> THDR <span className="ts-faint">· {share.toFixed(2)}%</span></div>
+                      <div className="ts-gas-bar"><span style={{ width: `${Math.max(share, 1)}%` }} /></div>
+                    </div>
+                  </div>
+                )
+              })}
+      </Card>
+
+      {(res.data?.slashed.length ?? 0) > 0 && (
+        <Card title={`Slashed · ${res.data!.slashed.length}`} icon={<ShieldAlert size={16} />} className="ts-slashed">
+          <p className="ts-note">Proven to have signed two conflicting events. Part of their stake was burned and they can never validate again.</p>
+          {res.data!.slashed.map(a => <div key={a} className="ts-slashed-row"><AddressLink address={a} full copy /></div>)}
+        </Card>
+      )}
+    </div>
+  )
+}
+
+// ── Developers ──────────────────────────────────────────────────────────
+
+// Mirrors thunder_rpc::server; keep in step with the node.
+const RPC = [
+  ['thunder_chainId', 'The chain id signed transactions must carry.'],
+  ['thunder_nodeStatus', 'Height, epoch, last decided round, mempool size, peers and committee size.'],
+  ['thunder_blockNumber', 'The height of the newest block.'],
+  ['thunder_getBlock', 'A block with its transactions, their outcomes, gas used and size.'],
+  ['thunder_getTransactionByHash', 'A transaction from the chain or the mempool, with its status and fee.'],
+  ['thunder_getTransactionsByAddress', 'The newest transactions from or to an address.'],
+  ['thunder_getAccount', 'Balance, nonce and whether the address holds a contract.'],
+  ['thunder_getBalance', 'The balance of an address, in nano-THDR.'],
+  ['thunder_getNonce', 'The next nonce of an address, counting its pending transactions.'],
+  ['thunder_getCode', 'The bytecode deployed at an address.'],
+  ['thunder_call', 'Run a contract function without a transaction (read-only).'],
+  ['thunder_sendTransaction', 'Submit a transaction signed by a wallet. Keys never leave the wallet.'],
+  ['thunder_getMempool', 'Transactions waiting for the next block.'],
+  ['thunder_getValidators', 'Stakers, who is in the current committee, and slashed validators.'],
+  ['thunder_gasPrice', 'The gas price the node currently accepts.'],
+  ['thunder_getSystemInfo', 'Addresses of the system contracts, such as the staking pool.'],
+  ['thunder_compileContract', 'Compile ThunderScript source to bytecode.'],
+  ['thunder_verifyContract', 'Whether source compiles to the code deployed at an address.'],
+  ['thunder_faucetInfo', 'What the node\'s faucet pays and how often, if it has one.'],
+  ['thunder_requestFaucet', 'Ask the faucet for test coins (only on nodes started with --faucet).'],
+] as const
+
+const REST = [
+  ['GET', '/api/stats', 'Height, epoch, committee and stake totals.'],
+  ['GET', '/api/blocks/latest?limit=25&before=H', 'Up to 50 blocks below height H (newest without it), with their transactions.'],
+  ['GET', '/api/block/:height', 'One block.'],
+  ['GET', '/api/tx/:hash', 'One transaction, in a block or pending.'],
+  ['GET', '/api/account/:address', 'Balance, nonce, contract flag and recent transactions.'],
+  ['GET', '/api/validators', 'Validators and slashed addresses.'],
+  ['GET', '/api/mempool', 'Pending transactions.'],
+  ['GET', '/api/contract/source/:address', 'Verified ThunderScript source, if any.'],
+  ['POST', '/api/contract/verify', 'Publish source after the node confirms it compiles to the deployed code.'],
+  ['GET', '/api/faucet', 'The faucet\'s limits; POST to request coins.'],
+] as const
+
+export function Developers() {
+  const example = `curl -s ${API_BASE}/api/stats`
+  return (
+    <div className="ts-wrap">
+      <PageTitle title="Developers" sub="Everything on ThunderScan comes from these two APIs. Amounts are nano-THDR (10⁻⁹ THDR) as decimal strings, so they stay exact." />
+      <Card title="ThunderScan API" action={<span className="ts-inline ts-mono ts-faint">{API_BASE}<CopyButton text={API_BASE} label="Copy API address" /></span>}>
+        <pre className="ts-code small">{example}</pre>
+        <div className="ts-endpoints">
+          {REST.map(([method, path, text]) => (
+            <div key={path} className="ts-endpoint">
+              <span className={`ts-method ${method.toLowerCase()}`}>{method}</span>
+              <code>{path}</code>
+              <span className="ts-faint">{text}</span>
+            </div>
+          ))}
+        </div>
+      </Card>
+      <Card title="Node JSON-RPC 2.0" icon={<Zap size={16} />}>
+        <p className="ts-note ts-block">Wallets and apps talk to a node directly: POST <code>{'{"jsonrpc":"2.0","id":1,"method":…,"params":{…}}'}</code> to its RPC port (8080 by default).</p>
+        <div className="ts-rpc">
+          {RPC.map(([method, text]) => (
+            <div key={method} className="ts-rpc-item">
+              <code>{method}</code>
+              <span className="ts-faint">{text}</span>
+            </div>
+          ))}
+        </div>
+      </Card>
+    </div>
+  )
+}
+
+// ── Mainnet ─────────────────────────────────────────────────────────────
+
+export function Mainnet() {
+  return (
+    <div className="ts-wrap">
+      <div className="ts-soon">
+        <img src="/logo.png" alt="" />
+        <h1>Mainnet is not live yet</h1>
+        <p>Thunder runs as a testnet for now. Its explorer shows real blocks from a running node; the testnet coins have no value.</p>
+        <div className="ts-inline" style={{ justifyContent: 'center', gap: 10 }}>
+          <Link className="ts-btn primary" to={NETWORK_BASE}>Explore the testnet</Link>
+          <Link className="ts-btn" to="/faucet">Get test THDR</Link>
+        </div>
+      </div>
+    </div>
+  )
+}
