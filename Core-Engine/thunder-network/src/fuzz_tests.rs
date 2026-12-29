@@ -230,13 +230,11 @@ fn forged_block(rng: &mut Rng, traffic: &Traffic) -> Block {
 #[test]
 fn fuzz_hostile_peer_messages() {
     let keys: Vec<KeyPair> = (0..2).map(|_| KeyPair::generate()).collect();
-    let genesis = Genesis {
-        min_stake: 1_000,
-        ..Genesis::new(
-            DEFAULT_CHAIN_ID,
-            keys.iter().map(|kp| hex::encode(kp.public_key())).collect(),
-        )
-    };
+    let mut genesis = Genesis::new(
+        DEFAULT_CHAIN_ID,
+        keys.iter().map(|kp| hex::encode(kp.public_key())).collect(),
+    );
+    genesis.params.min_stake = 1_000;
     let (traffic, recorder_dirs) = record_traffic(&keys, &genesis);
     let encoded: Vec<Vec<u8>> = traffic
         .messages

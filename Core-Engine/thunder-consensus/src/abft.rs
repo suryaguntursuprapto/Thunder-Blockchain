@@ -26,7 +26,8 @@ use crate::pos::ValidatorSet;
 use crate::types::{Event, RoundOutput, MAX_EVENT_BYTES, MAX_EVENT_TXS, MAX_EVIDENCE_PER_EVENT};
 use thunder_core::evidence::EquivocationProof;
 
-/// Rounds in an epoch. Changes to the validator set apply from the next one.
+/// Rounds in an epoch unless the genesis says otherwise. Changes to the
+/// validator set apply from the next one.
 pub const EPOCH_ROUNDS: u64 = 200;
 
 /// Most events a validator may add within one round. Honest validators slow
@@ -61,6 +62,7 @@ pub struct AbftConsensus {
     /// Events that are not final yet, in insertion order.
     unordered: Vec<Hash>,
     last_decided_round: u64,
+    epoch_rounds: u64,
 }
 
 impl AbftConsensus {
@@ -76,7 +78,18 @@ impl AbftConsensus {
             witnesses: BTreeMap::new(),
             unordered: Vec::new(),
             last_decided_round: 0,
+            epoch_rounds: EPOCH_ROUNDS,
         }
+    }
+
+    /// Use the network's epoch length instead of `EPOCH_ROUNDS`.
+    pub fn with_epoch_rounds(mut self, rounds: u64) -> Self {
+        self.epoch_rounds = rounds.max(1);
+        self
+    }
+
+    pub fn epoch_rounds(&self) -> u64 {
+        self.epoch_rounds
     }
 
     pub fn committee(&self) -> &ValidatorSet {
@@ -132,7 +145,7 @@ impl AbftConsensus {
     }
 
     pub fn is_epoch_finished(&self) -> bool {
-        self.last_decided_round >= EPOCH_ROUNDS
+        self.last_decided_round >= self.epoch_rounds
     }
 
     /// Bytes each committee member may add in one round.

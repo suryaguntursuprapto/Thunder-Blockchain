@@ -118,33 +118,63 @@ cargo run -p thunder-cli -- node start --port 9000 --secret-file secrets/node_se
 ```
 
 Without `--genesis` the node starts a network of its own, with itself as the only
-validator.
+validator. Its genesis is written to `<data-dir>/genesis.json` on the first start and
+read from there afterwards.
 
 ### Running a Network of Several Nodes
 All nodes must use the same genesis file. It lists the first validators by public
-key (printed by `wallet create`); nobody has to share a secret key.
+key (printed by `wallet create`); nobody has to share a secret key. It also holds the
+network's rules and the compiled system contracts, so every node, whatever version
+built it, derives the same block 0.
 
 ```bash
 # 1. Once, on any machine; then copy genesis.json to every node
-thunder-cli node genesis --out genesis.json \
+thunder-cli node genesis --chain-id 4242 --out genesis.json \
   --validator <public-key-1> --validator <public-key-2> \
   --validator <public-key-3> --validator <public-key-4>
+#    It prints the network id (the hash of block 0). Publish it with the file.
 
 # 2. On every node, listing the addresses of some others
-thunder-cli node start --genesis genesis.json --secret-file secrets/node_secret \
-  --p2p-host 0.0.0.0 --port 9000 --bootnode 203.0.113.10:9000
+thunder-cli node start --genesis genesis.json --genesis-hash <network-id> \
+  --secret-file secrets/node_secret --p2p-host 0.0.0.0 --port 9000 \
+  --bootnode 203.0.113.10:9000
 ```
 
+- **Chain id:** a transaction signed for one network is valid on every network with
+  the same chain id, so give each network its own. 100 is the Thunder testnet, the
+  chain the browser wallet signs for.
+- **Rules** (`params` in the file, flags of `node genesis`): `--min-stake` (THDR,
+  default 1000), `--epoch-rounds` (default 200), `--block-subsidy` (THDR per block,
+  default 0.01; half goes to a validator picked by stake, half is burned with half the
+  fees) and `--slash-percent` (default 10). `--validator-stake` and
+  `--validator-balance` set what each validator starts with (default: 200,000,000 THDR
+  staked and 1,000,000,000 spendable, split equally); `--account ADDRESS=THDR` funds
+  any other account, such as a treasury or a faucet. Every node checks the file before
+  it starts.
+- `--genesis-hash` makes a node refuse a genesis file that is not the network's,
+  before it writes anything. Nodes of other networks cannot connect either: the P2P
+  handshake is signed over the network id.
 - Use at least 4 validators with equal stake: that is the smallest network that
   keeps running when one of them fails.
 - P2P listens on `127.0.0.1` unless `--p2p-host` says otherwise.
 - A node whose key is not a validator follows the chain. It becomes a validator by
-  staking at least 1,000 THDR, which takes effect in the next epoch.
+  staking at least the minimum stake with that key, which takes effect in the next
+  epoch:
+  `thunder-cli tx --rpc-url http://127.0.0.1:8080 --chain-id 4242 stake --amount 1000`.
+  Rounds advance as the network has work, so on a quiet network the next epoch can
+  take a while.
 - Never run two nodes with the same key: they sign conflicting events. That is
-  punished like an attack: 10% of the validator's stake is burned and its address
-  can never be a validator again. The rest of its stake can still be unstaked.
-- Data directories from versions before the shared genesis are refused. They are not
-  deleted; pass a new `--data-dir`.
+  punished like an attack: the slash percent of the validator's stake is burned and its
+  address can never be a validator again. The rest of its stake can still be unstaked.
+- Data directories and genesis files of older versions are refused. They are not
+  deleted; create a new genesis file and pass a new `--data-dir`.
+
+### Sending Transactions with the CLI
+`wallet`, `tx` and `contract` talk to the node at `--rpc-url` (or `THUNDER_RPC_URL`;
+default `http://127.0.0.1:8080`). They sign for the chain id that node reports; pass
+`--chain-id` (or `THUNDER_CHAIN_ID`) whenever the node is not your own, and the CLI
+refuses to sign if the node is on another chain. The gas price is the node's
+suggestion unless `--gas-price` is given.
 
 ### Checking a Running Node
 ```bash

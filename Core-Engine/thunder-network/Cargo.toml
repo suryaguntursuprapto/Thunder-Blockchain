@@ -26,3 +26,6 @@ thunder-lang = { path = "../thunder-lang" }
 [dev-dependencies.thunder-vm]
 path = "../thunder-vm"
 features = ["fuzzing"]
+
+[dev-dependencies]
+serde_json = { workspace = true }

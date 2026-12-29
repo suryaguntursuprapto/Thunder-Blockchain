@@ -480,6 +480,8 @@ func parseTHDR(raw json.RawMessage) (uint64, error) {
 // fetchStats summarises the node for the explorer's header.
 func (s *server) fetchStats() (json.RawMessage, error) {
 	var status struct {
+		ChainID       uint64 `json:"chain_id"`
+		NetworkID     string `json:"network_id"`
 		Height        uint64 `json:"height"`
 		Epoch         uint64 `json:"epoch"`
 		Round         uint64 `json:"round"`
@@ -499,6 +501,18 @@ func (s *server) fetchStats() (json.RawMessage, error) {
 	if err := s.node.callInto("thunder_getValidators", nil, &vals); err != nil {
 		return nil, err
 	}
+	// The rules come from the network's genesis.
+	var info struct {
+		Params struct {
+			MinStake     string `json:"min_stake"`
+			EpochRounds  uint64 `json:"epoch_rounds"`
+			BlockSubsidy string `json:"block_subsidy"`
+			SlashPercent uint64 `json:"slash_percent"`
+		} `json:"params"`
+	}
+	if err := s.node.callInto("thunder_getSystemInfo", nil, &info); err != nil {
+		return nil, err
+	}
 	total := new(big.Int)
 	for _, v := range vals.Validators {
 		stake, ok := new(big.Int).SetString(v.Stake, 10)
@@ -508,6 +522,8 @@ func (s *server) fetchStats() (json.RawMessage, error) {
 		total.Add(total, stake)
 	}
 	return json.Marshal(map[string]any{
+		"chainId":           status.ChainID,
+		"networkId":         status.NetworkID,
 		"blockHeight":       status.Height,
 		"epoch":             status.Epoch,
 		"round":             status.Round,
@@ -517,6 +533,12 @@ func (s *server) fetchStats() (json.RawMessage, error) {
 		"activeValidators":  len(vals.Validators),
 		"slashedValidators": len(vals.Slashed),
 		"totalStaked":       total.String(), // nano-THDR
+		"params": map[string]any{
+			"minStake":     info.Params.MinStake, // nano-THDR
+			"epochRounds":  info.Params.EpochRounds,
+			"blockSubsidy": info.Params.BlockSubsidy, // nano-THDR
+			"slashPercent": info.Params.SlashPercent,
+		},
 	})
 }
 

@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
-use thunder_consensus::abft::{AbftConsensus, EventError, EPOCH_ROUNDS};
+use thunder_consensus::abft::{AbftConsensus, EventError};
 use thunder_consensus::pos::ValidatorSet;
 use thunder_consensus::types::{Event, MAX_EVENT_TXS, MAX_EVIDENCE_PER_EVENT};
 use thunder_core::block::{tx_root, Block, BlockHeader, BlockSignature};
@@ -23,7 +23,7 @@ use thunder_core::evidence::{evidence_root, EquivocationProof};
 use thunder_core::state::{BlockContext, WorldState, MAX_TX_GAS, MIN_GAS_PRICE};
 use thunder_core::transaction::{Transaction, TransactionKind};
 
-use crate::genesis::Genesis;
+use crate::genesis::{ChainParams, Genesis};
 
 /// Maximum number of pending transactions held in the mempool.
 pub const MAX_MEMPOOL_TXS: usize = 10_000;
@@ -57,10 +57,6 @@ pub struct TxOutcome {
     pub fee: u64,
     pub error: Option<String>,
 }
-
-/// Share of a validator's stake burned when it is proven to have signed two
-/// conflicting events. It is also removed from the validator set for good.
-pub const EQUIVOCATION_SLASH_PERCENT: u64 = 10;
 
 /// Configuration for a node.
 pub struct NodeConfig {
@@ -96,6 +92,8 @@ pub struct Node {
     /// This node's key pair (validator identity).
     pub key_pair: KeyPair,
     pub chain_id: u64,
+    /// Rules of the network, from its genesis.
+    pub params: ChainParams,
     /// World state (accounts, contracts).
     pub state: Arc<RwLock<WorldState>>,
     /// Hash of the genesis block: the network id.
@@ -178,7 +176,8 @@ impl Node {
 
         // Without the events of the running epoch, a restarted validator would
         // sign a second first event: that is equivocation.
-        let mut consensus = AbftConsensus::new(first.hash(), meta.epoch, meta.committee);
+        let mut consensus = AbftConsensus::new(first.hash(), meta.epoch, meta.committee)
+            .with_epoch_rounds(genesis.params.epoch_rounds);
         consensus.set_previous_committee(meta.previous_committee.clone());
         let events = state.storage().scan_prefix(&event_prefix(meta.epoch));
         let stored_events = events.len() as u64;
@@ -195,6 +194,7 @@ impl Node {
         Ok(Self {
             key_pair,
             chain_id: genesis.chain_id,
+            params: genesis.params,
             state: Arc::new(RwLock::new(state)),
             genesis_hash: first.hash(),
             latest,
@@ -607,7 +607,7 @@ impl Node {
         }
         if header.epoch != self.consensus.epoch
             || header.round <= self.executed_round
-            || header.round > EPOCH_ROUNDS
+            || header.round > self.params.epoch_rounds
         {
             return Err(BlockError::WrongRound);
         }
@@ -773,7 +773,7 @@ impl Node {
                 .state
                 .write()
                 .unwrap()
-                .slash_stake(&offender, EQUIVOCATION_SLASH_PERCENT);
+                .slash_stake(&offender, self.params.slash_percent);
             let _ = self.validator_set.unregister(&offender);
             self.tombstoned.insert(offender);
             tracing::warn!(
@@ -831,13 +831,13 @@ impl Node {
                 ),
             }
         }
-        if transactions.is_empty() && punished.is_empty() && round != EPOCH_ROUNDS {
+        if transactions.is_empty() && punished.is_empty() && round != self.params.epoch_rounds {
             return None;
         }
 
-        // Half of the fees plus a 0.01 THDR subsidy goes to a validator picked
+        // Half of the fees plus the block subsidy goes to a validator picked
         // by stake from the previous block hash; the other half is burned.
-        let reward = fees.saturating_add(10_000_000) / 2;
+        let reward = fees.saturating_add(self.params.block_subsidy) / 2;
         let committee = self.consensus.committee();
         let seed = [prev_hash.as_slice(), &round.to_le_bytes()].concat();
         let proposer = committee
@@ -884,7 +884,7 @@ impl Node {
             writes.push((outcome_key(&hash), Some(encode(&outcome))));
         }
         self.executed_round = block.header.round;
-        if block.header.round == EPOCH_ROUNDS {
+        if block.header.round == self.params.epoch_rounds {
             let finished = event_prefix(self.consensus.epoch);
             let state = self.state.read().unwrap();
             for (key, _) in state.storage().scan_prefix(&finished) {
@@ -896,7 +896,8 @@ impl Node {
                 self.network_id(),
                 self.consensus.epoch + 1,
                 self.validator_set.committee(MAX_COMMITTEE),
-            );
+            )
+            .with_epoch_rounds(self.params.epoch_rounds);
             self.consensus
                 .set_previous_committee(self.previous_committee.clone());
             self.reported_evidence.clear();
@@ -1177,10 +1178,9 @@ mod tests {
             .iter()
             .map(|kp| hex::encode(kp.public_key()))
             .collect();
-        Genesis {
-            min_stake: 1_000,
-            ..Genesis::new(DEFAULT_CHAIN_ID, keys)
-        }
+        let mut genesis = Genesis::new(DEFAULT_CHAIN_ID, keys);
+        genesis.params.min_stake = 1_000;
+        genesis
     }
 
     fn temp_node() -> Node {
@@ -1274,7 +1274,7 @@ mod tests {
         );
 
         let mut other = genesis.clone();
-        other.min_stake += 1;
+        other.params.min_stake += 1;
         let node_c = open(&temp_dir(), &a, &other).unwrap();
         assert_ne!(node_a.network_id(), node_c.network_id());
     }
@@ -1667,7 +1667,7 @@ mod tests {
                 .collect();
             assert_eq!(hashes.len(), 1, "validators disagree at height {h}");
         }
-        let cut = locked * EQUIVOCATION_SLASH_PERCENT / 100;
+        let cut = locked * net.nodes[0].params.slash_percent / 100;
         for node in &net.nodes {
             assert!(node.validator_set.get(&cheater.address()).is_none());
             assert_eq!(genesis_stake(node, &cheater), locked - cut);
@@ -1812,7 +1812,7 @@ mod tests {
             .recent
             .values()
             .all(|b| b.epoch + 1 >= node.consensus.epoch));
-        assert!(node.recent.len() <= 2 * EPOCH_ROUNDS as usize);
+        assert!(node.recent.len() <= 2 * node.params.epoch_rounds as usize);
         // Older blocks are still served, from disk.
         assert_eq!(node.get_block(1).unwrap().header.epoch, 0);
         assert!(!node.recent.contains_key(&1));
@@ -2036,12 +2036,31 @@ mod tests {
         }
         assert!(node.consensus.committee().get(&user.address()).is_some());
         assert!(node.consensus.dag.is_empty(), "old events are pruned");
-        assert_eq!(node.latest_block().header.round, EPOCH_ROUNDS);
+        assert_eq!(node.latest_block().header.round, node.params.epoch_rounds);
         // The chain keeps going, transactions included.
         let me = node.key_pair.clone();
         node.add_transaction(transfer(&me, 0, [9; 32], 5)).unwrap();
         produce_blocks(&mut node);
         assert_eq!(balance(&node, &[9; 32]), 5);
+    }
+
+    #[test]
+    fn test_the_genesis_decides_epoch_length_and_block_subsidy() {
+        let kp = KeyPair::generate();
+        let mut genesis = test_genesis(&[&kp]);
+        genesis.params.epoch_rounds = 12;
+        genesis.params.block_subsidy = 4_000;
+        let mut node = open(&temp_dir(), &kp, &genesis).unwrap();
+        let me = node.key_pair.address();
+        let before = balance(&node, &me);
+        while node.consensus.epoch == 0 {
+            node.create_event().unwrap();
+            node.process_consensus();
+        }
+        let last = node.latest_block().header.clone();
+        assert_eq!(last.round, 12, "the epoch ends after the genesis' rounds");
+        // The only validator gets half of each block's subsidy.
+        assert_eq!(balance(&node, &me) - before, last.height * 2_000);
     }
 
     #[test]

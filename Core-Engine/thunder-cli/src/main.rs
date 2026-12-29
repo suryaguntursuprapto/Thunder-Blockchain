@@ -11,7 +11,10 @@ use std::collections::BTreeMap;
 
 use thunder_core::crypto::{address_to_hex, KeyPair, SerializableKeyPair};
 use thunder_lang::compiler::compile_source;
-use thunder_network::genesis::{Genesis, DEFAULT_CHAIN_ID};
+use thunder_network::genesis::{
+    Genesis, GenesisAccount, DEFAULT_MIN_STAKE, DEFAULT_SLASH_PERCENT, DEFAULT_TOTAL_BALANCE,
+    DEFAULT_TOTAL_STAKE,
+};
 use thunder_network::node::{Node, NodeConfig};
 use thunder_network::p2p::{P2p, P2pConfig};
 use thunder_vm::opcode::Instruction;
@@ -40,19 +43,43 @@ enum Commands {
     },
     /// Wallet management.
     Wallet {
+        #[command(flatten)]
+        rpc: RpcArgs,
         #[command(subcommand)]
         action: WalletCommands,
     },
     /// Transaction operations.
     Tx {
+        #[command(flatten)]
+        rpc: RpcArgs,
         #[command(subcommand)]
         action: TxCommands,
     },
     /// Smart contract operations.
     Contract {
+        #[command(flatten)]
+        rpc: RpcArgs,
         #[command(subcommand)]
         action: ContractCommands,
     },
+}
+
+const DEFAULT_RPC_URL: &str = "http://127.0.0.1:8080";
+
+/// Which node to talk to, and what to sign for.
+#[derive(clap::Args, Clone)]
+struct RpcArgs {
+    /// JSON-RPC address of the node.
+    #[arg(long, global = true, env = "THUNDER_RPC_URL", default_value = DEFAULT_RPC_URL)]
+    rpc_url: String,
+    /// Sign only for this chain id; refuse if the node is on another one.
+    /// Without it, the node's chain id is used: give it whenever the node is
+    /// not your own.
+    #[arg(long, global = true, env = "THUNDER_CHAIN_ID")]
+    chain_id: Option<u64>,
+    /// Gas price in nano-THDR per gas. Default: what the node suggests.
+    #[arg(long, global = true)]
+    gas_price: Option<u64>,
 }
 
 // ── Node Subcommands ───────────────────────────────────────────────────────
@@ -72,9 +99,17 @@ enum NodeCommands {
         #[arg(long)]
         bootnode: Vec<String>,
         /// Genesis file of the network (see `node genesis`). Without it the
-        /// node runs a private network of its own, as the only validator.
+        /// node runs a private network of its own, as the only validator, and
+        /// keeps that network's genesis in <data-dir>/genesis.json.
         #[arg(long)]
         genesis: Option<String>,
+        /// Refuse to start unless the genesis makes this network id (printed
+        /// by `node genesis`). Protects against a swapped genesis file.
+        #[arg(long, value_name = "0x...")]
+        genesis_hash: Option<String>,
+        /// Most peers to keep connected.
+        #[arg(long, default_value_t = 50)]
+        max_peers: usize,
         /// Node secret (hex or seed phrase). Prefer --secret-file or the
         /// THUNDER_NODE_SECRET environment variable: command-line arguments
         /// are visible to other users via `ps` and shell history.
@@ -109,12 +144,38 @@ enum NodeCommands {
     },
     /// Create a genesis file. Every node of the network must use the same one.
     Genesis {
-        /// Public key (hex) of an initial validator. Can be repeated; the
-        /// initial supply is split equally between them.
+        /// Chain id of the new network. Transactions signed for one network
+        /// are valid on every network with the same chain id, so give each
+        /// network its own. 100 is the Thunder testnet the wallet signs for.
+        #[arg(long)]
+        chain_id: u64,
+        /// Public key (hex) of an initial validator. Can be repeated.
         #[arg(long = "validator", required = true)]
         validators: Vec<String>,
-        #[arg(long, default_value_t = DEFAULT_CHAIN_ID)]
-        chain_id: u64,
+        /// Locked stake of each validator. Default: 200,000,000 THDR split
+        /// equally.
+        #[arg(long, value_name = "THDR", value_parser = parse_thdr)]
+        validator_stake: Option<u64>,
+        /// Spendable balance of each validator. Default: 1,000,000,000 THDR
+        /// split equally.
+        #[arg(long, value_name = "THDR", value_parser = parse_thdr)]
+        validator_balance: Option<u64>,
+        /// Another account that starts with coins, as ADDRESS=THDR (a
+        /// treasury, a faucet). Can be repeated.
+        #[arg(long = "account", value_name = "ADDRESS=THDR", value_parser = parse_account)]
+        accounts: Vec<GenesisAccount>,
+        /// Smallest stake that makes an account a validator.
+        #[arg(long, value_name = "THDR", value_parser = parse_thdr, default_value = "1000")]
+        min_stake: u64,
+        /// Decided rounds per epoch; a new stake votes from the next epoch.
+        #[arg(long, default_value_t = thunder_consensus::abft::EPOCH_ROUNDS)]
+        epoch_rounds: u64,
+        /// New coins per block (half go to a validator, half are burned).
+        #[arg(long, value_name = "THDR", value_parser = parse_thdr, default_value = "0.01")]
+        block_subsidy: u64,
+        /// Percent of its stake a validator loses for signing conflicting events.
+        #[arg(long, default_value_t = DEFAULT_SLASH_PERCENT)]
+        slash_percent: u64,
         #[arg(long, default_value = "genesis.json")]
         out: String,
         /// Start time of the network, in Unix seconds. Default: now. It is
@@ -122,9 +183,9 @@ enum NodeCommands {
         #[arg(long)]
         timestamp: Option<u64>,
     },
-    /// Show the status of the node running on this machine.
+    /// Show the status of a node.
     Status {
-        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        #[arg(long, env = "THUNDER_RPC_URL", default_value = DEFAULT_RPC_URL)]
         rpc_url: String,
     },
 }
@@ -164,10 +225,12 @@ enum TxCommands {
         /// In THDR, e.g. 2.5 (up to 9 decimals).
         #[arg(short, long, value_parser = parse_thdr)]
         amount: u64,
-        #[arg(short, long, default_value_t = 21000)]
-        gas_limit: u64,
+        /// Default: the intrinsic gas of a transfer.
+        #[arg(short, long)]
+        gas_limit: Option<u64>,
     },
-    /// Stake coins to become a validator.
+    /// Stake coins to become a validator. Sign with the key your node runs
+    /// with: that key becomes the validator.
     Stake {
         /// In THDR, e.g. 2.5 (up to 9 decimals).
         #[arg(short, long, value_parser = parse_thdr)]
@@ -214,10 +277,13 @@ enum ContractCommands {
         /// Path to the .thunder file.
         file: String,
     },
-    /// Deploy a compiled contract.
+    /// Compile and deploy a contract (same as `tx deploy`).
     Deploy {
         /// Path to the .thunder file.
         file: String,
+        /// Defaults to the intrinsic deploy gas plus 2,000,000 for `init`.
+        #[arg(short, long)]
+        gas_limit: Option<u64>,
     },
     /// Execute a ThunderScript file in a local VM (for testing).
     Run {
@@ -279,7 +345,17 @@ fn load_node_secret(secret: Option<String>, secret_file: Option<String>) -> Resu
 fn read_genesis(path: &str) -> Result<Genesis, String> {
     let json = std::fs::read_to_string(path)
         .map_err(|e| format!("Cannot read genesis {}: {}", path, e))?;
-    serde_json::from_str(&json).map_err(|e| format!("Invalid genesis {}: {}", path, e))
+    let genesis: Genesis = serde_json::from_str(&json).map_err(|e| {
+        format!(
+            "Invalid genesis {}: {}. Files made before genesis v2 (params, system_contracts) \
+             must be created again with `node genesis`.",
+            path, e
+        )
+    })?;
+    genesis
+        .validate()
+        .map_err(|e| format!("Invalid genesis {}: {}", path, e))?;
+    Ok(genesis)
 }
 
 /// Parse a node secret given as a seed phrase or a 32-byte hex key.
@@ -298,7 +374,6 @@ fn parse_secret(sec: &str) -> Result<KeyPair, String> {
     }
 }
 
-/// Ask the node for the next nonce of `address` (includes pending mempool txs).
 const NANO_PER_THDR: u64 = 1_000_000_000;
 
 /// Parse an amount in THDR ("2.5", "1000", "0.000000001") into nano-THDR,
@@ -340,130 +415,211 @@ fn format_thdr(nano: u64) -> String {
     format!("{}.{}", whole, fraction.trim_end_matches('0'))
 }
 
-fn fetch_next_nonce(
-    client: &reqwest::blocking::Client,
-    rpc_url: &str,
-    address: &thunder_core::crypto::Address,
-) -> Result<u64, String> {
-    let payload = serde_json::json!({
-        "jsonrpc": "2.0",
-        "method": "thunder_getNonce",
-        "params": { "address": address_to_hex(address) },
-        "id": 1
-    });
-    let res = client
-        .post(rpc_url)
-        .json(&payload)
-        .send()
-        .map_err(|e| format!("Failed to fetch nonce: {}", e))?;
-    let json: serde_json::Value = res
-        .json()
-        .map_err(|e| format!("Invalid nonce response: {}", e))?;
-    json.get("result")
-        .and_then(|r| r.get("nonce"))
-        .and_then(|n| n.as_u64())
-        .ok_or_else(|| format!("RPC did not return a nonce: {:?}", json.get("error")))
+/// Parse `ADDRESS=THDR` for `node genesis --account`.
+fn parse_account(text: &str) -> Result<GenesisAccount, String> {
+    let (address, amount) = text
+        .split_once('=')
+        .ok_or("expected ADDRESS=THDR, such as 0xabc…=5000")?;
+    thunder_core::crypto::address_from_hex(address.trim())
+        .map_err(|_| format!("'{}' is not an address", address))?;
+    Ok(GenesisAccount {
+        address: address.trim().to_string(),
+        balance: parse_thdr(amount)?,
+    })
 }
 
-/// Build, sign and submit a Stake transaction; returns the tx hash.
-fn submit_stake_tx(
-    client: &reqwest::blocking::Client,
-    rpc_url: &str,
-    key_pair: &KeyPair,
-    amount: u64,
-    duration: u32,
-    gas_limit: u64,
-) -> Result<String, String> {
-    let sys_payload = serde_json::json!({
-        "jsonrpc": "2.0",
-        "method": "thunder_getSystemInfo",
-        "params": {},
-        "id": 1
-    });
-    let res = client
-        .post(rpc_url)
-        .json(&sys_payload)
-        .send()
-        .map_err(|e| format!("Failed to fetch system info: {}", e))?;
-    let json: serde_json::Value = res.json().unwrap_or_default();
-    let pool_hex = json
-        .get("result")
-        .and_then(|r| r.get("system_contracts"))
-        .and_then(|c| c.get("StakingPool"))
-        .and_then(|a| a.as_str())
-        .ok_or("StakingPool contract not found in system info")?;
-    let pool = thunder_core::crypto::address_from_hex(pool_hex)
-        .map_err(|_| "Invalid StakingPool address".to_string())?;
+// ── Talking to a node ──────────────────────────────────────────────────────
 
-    let nonce = fetch_next_nonce(client, rpc_url, &key_pair.address())?;
-    let mut tx = thunder_core::transaction::Transaction::new_stake(
-        100,
-        nonce,
-        key_pair.address(),
-        pool,
-        amount,
-        duration,
-        gas_limit,
-        1,
-    );
-    tx.sign(key_pair);
-    let hex_data = hex::encode(bincode::serialize(&tx).map_err(|e| e.to_string())?);
-    let payload = serde_json::json!({
-        "jsonrpc": "2.0",
-        "method": "thunder_sendTransaction",
-        "params": { "data": hex_data },
-        "id": 1
-    });
-    let res = client
-        .post(rpc_url)
-        .json(&payload)
-        .send()
-        .map_err(|e| format!("Failed to submit stake: {}", e))?;
-    let json: serde_json::Value = res.json().unwrap_or_default();
-    match json
-        .get("result")
-        .and_then(|r| r.get("tx_hash"))
-        .and_then(|h| h.as_str())
-    {
-        Some(h) => Ok(h.to_string()),
-        None => Err(format!("{:?}", json.get("error"))),
+/// A JSON-RPC connection to a node.
+struct Rpc {
+    url: String,
+    client: reqwest::blocking::Client,
+}
+
+impl Rpc {
+    fn new(url: &str) -> Self {
+        Self {
+            url: url.to_string(),
+            client: reqwest::blocking::Client::new(),
+        }
+    }
+
+    /// The `result` of `method`, or the node's error message.
+    fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        let payload =
+            serde_json::json!({ "jsonrpc": "2.0", "method": method, "params": params, "id": 1 });
+        let reply: serde_json::Value = self
+            .client
+            .post(&self.url)
+            .json(&payload)
+            .send()
+            .and_then(|r| r.json())
+            .map_err(|e| format!("No node answers at {}: {}", self.url, e))?;
+        if let Some(result) = reply.get("result") {
+            return Ok(result.clone());
+        }
+        Err(reply
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+            .map_or_else(
+                || format!("Unexpected answer from the node: {}", reply),
+                str::to_string,
+            ))
+    }
+
+    fn balance(&self, address: &str) -> Result<u64, String> {
+        let result = self.call(
+            "thunder_getBalance",
+            serde_json::json!({ "address": address }),
+        )?;
+        result
+            .get("balance")
+            .and_then(|b| b.as_str())
+            .and_then(|b| b.parse().ok())
+            .ok_or_else(|| format!("Unexpected balance from the node: {}", result))
+    }
+
+    fn system_info(&self) -> Result<serde_json::Value, String> {
+        self.call("thunder_getSystemInfo", serde_json::json!({}))
+    }
+
+    fn system_contract(&self, name: &str) -> Result<thunder_core::crypto::Address, String> {
+        let info = self.system_info()?;
+        info.get("system_contracts")
+            .and_then(|c| c.get(name))
+            .and_then(|a| a.as_str())
+            .and_then(|a| thunder_core::crypto::address_from_hex(a).ok())
+            .ok_or_else(|| format!("The node does not report the {} contract", name))
     }
 }
 
-fn prompt_for_keypair() -> Option<KeyPair> {
-    use std::io::{self, Write};
-    print!("  [🔑] Enter Wallet Seed Phrase (or Hex Secret Key): ");
-    io::stdout().flush().unwrap();
-    let mut input = String::new();
-    io::stdin().read_line(&mut input).unwrap();
-    let input = input.trim();
+/// Signs transactions for the node's chain and sends them to it.
+struct Signer {
+    rpc: Rpc,
+    chain_id: u64,
+    gas_price: u64,
+}
 
-    if input.contains(' ') {
-        // It's likely a 12- or 24-word seed phrase
-        match thunder_core::crypto::derive_keypair_from_seed(input, 0) {
-            Ok(kp) => Some(kp),
-            Err(e) => {
-                println!("  ❌ Error: {}", e);
-                None
+impl Signer {
+    /// Ask the node for its chain id (checked against `--chain-id`) and a gas price.
+    fn connect(args: &RpcArgs) -> Result<Self, String> {
+        let rpc = Rpc::new(&args.rpc_url);
+        let node_chain = rpc
+            .call("thunder_chainId", serde_json::json!({}))?
+            .get("chain_id")
+            .and_then(|c| c.as_u64())
+            .ok_or("The node did not tell its chain id")?;
+        if let Some(expected) = args.chain_id {
+            if expected != node_chain {
+                return Err(format!(
+                    "The node at {} is on chain {}, not {}. Nothing was signed.",
+                    args.rpc_url, node_chain, expected
+                ));
             }
         }
-    } else {
-        // Assume it's a hex secret key
-        let secret_bytes = match hex::decode(input) {
-            Ok(b) if b.len() == 32 => {
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&b);
-                arr
-            }
-            _ => {
-                println!("  ❌ Error: Invalid seed phrase or secret key format.");
-                return None;
-            }
+        let gas_price = match args.gas_price {
+            Some(price) => price,
+            None => rpc
+                .call("thunder_gasPrice", serde_json::json!({}))?
+                .get("gas_price")
+                .and_then(|p| p.as_u64())
+                .unwrap_or(thunder_core::state::MIN_GAS_PRICE),
         };
-        Some(thunder_core::crypto::KeyPair::from_secret_bytes(
-            &secret_bytes,
-        ))
+        Ok(Self {
+            rpc,
+            chain_id: node_chain,
+            gas_price,
+        })
     }
+
+    /// Next nonce of `address`, counting its pending transactions.
+    fn nonce(&self, address: &thunder_core::crypto::Address) -> Result<u64, String> {
+        self.rpc
+            .call(
+                "thunder_getNonce",
+                serde_json::json!({ "address": address_to_hex(address) }),
+            )?
+            .get("nonce")
+            .and_then(|n| n.as_u64())
+            .ok_or_else(|| "The node did not return a nonce".to_string())
+    }
+
+    /// Sign `tx` with `key_pair` and submit it; returns its hash.
+    fn send(
+        &self,
+        mut tx: thunder_core::transaction::Transaction,
+        key_pair: &KeyPair,
+    ) -> Result<String, String> {
+        tx.sign(key_pair);
+        let data = hex::encode(bincode::serialize(&tx).map_err(|e| e.to_string())?);
+        let result = self.rpc.call(
+            "thunder_sendTransaction",
+            serde_json::json!({ "data": data }),
+        )?;
+        result
+            .get("tx_hash")
+            .and_then(|h| h.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| format!("Unexpected answer from the node: {}", result))
+    }
+}
+
+fn parse_address(text: &str) -> Result<thunder_core::crypto::Address, String> {
+    thunder_core::crypto::address_from_hex(text.trim())
+        .map_err(|_| format!("'{}' is not an address", text))
+}
+
+fn read_line(prompt: &str) -> String {
+    use std::io::Write;
+    print!("{}", prompt);
+    let _ = std::io::stdout().flush();
+    let mut input = String::new();
+    let _ = std::io::stdin().read_line(&mut input);
+    input.trim().to_string()
+}
+
+fn prompt_for_keypair() -> Result<KeyPair, String> {
+    println!("  To authenticate, please provide your Wallet Secret Key.");
+    parse_secret(&read_line(
+        "  [🔑] Enter Wallet Seed Phrase (or Hex Secret Key): ",
+    ))
+}
+
+/// The genesis of a node started without --genesis: its own private network,
+/// kept in the data directory so that it is the same at every restart.
+fn private_genesis(data_dir: &str, key_pair: &KeyPair) -> Result<Genesis, String> {
+    let path = std::path::Path::new(data_dir).join("genesis.json");
+    if path.exists() {
+        return read_genesis(&path.to_string_lossy());
+    }
+    let state_dir = std::path::Path::new(data_dir).join("state");
+    if std::fs::read_dir(&state_dir).is_ok_and(|mut d| d.next().is_some()) {
+        return Err(format!(
+            "{} holds a chain but no genesis.json: it was made by an older version. \
+             It is left as it is; start with a new --data-dir.",
+            data_dir
+        ));
+    }
+    let genesis = Genesis::single(key_pair);
+    std::fs::create_dir_all(data_dir).map_err(|e| format!("Cannot create {}: {}", data_dir, e))?;
+    write_new_file(&path.to_string_lossy(), &genesis)?;
+    Ok(genesis)
+}
+
+/// Write `genesis` to `path`, refusing to replace a file that exists.
+fn write_new_file(path: &str, genesis: &Genesis) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(genesis).expect("serialize genesis");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, json.as_bytes()))
+        .map_err(|e| format!("Cannot write {}: {}", path, e))
+}
+
+fn hex_id(hash: &[u8]) -> String {
+    format!("0x{}", hex::encode(hash))
 }
 
 fn main() {
@@ -483,6 +639,8 @@ fn main() {
                 p2p_host,
                 bootnode,
                 genesis,
+                genesis_hash,
+                max_peers,
                 secret,
                 secret_file,
                 rpc_port,
@@ -565,14 +723,35 @@ fn main() {
                 println!("  Consensus    : PoS aBFT (Hashgraph)");
                 println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 
-                let genesis = match genesis.map(|path| read_genesis(&path)) {
-                    None => Genesis::single(&key_pair),
-                    Some(Ok(genesis)) => genesis,
-                    Some(Err(e)) => {
+                let genesis = match genesis {
+                    Some(path) => read_genesis(&path),
+                    None => private_genesis(&data_dir, &key_pair),
+                };
+                let genesis = match genesis {
+                    Ok(genesis) => genesis,
+                    Err(e) => {
                         eprintln!("  ❌ {}", e);
                         std::process::exit(1);
                     }
                 };
+                // Before the data directory is touched.
+                if let Some(expected) = &genesis_hash {
+                    let actual = match genesis.network_id() {
+                        Ok(id) => hex_id(&id),
+                        Err(e) => {
+                            eprintln!("  ❌ {}", e);
+                            std::process::exit(1);
+                        }
+                    };
+                    let normalise =
+                        |h: &str| h.trim().trim_start_matches("0x").to_ascii_lowercase();
+                    if normalise(expected) != normalise(&actual) {
+                        eprintln!("  ❌ This genesis makes network {},", actual);
+                        eprintln!("     not the {} given with --genesis-hash.", expected);
+                        eprintln!("     Get the genesis file of that network from its operators.");
+                        std::process::exit(1);
+                    }
+                }
                 let config = NodeConfig {
                     data_dir: data_dir.clone(),
                 };
@@ -584,11 +763,10 @@ fn main() {
                     }
                 };
 
+                let network_id = hex_id(&node.network_id());
                 println!("  Status       : ✅ Node ready");
-                println!(
-                    "  Network      : 0x{}",
-                    &hex::encode(node.network_id())[..16]
-                );
+                println!("  Network      : {}", network_id);
+                println!("  Chain ID     : {}", node.chain_id);
                 println!(
                     "  Role         : {}",
                     if node.is_validator() {
@@ -601,14 +779,13 @@ fn main() {
                 println!("  Chain Height : {}", node.height());
                 println!();
 
-                let chain_id = node.chain_id;
                 let shared_node = std::sync::Arc::new(std::sync::RwLock::new(node));
                 let rt = tokio::runtime::Runtime::new().unwrap();
 
                 let p2p_config = P2pConfig {
                     listen: std::net::SocketAddr::new(p2p_ip, port),
                     bootnodes: bootnode,
-                    max_peers: 50,
+                    max_peers,
                 };
                 let p2p = match rt.block_on(P2p::start(shared_node.clone(), p2p_config)) {
                     Ok((p2p, address)) => {
@@ -651,12 +828,9 @@ fn main() {
                 });
 
                 // Mount the HTTP JSON-RPC Server
-                let genesis_addr = genesis_addr.clone();
                 let served = rt.block_on(thunder_rpc::start_server(
                     rpc_ip,
                     rpc_port,
-                    chain_id,
-                    genesis_addr,
                     shared_node,
                     thunder_rpc::RpcOptions {
                         faucet,
@@ -671,32 +845,65 @@ fn main() {
                 }
             }
             NodeCommands::Genesis {
-                validators,
                 chain_id,
+                validators,
+                validator_stake,
+                validator_balance,
+                accounts,
+                min_stake,
+                epoch_rounds,
+                block_subsidy,
+                slash_percent,
                 out,
                 timestamp,
             } => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                let genesis = Genesis {
-                    timestamp: timestamp.unwrap_or(now),
-                    ..Genesis::new(chain_id, validators)
-                };
-                let json = serde_json::to_string_pretty(&genesis).expect("serialize genesis");
-                // Never overwrite: nodes with the old file would be cut off.
-                let written = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&out)
-                    .and_then(|mut f| std::io::Write::write_all(&mut f, json.as_bytes()));
-                match written {
-                    Ok(()) => println!("✅ Wrote {}. Give the same file to every node.", out),
-                    Err(e) => {
-                        eprintln!("❌ Cannot write {}: {}", out, e);
-                        std::process::exit(1);
-                    }
+                let n = validators.len() as u64;
+                let mut genesis = Genesis::new(chain_id, validators);
+                genesis.timestamp = timestamp.unwrap_or_else(|| {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs())
+                });
+                for validator in &mut genesis.validators {
+                    validator.stake = validator_stake.unwrap_or(DEFAULT_TOTAL_STAKE / n);
+                    validator.balance = validator_balance.unwrap_or(DEFAULT_TOTAL_BALANCE / n);
                 }
+                genesis.accounts = accounts;
+                genesis.params.min_stake = min_stake;
+                genesis.params.epoch_rounds = epoch_rounds;
+                genesis.params.block_subsidy = block_subsidy;
+                genesis.params.slash_percent = slash_percent;
+                let network_id = match genesis.network_id() {
+                    Ok(id) => id,
+                    Err(e) => {
+                        eprintln!("❌ {}", e);
+                        std::process::exit(2);
+                    }
+                };
+                // Never overwrite: nodes with the old file would be cut off.
+                if let Err(e) = write_new_file(&out, &genesis) {
+                    eprintln!("❌ {}", e);
+                    std::process::exit(1);
+                }
+                if chain_id == thunder_network::genesis::DEFAULT_CHAIN_ID {
+                    println!(
+                        "⚠ Chain id {} is the Thunder testnet's. Transactions signed for one",
+                        chain_id
+                    );
+                    println!(
+                        "  network with it are valid on the other. Use another id unless this"
+                    );
+                    println!("  file replaces the testnet.");
+                }
+                println!("✅ Wrote {}. Give the same file to every node.", out);
+                println!("  Network id : {}", hex_id(&network_id));
+                println!("  Chain id   : {}", chain_id);
+                println!("  Publish the network id: operators start with");
+                println!(
+                    "    --genesis {} --genesis-hash {}",
+                    out,
+                    hex_id(&network_id)
+                );
             }
             NodeCommands::Status { rpc_url } => {
                 let payload = serde_json::json!({
@@ -725,6 +932,11 @@ fn main() {
                 };
                 let field = |name: &str| status.get(name).cloned().unwrap_or_default();
                 println!("⚡ Thunder Blockchain — Node Status");
+                println!(
+                    "  Network      : {}",
+                    field("network_id").as_str().unwrap_or("?")
+                );
+                println!("  Chain ID     : {}", field("chain_id"));
                 println!("  Chain Height : {}", field("height"));
                 println!(
                     "  Epoch        : {} (round {})",
@@ -753,732 +965,12 @@ fn main() {
             }
         },
 
-        // ── Wallet Commands ────────────────────────────────────────────
-        Commands::Wallet { action } => match action {
-            WalletCommands::GenerateSeed => {
-                let mnemonic = thunder_core::crypto::generate_mnemonic();
-                println!("{{ \"mnemonic\": \"{}\" }}", mnemonic);
-            }
-            WalletCommands::DeriveAddress { seed, index } => {
-                match thunder_core::crypto::derive_keypair_from_seed(&seed, index) {
-                    Ok(kp) => {
-                        let serializable = SerializableKeyPair::from(&kp);
-                        let json = serde_json::json!({
-                            "address": serializable.address,
-                            "public_key": serializable.public_key,
-                            "private_key": serializable.secret_key
-                        });
-                        println!("{}", json);
-                    }
-                    Err(e) => {
-                        eprintln!("Error deriving address: {}", e);
-                    }
-                }
-            }
-            WalletCommands::Create => {
-                let kp = KeyPair::generate();
-                let serializable = SerializableKeyPair::from(&kp);
-
-                println!("⚡ New Thunder Wallet Created");
-                println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-                println!("  Address    : {}", serializable.address);
-                println!("  Public Key : {}", serializable.public_key);
-                println!("  Secret Key : {}", serializable.secret_key);
-                println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-                println!("  ⚠ SAVE YOUR SECRET KEY! It cannot be recovered.");
-            }
-            WalletCommands::Login => {
-                println!("⚡ Thunder Interactive Wallet ⚡");
-                println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-                print!("  [🔑] Enter Secret Key (Hex): ");
-                std::io::Write::flush(&mut std::io::stdout()).unwrap();
-                let mut secret_input = String::new();
-                std::io::stdin().read_line(&mut secret_input).unwrap();
-                let secret_input = secret_input.trim();
-
-                let secret_array = match hex::decode(secret_input) {
-                    Ok(b) if b.len() == 32 => {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(&b);
-                        arr
-                    }
-                    _ => {
-                        println!("  ❌ Invalid Secret Key format (must be 32 bytes hex).");
-                        return;
-                    }
-                };
-                let key_pair = KeyPair::from_secret_bytes(&secret_array);
-                let my_address = hex::encode(key_pair.address());
-                println!("  ✅ Logged in as: 0x{}\n", my_address);
-
-                let rpc_url = "http://127.0.0.1:8080";
-                let client = reqwest::blocking::Client::new();
-
-                loop {
-                    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-                    println!("  [1] Check Balance");
-                    println!("  [2] Request Testnet THDR (Faucet)");
-                    println!("  [3] Send THDR");
-                    println!("  [4] Stake 1,000 THDR (become a validator)");
-                    println!("  [5] Exit");
-                    print!("  > Choose an option (1-5): ");
-                    std::io::Write::flush(&mut std::io::stdout()).unwrap();
-
-                    let mut choice = String::new();
-                    std::io::stdin().read_line(&mut choice).unwrap();
-                    match choice.trim() {
-                        "1" => {
-                            let payload = serde_json::json!({
-                                "jsonrpc": "2.0",
-                                "method": "thunder_getBalance",
-                                "params": { "address": format!("0x{}", my_address) },
-                                "id": 1
-                            });
-                            match client.post(rpc_url).json(&payload).send() {
-                                Ok(res) => {
-                                    let json: serde_json::Value = res.json().unwrap_or_default();
-                                    let bal_str = json
-                                        .get("result")
-                                        .and_then(|r| r.get("balance"))
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("0");
-                                    let bal_u64: u64 = bal_str.parse().unwrap_or(0);
-                                    println!("  💰 Balance: {} THDR", format_thdr(bal_u64));
-                                }
-                                Err(e) => println!("  ❌ RPC Error: {}", e),
-                            }
-                        }
-                        "2" => {
-                            print!("  ↳ Enter amount of Testnet THDR to request: ");
-                            std::io::Write::flush(&mut std::io::stdout()).unwrap();
-                            let mut req_am_str = String::new();
-                            std::io::stdin().read_line(&mut req_am_str).unwrap();
-                            let nano_requested = match parse_thdr(&req_am_str) {
-                                Ok(n) => n,
-                                Err(e) => {
-                                    println!("  ❌ {}", e);
-                                    continue;
-                                }
-                            };
-                            println!(
-                                "  ↳ Requesting {} THDR from the faucet...",
-                                format_thdr(nano_requested)
-                            );
-
-                            // Dynamic Gas Price Oracles
-                            let gas_payload = serde_json::json!({ "jsonrpc": "2.0", "method": "thunder_gasPrice", "id": 1 });
-                            let dynamic_gas_price =
-                                match client.post(rpc_url).json(&gas_payload).send() {
-                                    Ok(res) => res
-                                        .json::<serde_json::Value>()
-                                        .unwrap_or_default()
-                                        .get("result")
-                                        .and_then(|r| r.get("gas_price"))
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(1),
-                                    Err(_) => 1,
-                                };
-
-                            let payload = serde_json::json!({
-                                "jsonrpc": "2.0",
-                                "method": "thunder_requestFaucet",
-                                "params": { "address": format!("0x{}", my_address), "amount": nano_requested, "gas_price": dynamic_gas_price },
-                                "id": 1
-                            });
-                            match client.post(rpc_url).json(&payload).send() {
-                                Ok(res) => {
-                                    let json: serde_json::Value = res.json().unwrap_or_default();
-                                    if let Some(res) = json.get("result") {
-                                        println!(
-                                            "  ✅ Faucet Success! Tx Hash: {}",
-                                            res.get("tx_hash")
-                                                .and_then(|v| v.as_str())
-                                                .unwrap_or("")
-                                        );
-                                    } else {
-                                        println!("  ❌ Faucet Failed: {:?}", json.get("error"));
-                                    }
-                                }
-                                Err(e) => println!("  ❌ Connection Error: {}", e),
-                            }
-                        }
-                        "3" => {
-                            print!("  ↳ Enter Recipient Address (0x...): ");
-                            std::io::Write::flush(&mut std::io::stdout()).unwrap();
-                            let mut to_str = String::new();
-                            std::io::stdin().read_line(&mut to_str).unwrap();
-                            let to_str = to_str.trim();
-
-                            print!("  ↳ Enter Amount (THDR): ");
-                            std::io::Write::flush(&mut std::io::stdout()).unwrap();
-                            let mut am_str = String::new();
-                            std::io::stdin().read_line(&mut am_str).unwrap();
-                            let nano_amount = match parse_thdr(&am_str) {
-                                Ok(n) => n,
-                                Err(e) => {
-                                    println!("  ❌ {}", e);
-                                    continue;
-                                }
-                            };
-
-                            if let Ok(to_addr) = thunder_core::crypto::address_from_hex(to_str) {
-                                let next_nonce = match fetch_next_nonce(
-                                    &reqwest::blocking::Client::new(),
-                                    "http://127.0.0.1:8080",
-                                    &key_pair.address(),
-                                ) {
-                                    Ok(n) => n,
-                                    Err(e) => {
-                                        println!("  ❌ {}", e);
-                                        continue;
-                                    }
-                                };
-
-                                // Fetch Congestion Difficulty
-                                let gas_payload = serde_json::json!({ "jsonrpc": "2.0", "method": "thunder_gasPrice", "id": 1 });
-                                let dynamic_gas_price =
-                                    match client.post(rpc_url).json(&gas_payload).send() {
-                                        Ok(res) => res
-                                            .json::<serde_json::Value>()
-                                            .unwrap_or_default()
-                                            .get("result")
-                                            .and_then(|r| r.get("gas_price"))
-                                            .and_then(|v| v.as_u64())
-                                            .unwrap_or(1),
-                                        Err(_) => 1,
-                                    };
-
-                                let mut tx = thunder_core::transaction::Transaction::new_transfer(
-                                    100,
-                                    next_nonce,
-                                    key_pair.address(),
-                                    to_addr,
-                                    nano_amount,
-                                    21000,
-                                    dynamic_gas_price,
-                                );
-                                tx.sign(&key_pair);
-                                let hex_data = hex::encode(bincode::serialize(&tx).unwrap());
-
-                                let payload = serde_json::json!({
-                                    "jsonrpc": "2.0",
-                                    "method": "thunder_sendTransaction",
-                                    "params": { "data": hex_data },
-                                    "id": 1
-                                });
-                                match client.post(rpc_url).json(&payload).send() {
-                                    Ok(res) => {
-                                        let json: serde_json::Value =
-                                            res.json().unwrap_or_default();
-                                        if let Some(result) = json.get("result") {
-                                            println!(
-                                                "  ✅ Transaction Submitted! Hash: {}",
-                                                result
-                                                    .get("tx_hash")
-                                                    .and_then(|v| v.as_str())
-                                                    .unwrap_or("")
-                                            );
-                                        } else {
-                                            println!(
-                                                "  ❌ JSON-RPC Error: {:?}",
-                                                json.get("error")
-                                            );
-                                        }
-                                    }
-                                    Err(e) => println!("  ❌ Fallback Error: {}", e),
-                                }
-                            } else {
-                                println!("  ❌ Invalid recipient address format.");
-                            }
-                        }
-
-                        "4" => {
-                            println!(
-                                "  ⏳ Submitting a signed Stake transaction for 1,000 THDR..."
-                            );
-
-                            match submit_stake_tx(
-                                &client,
-                                rpc_url,
-                                &key_pair,
-                                1_000_000_000_000u64,
-                                0,
-                                200_000,
-                            ) {
-                                Ok(tx_hash) => {
-                                    println!("  ✅ Stake transaction submitted: {}", tx_hash);
-                                    println!("  Your key joins the validator committee in the next epoch.");
-                                    println!("  Run it as a node of this network from now on:");
-                                    println!(
-                                        "    thunder-cli node start --secret-file <key file> \\"
-                                    );
-                                    println!(
-                                        "      --genesis <genesis.json> --bootnode <host:port>"
-                                    );
-                                }
-                                Err(e) => println!("  ❌ Staking Failed: {}", e),
-                            }
-                        }
-
-                        "5" => {
-                            println!("  👋 Exiting Wallet Console.");
-                            break;
-                        }
-                        _ => println!("  ⚠ Invalid option, please try again."),
-                    }
-                }
-            }
-            WalletCommands::Balance { address } => {
-                println!("⚡ Fetching Balance for {}", address);
-
-                let rpc_url = "http://127.0.0.1:8080";
-                let client = reqwest::blocking::Client::new();
-
-                let payload = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "thunder_getBalance",
-                    "params": { "address": address },
-                    "id": 1
-                });
-
-                match client.post(rpc_url).json(&payload).send() {
-                    Ok(res) => {
-                        let json: serde_json::Value = res.json().unwrap_or_default();
-                        if let Some(result) = json.get("result") {
-                            let bal = result
-                                .get("balance")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("0");
-                            match bal.parse::<u64>() {
-                                Ok(nano) => println!("  ✅ Balance: {} THDR", format_thdr(nano)),
-                                Err(_) => {
-                                    println!("  ❌ Unexpected balance from the node: {}", bal)
-                                }
-                            }
-                        } else {
-                            println!("  ❌ RPC Error: {:?}", json.get("error"));
-                        }
-                    }
-                    Err(e) => println!("  ❌ Failed to connect to node: {}", e),
-                }
-            }
-        },
-
-        // ── Transaction Commands ───────────────────────────────────────
-        Commands::Tx { action } => match action {
-            TxCommands::Send {
-                to,
-                amount,
-                gas_limit,
-            } => {
-                println!("⚡ Initiating Transaction to {}", to);
-                println!("  To authenticate, please provide your Wallet Secret Key.");
-
-                let key_pair = match prompt_for_keypair() {
-                    Some(kp) => kp,
-                    None => return,
-                };
-                let to_addr = match thunder_core::crypto::address_from_hex(&to) {
-                    Ok(addr) => addr,
-                    Err(_) => {
-                        println!("  ❌ Invalid Recipient Address.");
-                        return;
-                    }
-                };
-
-                println!(
-                    "  ↳ Signing transaction as 0x{}...",
-                    hex::encode(key_pair.address())
-                );
-                // Use the next sequential nonce from the node (replay protection).
-                let next_nonce = match fetch_next_nonce(
-                    &reqwest::blocking::Client::new(),
-                    "http://127.0.0.1:8080",
-                    &key_pair.address(),
-                ) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        println!("  ❌ {}", e);
-                        return;
-                    }
-                };
-                let mut tx = thunder_core::transaction::Transaction::new_transfer(
-                    100,
-                    next_nonce,
-                    key_pair.address(),
-                    to_addr,
-                    amount,
-                    gas_limit,
-                    1,
-                );
-                tx.sign(&key_pair);
-                let serialized_tx =
-                    bincode::serialize(&tx).expect("Failed to serialize transaction");
-                let hex_data = hex::encode(serialized_tx);
-
-                let rpc_url = "http://127.0.0.1:8080";
-                let client = reqwest::blocking::Client::new();
-
-                let payload = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "thunder_sendTransaction",
-                    "params": {
-                        "data": hex_data
-                    },
-                    "id": 1
-                });
-
-                match client.post(rpc_url).json(&payload).send() {
-                    Ok(res) => {
-                        let json: serde_json::Value = res.json().unwrap_or_default();
-                        if let Some(result) = json.get("result") {
-                            println!("  ✅ Transaction Submitted Successfully!");
-                            println!(
-                                "  tx_hash : {}",
-                                result.get("tx_hash").and_then(|v| v.as_str()).unwrap_or("")
-                            );
-                            println!("  amount  : {} THDR", format_thdr(amount));
-                            println!("  gas     : {}", gas_limit);
-                        } else {
-                            println!("  ❌ RPC Error: {:?}", json.get("error"));
-                        }
-                    }
-                    Err(e) => println!("  ❌ Failed to connect to node: {}", e),
-                }
-            }
-            TxCommands::Stake {
-                amount,
-                duration,
-                gas_limit,
-            } => {
-                println!("⚡ Initiating Stake Transaction");
-                println!("  To authenticate, please provide your Wallet Secret Key.");
-
-                let key_pair = match prompt_for_keypair() {
-                    Some(kp) => kp,
-                    None => return,
-                };
-
-                println!(
-                    "  ↳ Signing stake transaction as 0x{}...",
-                    hex::encode(key_pair.address())
-                );
-
-                let next_nonce = match fetch_next_nonce(
-                    &reqwest::blocking::Client::new(),
-                    "http://127.0.0.1:8080",
-                    &key_pair.address(),
-                ) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        println!("  ❌ {}", e);
-                        return;
-                    }
-                };
-
-                let rpc_url = "http://127.0.0.1:8080";
-                let client = reqwest::blocking::Client::new();
-
-                // Fetch dynamic StakingPool address
-                let sys_payload = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "thunder_getSystemInfo",
-                    "params": {},
-                    "id": 1
-                });
-                let staking_pool_addr = match client.post(rpc_url).json(&sys_payload).send() {
-                    Ok(res) => {
-                        let json: serde_json::Value = res.json().unwrap_or_default();
-                        if let Some(contracts) =
-                            json.get("result").and_then(|r| r.get("system_contracts"))
-                        {
-                            if let Some(addr_str) =
-                                contracts.get("StakingPool").and_then(|a| a.as_str())
-                            {
-                                thunder_core::crypto::address_from_hex(addr_str)
-                                    .expect("Invalid StakingPool address")
-                            } else {
-                                println!("  ❌ StakingPool contract not found in system info");
-                                return;
-                            }
-                        } else {
-                            println!("  ❌ Could not parse system info from RPC");
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        println!("  ❌ Failed to fetch system info: {}", e);
-                        return;
-                    }
-                };
-
-                let mut tx = thunder_core::transaction::Transaction::new_stake(
-                    100,
-                    next_nonce,
-                    key_pair.address(),
-                    staking_pool_addr,
-                    amount,
-                    duration,
-                    gas_limit,
-                    1,
-                );
-                tx.sign(&key_pair);
-                let serialized_tx =
-                    bincode::serialize(&tx).expect("Failed to serialize transaction");
-                let hex_data = hex::encode(serialized_tx);
-
-                let rpc_url = "http://127.0.0.1:8080";
-                let client = reqwest::blocking::Client::new();
-
-                let payload = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "thunder_sendTransaction",
-                    "params": {
-                        "data": hex_data
-                    },
-                    "id": 1
-                });
-
-                match client.post(rpc_url).json(&payload).send() {
-                    Ok(res) => {
-                        let json: serde_json::Value = res.json().unwrap_or_default();
-                        if let Some(result) = json.get("result") {
-                            println!("  ✅ Stake Transaction Submitted Successfully!");
-                            println!(
-                                "  tx_hash : {}",
-                                result.get("tx_hash").and_then(|v| v.as_str()).unwrap_or("")
-                            );
-                            println!("  amount  : {} THDR", format_thdr(amount));
-                            println!("  gas     : {}", gas_limit);
-                        } else {
-                            println!("  ❌ RPC Error: {:?}", json.get("error"));
-                        }
-                    }
-                    Err(e) => println!("  ❌ Failed to connect to node: {}", e),
-                }
-            }
-            TxCommands::Unstake { gas_limit } => {
-                println!("\n  ⚡ Initiating Unstake Transaction...");
-                println!("  To authenticate, please provide your Wallet Secret Key.");
-
-                let key_pair = match prompt_for_keypair() {
-                    Some(kp) => kp,
-                    None => return,
-                };
-
-                let next_nonce = match fetch_next_nonce(
-                    &reqwest::blocking::Client::new(),
-                    "http://127.0.0.1:8080",
-                    &key_pair.address(),
-                ) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        println!("  ❌ {}", e);
-                        return;
-                    }
-                };
-
-                let rpc_url = "http://127.0.0.1:8080";
-                let client = reqwest::blocking::Client::new();
-
-                // Fetch dynamic StakingPool address
-                let sys_payload = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "thunder_getSystemInfo",
-                    "params": {},
-                    "id": 1
-                });
-                let staking_pool_addr = match client.post(rpc_url).json(&sys_payload).send() {
-                    Ok(res) => {
-                        let json: serde_json::Value = res.json().unwrap_or_default();
-                        if let Some(contracts) =
-                            json.get("result").and_then(|r| r.get("system_contracts"))
-                        {
-                            if let Some(addr_str) =
-                                contracts.get("StakingPool").and_then(|a| a.as_str())
-                            {
-                                thunder_core::crypto::address_from_hex(addr_str)
-                                    .expect("Invalid StakingPool address")
-                            } else {
-                                println!("  ❌ StakingPool contract not found in system info");
-                                return;
-                            }
-                        } else {
-                            println!("  ❌ Could not parse system info from RPC");
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        println!("  ❌ Failed to fetch system info: {}", e);
-                        return;
-                    }
-                };
-
-                let mut tx = thunder_core::transaction::Transaction::new_unstake(
-                    100,
-                    next_nonce,
-                    key_pair.address(),
-                    staking_pool_addr,
-                    gas_limit,
-                    1,
-                );
-                tx.sign(&key_pair);
-                let serialized_tx =
-                    bincode::serialize(&tx).expect("Failed to serialize transaction");
-                let hex_data = hex::encode(serialized_tx);
-
-                let rpc_url = "http://127.0.0.1:8080";
-                let client = reqwest::blocking::Client::new();
-
-                let payload = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "thunder_sendTransaction",
-                    "params": {
-                        "data": hex_data
-                    },
-                    "id": 1
-                });
-
-                match client.post(rpc_url).json(&payload).send() {
-                    Ok(res) => {
-                        let json: serde_json::Value = res.json().unwrap_or_default();
-                        if let Some(result) = json.get("result") {
-                            println!("  ✅ Unstake Transaction Submitted Successfully!");
-                            println!(
-                                "  tx_hash : {}",
-                                result.get("tx_hash").and_then(|v| v.as_str()).unwrap_or("")
-                            );
-                            println!("  gas     : {}", gas_limit);
-                        } else {
-                            println!("  ❌ RPC Error: {:?}", json.get("error"));
-                        }
-                    }
-                    Err(e) => println!("  ❌ Failed to connect to node: {}", e),
-                }
-            }
-            TxCommands::Deploy { file, gas_limit } => {
-                println!("  To authenticate, please provide your Wallet Secret Key.");
-                let key_pair = match prompt_for_keypair() {
-                    Some(kp) => kp,
-                    None => return,
-                };
-
-                let source = std::fs::read_to_string(&file).expect("Could not read file");
-                let compiled = compile_source(&source).expect("Compilation failed");
-                let bytecode = bincode::serialize(&compiled).expect("Failed to serialize contract");
-
-                let next_nonce = match fetch_next_nonce(
-                    &reqwest::blocking::Client::new(),
-                    "http://127.0.0.1:8080",
-                    &key_pair.address(),
-                ) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        println!("  ❌ {}", e);
-                        return;
-                    }
-                };
-                let mut tx = thunder_core::transaction::Transaction::new_deploy(
-                    100,
-                    next_nonce,
-                    key_pair.address(),
-                    bytecode,
-                    0,
-                    1,
-                );
-                tx.gas_limit = gas_limit.unwrap_or_else(|| tx.intrinsic_gas() + 2_000_000);
-                tx.sign(&key_pair);
-
-                let hex_data = hex::encode(bincode::serialize(&tx).unwrap());
-                let payload = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "thunder_sendTransaction",
-                    "params": { "data": hex_data },
-                    "id": 1
-                });
-                let client = reqwest::blocking::Client::new();
-                match client.post("http://127.0.0.1:8080").json(&payload).send() {
-                    Ok(res) => {
-                        let json: serde_json::Value = res.json().unwrap_or_default();
-                        if let Some(result) = json.get("result") {
-                            println!("  ✅ Contract Deploy Submitted Successfully!");
-                            println!(
-                                "  tx_hash : {}",
-                                result.get("tx_hash").and_then(|v| v.as_str()).unwrap_or("")
-                            );
-                        } else {
-                            println!("  ❌ RPC Error: {:?}", json.get("error"));
-                        }
-                    }
-                    Err(e) => println!("  ❌ Connection failed: {}", e),
-                }
-            }
-            TxCommands::Call {
-                to,
-                function,
-                amount,
-                gas_limit,
-            } => {
-                println!("\n  ⚡ Initiating Contract Call Transaction...");
-                println!("  To authenticate, please provide your Wallet Secret Key.");
-                let key_pair = match prompt_for_keypair() {
-                    Some(kp) => kp,
-                    None => return,
-                };
-
-                let to_addr =
-                    thunder_core::crypto::address_from_hex(&to).expect("Invalid to address");
-                let next_nonce = match fetch_next_nonce(
-                    &reqwest::blocking::Client::new(),
-                    "http://127.0.0.1:8080",
-                    &key_pair.address(),
-                ) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        println!("  ❌ {}", e);
-                        return;
-                    }
-                };
-                let mut tx = thunder_core::transaction::Transaction::new_call(
-                    100,
-                    next_nonce,
-                    key_pair.address(),
-                    to_addr,
-                    amount,
-                    function.into_bytes(),
-                    gas_limit,
-                    1,
-                );
-                tx.sign(&key_pair);
-
-                let hex_data = hex::encode(bincode::serialize(&tx).unwrap());
-                let payload = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "thunder_sendTransaction",
-                    "params": { "data": hex_data },
-                    "id": 1
-                });
-                let client = reqwest::blocking::Client::new();
-                match client.post("http://127.0.0.1:8080").json(&payload).send() {
-                    Ok(res) => {
-                        let json: serde_json::Value = res.json().unwrap_or_default();
-                        if let Some(result) = json.get("result") {
-                            println!("  ✅ Contract Call Submitted Successfully!");
-                            println!(
-                                "  tx_hash : {}",
-                                result.get("tx_hash").and_then(|v| v.as_str()).unwrap_or("")
-                            );
-                        } else {
-                            println!("  ❌ RPC Error: {:?}", json.get("error"));
-                        }
-                    }
-                    Err(e) => println!("  ❌ Connection failed: {}", e),
-                }
-            }
-        },
+        // ── Wallet and Transaction Commands ────────────────────────────
+        Commands::Wallet { rpc, action } => exit_on_error(run_wallet(&rpc, action)),
+        Commands::Tx { rpc, action } => exit_on_error(run_tx(&rpc, action)),
 
         // ── Contract Commands ──────────────────────────────────────────
-        Commands::Contract { action } => match action {
+        Commands::Contract { rpc, action } => match action {
             ContractCommands::Compile { file } => {
                 println!("⚡ Compiling {}", file);
                 println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
@@ -1504,27 +996,8 @@ fn main() {
                     }
                 }
             }
-            ContractCommands::Deploy { file } => {
-                println!("⚡ Deploying contract from {}", file);
-
-                match std::fs::read_to_string(&file) {
-                    Ok(source) => match compile_source(&source) {
-                        Ok(compiled) => {
-                            println!(
-                                "  ✅ Compiled {} ({} instructions)",
-                                compiled.name,
-                                compiled.instructions.len()
-                            );
-                            println!("  Contract would be deployed to the network.");
-                        }
-                        Err(e) => {
-                            println!("  ❌ Compilation failed: {}", e);
-                        }
-                    },
-                    Err(e) => {
-                        println!("  ❌ Could not read file: {}", e);
-                    }
-                }
+            ContractCommands::Deploy { file, gas_limit } => {
+                exit_on_error(run_tx(&rpc, TxCommands::Deploy { file, gas_limit }))
             }
             ContractCommands::Verify {
                 address,
@@ -1656,6 +1129,252 @@ fn main() {
     }
 }
 
+fn exit_on_error(result: Result<(), String>) {
+    if let Err(e) = result {
+        eprintln!("  ❌ {}", e);
+        std::process::exit(1);
+    }
+}
+
+fn run_wallet(args: &RpcArgs, action: WalletCommands) -> Result<(), String> {
+    match action {
+        WalletCommands::GenerateSeed => {
+            let mnemonic = thunder_core::crypto::generate_mnemonic();
+            println!("{{ \"mnemonic\": \"{}\" }}", mnemonic);
+        }
+        WalletCommands::DeriveAddress { seed, index } => {
+            let kp = thunder_core::crypto::derive_keypair_from_seed(&seed, index)
+                .map_err(|e| format!("Error deriving address: {}", e))?;
+            let serializable = SerializableKeyPair::from(&kp);
+            let json = serde_json::json!({
+                "address": serializable.address,
+                "public_key": serializable.public_key,
+                "private_key": serializable.secret_key
+            });
+            println!("{}", json);
+        }
+        WalletCommands::Create => {
+            let kp = KeyPair::generate();
+            let serializable = SerializableKeyPair::from(&kp);
+            println!("⚡ New Thunder Wallet Created");
+            println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+            println!("  Address    : {}", serializable.address);
+            println!("  Public Key : {}", serializable.public_key);
+            println!("  Secret Key : {}", serializable.secret_key);
+            println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+            println!("  ⚠ SAVE YOUR SECRET KEY! It cannot be recovered.");
+        }
+        WalletCommands::Balance { address } => {
+            let balance = Rpc::new(&args.rpc_url).balance(&address)?;
+            println!("  ✅ Balance of {}: {} THDR", address, format_thdr(balance));
+        }
+        WalletCommands::Login => login(args)?,
+    }
+    Ok(())
+}
+
+/// The interactive wallet console.
+fn login(args: &RpcArgs) -> Result<(), String> {
+    println!("⚡ Thunder Interactive Wallet ⚡");
+    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    let key_pair = prompt_for_keypair()?;
+    let me = address_to_hex(&key_pair.address());
+    let signer = Signer::connect(args)?;
+    let min_stake = signer
+        .rpc
+        .system_info()?
+        .get("params")
+        .and_then(|p| p.get("min_stake"))
+        .and_then(|m| m.as_str())
+        .and_then(|m| m.parse().ok())
+        .unwrap_or(DEFAULT_MIN_STAKE);
+    println!("  ✅ Logged in as {} on chain {}\n", me, signer.chain_id);
+
+    loop {
+        println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+        println!("  [1] Check Balance");
+        println!("  [2] Request Testnet THDR (Faucet)");
+        println!("  [3] Send THDR");
+        println!(
+            "  [4] Stake {} THDR (become a validator)",
+            format_thdr(min_stake)
+        );
+        println!("  [5] Exit");
+        let outcome = match read_line("  > Choose an option (1-5): ").as_str() {
+            "1" => signer
+                .rpc
+                .balance(&me)
+                .map(|b| format!("💰 Balance: {} THDR", format_thdr(b))),
+            "2" => parse_thdr(&read_line("  ↳ Amount of testnet THDR to request: ")).and_then(|amount| {
+                signer
+                    .rpc
+                    .call(
+                        "thunder_requestFaucet",
+                        serde_json::json!({ "address": me, "amount": amount.to_string() }),
+                    )
+                    .map(|r| format!("✅ Faucet paid. Tx hash: {}", r["tx_hash"].as_str().unwrap_or("")))
+            }),
+            "3" => (|| {
+                let to = parse_address(&read_line("  ↳ Recipient address (0x...): "))?;
+                let amount = parse_thdr(&read_line("  ↳ Amount (THDR): "))?;
+                let hash = send_transfer(&signer, &key_pair, to, amount, None)?;
+                Ok(format!("✅ Transaction submitted. Hash: {}", hash))
+            })(),
+            "4" => send_stake(&signer, &key_pair, min_stake, 0, 200_000).map(|hash| {
+                format!(
+                    "✅ Stake submitted: {}\n  Your key joins the validator committee in the next epoch.\n  \
+                     Run a node of this network with this key from now on:\n    \
+                     thunder-cli node start --secret-file <key file> --genesis <genesis.json> --bootnode <host:port>",
+                    hash
+                )
+            }),
+            "5" => {
+                println!("  👋 Exiting Wallet Console.");
+                return Ok(());
+            }
+            _ => Err("Invalid option, please try again.".to_string()),
+        };
+        match outcome {
+            Ok(text) => println!("  {}", text),
+            Err(e) => println!("  ❌ {}", e),
+        }
+    }
+}
+
+fn send_transfer(
+    signer: &Signer,
+    key_pair: &KeyPair,
+    to: thunder_core::crypto::Address,
+    amount: u64,
+    gas_limit: Option<u64>,
+) -> Result<String, String> {
+    let nonce = signer.nonce(&key_pair.address())?;
+    let mut tx = thunder_core::transaction::Transaction::new_transfer(
+        signer.chain_id,
+        nonce,
+        key_pair.address(),
+        to,
+        amount,
+        0,
+        signer.gas_price,
+    );
+    tx.gas_limit = gas_limit.unwrap_or_else(|| tx.intrinsic_gas());
+    signer.send(tx, key_pair)
+}
+
+fn send_stake(
+    signer: &Signer,
+    key_pair: &KeyPair,
+    amount: u64,
+    duration: u32,
+    gas_limit: u64,
+) -> Result<String, String> {
+    let pool = signer.rpc.system_contract("StakingPool")?;
+    let nonce = signer.nonce(&key_pair.address())?;
+    let tx = thunder_core::transaction::Transaction::new_stake(
+        signer.chain_id,
+        nonce,
+        key_pair.address(),
+        pool,
+        amount,
+        duration,
+        gas_limit,
+        signer.gas_price,
+    );
+    signer.send(tx, key_pair)
+}
+
+fn run_tx(args: &RpcArgs, action: TxCommands) -> Result<(), String> {
+    // Check everything that needs no key or node first.
+    let bytecode = match &action {
+        TxCommands::Deploy { file, .. } => {
+            let source = std::fs::read_to_string(file)
+                .map_err(|e| format!("Cannot read {}: {}", file, e))?;
+            let compiled =
+                compile_source(&source).map_err(|e| format!("Compilation failed: {}", e))?;
+            Some(bincode::serialize(&compiled).map_err(|e| e.to_string())?)
+        }
+        _ => None,
+    };
+    let to = match &action {
+        TxCommands::Send { to, .. } | TxCommands::Call { to, .. } => Some(parse_address(to)?),
+        _ => None,
+    };
+    let signer = Signer::connect(args)?;
+    let key_pair = prompt_for_keypair()?;
+    let from = key_pair.address();
+    println!(
+        "  ↳ Signing as {} for chain {} at {} nano-THDR/gas",
+        address_to_hex(&from),
+        signer.chain_id,
+        signer.gas_price
+    );
+    let (what, hash) = match action {
+        TxCommands::Send {
+            amount, gas_limit, ..
+        } => (
+            format!("Transfer of {} THDR", format_thdr(amount)),
+            send_transfer(&signer, &key_pair, to.expect("checked"), amount, gas_limit)?,
+        ),
+        TxCommands::Stake {
+            amount,
+            duration,
+            gas_limit,
+        } => (
+            format!("Stake of {} THDR", format_thdr(amount)),
+            send_stake(&signer, &key_pair, amount, duration, gas_limit)?,
+        ),
+        TxCommands::Unstake { gas_limit } => {
+            let pool = signer.rpc.system_contract("StakingPool")?;
+            let tx = thunder_core::transaction::Transaction::new_unstake(
+                signer.chain_id,
+                signer.nonce(&from)?,
+                from,
+                pool,
+                gas_limit,
+                signer.gas_price,
+            );
+            ("Unstake".to_string(), signer.send(tx, &key_pair)?)
+        }
+        TxCommands::Deploy { gas_limit, .. } => {
+            let mut tx = thunder_core::transaction::Transaction::new_deploy(
+                signer.chain_id,
+                signer.nonce(&from)?,
+                from,
+                bytecode.expect("compiled above"),
+                0,
+                signer.gas_price,
+            );
+            tx.gas_limit = gas_limit.unwrap_or_else(|| tx.intrinsic_gas() + 2_000_000);
+            ("Contract deploy".to_string(), signer.send(tx, &key_pair)?)
+        }
+        TxCommands::Call {
+            function,
+            amount,
+            gas_limit,
+            ..
+        } => {
+            let tx = thunder_core::transaction::Transaction::new_call(
+                signer.chain_id,
+                signer.nonce(&from)?,
+                from,
+                to.expect("checked"),
+                amount,
+                function.clone().into_bytes(),
+                gas_limit,
+                signer.gas_price,
+            );
+            (
+                format!("Call of {}()", function),
+                signer.send(tx, &key_pair)?,
+            )
+        }
+    };
+    println!("  ✅ {} submitted.", what);
+    println!("  tx_hash : {}", hash);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1688,5 +1407,36 @@ mod tests {
         assert_eq!(format_thdr(1), "0.000000001");
         assert_eq!(format_thdr(1_000_000_000_000_000_000), "1000000000");
         assert_eq!(format_thdr(0), "0");
+    }
+
+    #[test]
+    fn test_genesis_flag_defaults_are_the_library_defaults() {
+        use clap::CommandFactory;
+        let cli = Cli::command();
+        let genesis = cli
+            .find_subcommand("node")
+            .and_then(|n| n.find_subcommand("genesis"))
+            .unwrap();
+        let default = |name: &str| {
+            let arg = genesis
+                .get_arguments()
+                .find(|a| a.get_id() == name)
+                .unwrap();
+            arg.get_default_values()[0].to_str().unwrap().to_string()
+        };
+        assert_eq!(parse_thdr(&default("min_stake")), Ok(DEFAULT_MIN_STAKE));
+        assert_eq!(
+            parse_thdr(&default("block_subsidy")),
+            Ok(thunder_network::genesis::DEFAULT_BLOCK_SUBSIDY)
+        );
+    }
+
+    #[test]
+    fn test_genesis_accounts_are_parsed_exactly() {
+        let address = address_to_hex(&KeyPair::generate().address());
+        let account = parse_account(&format!("{address}=2.5")).unwrap();
+        assert_eq!((account.address, account.balance), (address, 2_500_000_000));
+        assert!(parse_account("0x12=1").is_err());
+        assert!(parse_account("no-equals").is_err());
     }
 }

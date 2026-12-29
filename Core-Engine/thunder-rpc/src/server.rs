@@ -112,8 +112,7 @@ fn tx_json(
 
 /// Shared state context injected into the RPC Server.
 pub struct RpcContext {
-    pub chain_id: u64,
-    pub genesis_addr: String,
+    /// The node; also the only source of the chain id and network id.
     pub node: std::sync::Arc<std::sync::RwLock<thunder_network::node::Node>>,
     pub faucet: std::sync::Mutex<FaucetLimiter>,
     /// Whether `thunder_requestFaucet` may pay out of this node's balance.
@@ -268,14 +267,8 @@ impl FaucetLimiter {
 }
 
 impl RpcContext {
-    pub fn new(
-        chain_id: u64,
-        genesis_addr: String,
-        node: std::sync::Arc<std::sync::RwLock<thunder_network::node::Node>>,
-    ) -> Self {
+    pub fn new(node: std::sync::Arc<std::sync::RwLock<thunder_network::node::Node>>) -> Self {
         Self {
-            chain_id,
-            genesis_addr,
             node,
             faucet: std::sync::Mutex::new(FaucetLimiter::default()),
             faucet_enabled: false,
@@ -304,7 +297,7 @@ impl RpcHandler {
         match request.method.as_str() {
             "thunder_chainId" => JsonRpcResponse::success(
                 request.id,
-                serde_json::json!({ "chain_id": context.chain_id }),
+                serde_json::json!({ "chain_id": context.node.read().unwrap().chain_id }),
             ),
 
             "thunder_getSystemInfo" => {
@@ -320,9 +313,18 @@ impl RpcHandler {
                     );
                 }
 
+                let p = node.params;
                 JsonRpcResponse::success(
                     request.id,
                     serde_json::json!({
+                        "chain_id": node.chain_id,
+                        "network_id": format!("0x{}", hex::encode(node.network_id())),
+                        "params": {
+                            "min_stake": p.min_stake.to_string(),
+                            "epoch_rounds": p.epoch_rounds,
+                            "block_subsidy": p.block_subsidy.to_string(),
+                            "slash_percent": p.slash_percent,
+                        },
                         "system_contracts": contracts_json,
                     }),
                 )
@@ -333,6 +335,8 @@ impl RpcHandler {
                 JsonRpcResponse::success(
                     request.id,
                     serde_json::json!({
+                        "chain_id": node.chain_id,
+                        "network_id": format!("0x{}", hex::encode(node.network_id())),
                         "height": node.height(),
                         "epoch": node.consensus.epoch,
                         "round": node.consensus.last_decided_round(),
@@ -483,13 +487,11 @@ impl RpcHandler {
 
             "thunder_gasPrice" => {
                 let node = context.node.read().unwrap();
-                // Dynamic EIP-1559 logic: Base 1 Gwei + 5 Gwei penalty per pending mempool transaction (Congestion/Difficulty)
-                let congestion_penalty = (node.mempool.len() as u64) * 5;
-                let dynamic_gwei = 1 + congestion_penalty;
-                JsonRpcResponse::success(
-                    request.id,
-                    serde_json::json!({ "gas_price": dynamic_gwei }),
-                )
+                // A suggestion, in nano-THDR per gas: the minimum, plus 5 for
+                // every pending transaction so a busy mempool is outbid.
+                let suggested = thunder_core::state::MIN_GAS_PRICE
+                    .saturating_add((node.mempool.len() as u64).saturating_mul(5));
+                JsonRpcResponse::success(request.id, serde_json::json!({ "gas_price": suggested }))
             }
 
             "thunder_sendTransaction" => {
@@ -510,13 +512,14 @@ impl RpcHandler {
 
                 match parse_res {
                     Ok(tx) => {
-                        if tx.chain_id != context.chain_id {
+                        let chain_id = context.node.read().unwrap().chain_id;
+                        if tx.chain_id != chain_id {
                             return JsonRpcResponse::error(
                                 request.id,
                                 -32000,
                                 &format!(
                                     "Invalid Chain ID. Expected {}, got {}",
-                                    context.chain_id, tx.chain_id
+                                    chain_id, tx.chain_id
                                 ),
                             );
                         }
@@ -1054,12 +1057,10 @@ fn router(context: Arc<RwLock<RpcContext>>, cors: Option<CorsLayer>) -> Router {
 pub async fn start_server(
     host: std::net::IpAddr,
     port: u16,
-    chain_id: u64,
-    genesis_addr: String,
     shared_node: Arc<std::sync::RwLock<thunder_network::node::Node>>,
     options: RpcOptions,
 ) -> std::io::Result<()> {
-    let mut context = RpcContext::new(chain_id, genesis_addr, shared_node);
+    let mut context = RpcContext::new(shared_node);
     context.faucet_enabled = options.faucet;
     context.set_faucet_limits(options.faucet_limits);
     context.peer_count = options.peer_count.clone();
@@ -1122,7 +1123,7 @@ mod tests {
         let genesis = thunder_network::genesis::Genesis::single(&kp);
         let node = thunder_network::node::Node::open(kp, config, &genesis).unwrap();
         let node = std::sync::Arc::new(std::sync::RwLock::new(node));
-        let mut ctx = RpcContext::new(1, "0x0".to_string(), node);
+        let mut ctx = RpcContext::new(node);
         ctx.faucet_enabled = true;
         Arc::new(RwLock::new(ctx))
     }
@@ -1131,8 +1132,31 @@ mod tests {
     async fn test_chain_id() {
         let req = make_request("thunder_chainId", serde_json::json!({}));
         let res = RpcHandler::handle(&req, get_ctx().await).await;
-        assert!(res.result.is_some());
-        assert_eq!(res.result.unwrap()["chain_id"], 1);
+        assert_eq!(
+            res.result.unwrap()["chain_id"],
+            thunder_network::genesis::DEFAULT_CHAIN_ID
+        );
+    }
+
+    #[tokio::test]
+    async fn test_system_info_tells_the_network_and_its_rules() {
+        let ctx = get_ctx().await;
+        let (network_id, params) = {
+            let c = ctx.read().await;
+            let node = c.node.read().unwrap();
+            (format!("0x{}", hex::encode(node.network_id())), node.params)
+        };
+        let req = make_request("thunder_getSystemInfo", serde_json::json!({}));
+        let info = RpcHandler::handle(&req, ctx.clone()).await.result.unwrap();
+        assert_eq!(info["network_id"], network_id);
+        assert_eq!(info["chain_id"], thunder_network::genesis::DEFAULT_CHAIN_ID);
+        assert_eq!(info["params"]["min_stake"], params.min_stake.to_string());
+        assert_eq!(info["params"]["epoch_rounds"], params.epoch_rounds);
+        assert!(info["system_contracts"]["StakingPool"].is_string());
+
+        let req = make_request("thunder_nodeStatus", serde_json::json!({}));
+        let status = RpcHandler::handle(&req, ctx).await.result.unwrap();
+        assert_eq!(status["network_id"], network_id);
     }
 
     #[tokio::test]

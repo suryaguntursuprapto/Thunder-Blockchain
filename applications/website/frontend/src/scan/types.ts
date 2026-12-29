@@ -52,7 +52,19 @@ export interface BlockPage {
   transactions: Tx[]
 }
 
+/** The network's rules, from its genesis. Amounts are nano-THDR strings. */
+export interface ChainParams {
+  minStake: string
+  epochRounds: number
+  blockSubsidy: string
+  slashPercent: number
+}
+
 export interface Stats {
+  chainId: number
+  /** Hash of block 0, which identifies the network. */
+  networkId: string
+  params: ChainParams
   blockHeight: number
   epoch: number
   round: number

@@ -1,10 +1,11 @@
 import { Link } from 'react-router-dom'
-import { ShieldAlert, ShieldCheck, Zap } from 'lucide-react'
+import { Network as NetworkIcon, ShieldAlert, ShieldCheck, Zap } from 'lucide-react'
 import { API_BASE, formatTHDR, toNano } from '../../lib/api'
 import { count, errorText, NETWORK_BASE } from '../format'
 import { useApi } from '../hooks'
+import { useStats } from '../stats'
 import type { Validators as ValidatorList } from '../types'
-import { AddressLink, Avatar, Card, CopyButton, Empty, PageTitle, Problem, Skeleton } from '../ui'
+import { AddressLink, Avatar, Card, CopyButton, Empty, PageTitle, Problem, Row, Skeleton } from '../ui'
 
 // ── Validators ──────────────────────────────────────────────────────────
 
@@ -46,6 +47,8 @@ export function Validators() {
               })}
       </Card>
 
+      <NetworkRules />
+
       {(res.data?.slashed.length ?? 0) > 0 && (
         <Card title={`Slashed · ${res.data!.slashed.length}`} icon={<ShieldAlert size={16} />} className="ts-slashed">
           <p className="ts-note">Proven to have signed two conflicting events. Part of their stake was burned and they can never validate again.</p>
@@ -56,12 +59,37 @@ export function Validators() {
   )
 }
 
+/** Which network this is and what it takes to validate it, from its genesis. */
+function NetworkRules() {
+  const stats = useStats().data
+  if (!stats?.params) return null
+  const p = stats.params
+  return (
+    <Card title="This network" icon={<NetworkIcon size={16} />}>
+      <dl className="ts-rows">
+        <Row label="Network id" hint="Hash of block 0. Nodes start with --genesis-hash to be sure they have this network's genesis.">
+          <span className="ts-inline whole ts-mono">{stats.networkId}<CopyButton text={stats.networkId} label="Copy network id" /></span>
+        </Row>
+        <Row label="Chain id" hint="Every transaction is signed for it.">{stats.chainId}</Row>
+        <Row label="Minimum stake">{formatTHDR(p.minStake)} THDR</Row>
+        <Row label="Epoch">{count(p.epochRounds)} rounds · a new stake votes from the next epoch</Row>
+        <Row label="Block subsidy">{formatTHDR(p.blockSubsidy)} THDR · half to a validator picked by stake, half burned with half the fees</Row>
+        <Row label="Slashing">{p.slashPercent}% of the stake for signing conflicting events, and out for good</Row>
+      </dl>
+      <p className="ts-note ts-block">
+        To validate: run a node with this network's genesis file, then stake at least {formatTHDR(p.minStake)} THDR
+        with <code>thunder-cli tx stake</code>, signed by the key the node runs with.
+      </p>
+    </Card>
+  )
+}
+
 // ── Developers ──────────────────────────────────────────────────────────
 
 // Mirrors thunder_rpc::server; keep in step with the node.
 const RPC = [
   ['thunder_chainId', 'The chain id signed transactions must carry.'],
-  ['thunder_nodeStatus', 'Height, epoch, last decided round, mempool size, peers and committee size.'],
+  ['thunder_nodeStatus', 'Chain id, network id, height, epoch, last decided round, mempool size, peers and committee size.'],
   ['thunder_blockNumber', 'The height of the newest block.'],
   ['thunder_getBlock', 'A block with its transactions, their outcomes, gas used and size.'],
   ['thunder_getTransactionByHash', 'A transaction from the chain or the mempool, with its status and fee.'],
@@ -75,7 +103,7 @@ const RPC = [
   ['thunder_getMempool', 'Transactions waiting for the next block.'],
   ['thunder_getValidators', 'Stakers, who is in the current committee, and slashed validators.'],
   ['thunder_gasPrice', 'The gas price the node currently accepts.'],
-  ['thunder_getSystemInfo', 'Addresses of the system contracts, such as the staking pool.'],
+  ['thunder_getSystemInfo', 'Chain id, network id, the rules from the genesis (minimum stake, epoch length, block subsidy, slashing) and the system contract addresses.'],
   ['thunder_compileContract', 'Compile ThunderScript source to bytecode.'],
   ['thunder_verifyContract', 'Whether source compiles to the code deployed at an address.'],
   ['thunder_faucetInfo', 'What the node\'s faucet pays and how often, if it has one.'],
