@@ -7,6 +7,7 @@
 #[cfg(test)]
 mod fuzz_tests;
 pub mod genesis;
+pub mod mempool;
 pub mod node;
 pub mod p2p;
 pub mod pq_transport;

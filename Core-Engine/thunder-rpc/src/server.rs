@@ -738,7 +738,7 @@ impl RpcHandler {
                         tx_json(&tx, Some(&header), outcome.as_ref()),
                     );
                 }
-                match node.mempool.iter().find(|tx| tx.hash() == hash) {
+                match node.mempool.get(&hash) {
                     Some(tx) => JsonRpcResponse::success(request.id, tx_json(tx, None, None)),
                     None => JsonRpcResponse::error(request.id, -32602, "transaction not found"),
                 }

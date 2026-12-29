@@ -24,6 +24,7 @@ use thunder_core::state::{BlockContext, WorldState, MAX_TX_GAS, MIN_GAS_PRICE};
 use thunder_core::transaction::{Transaction, TransactionKind};
 
 use crate::genesis::{ChainParams, Genesis};
+use crate::mempool::Mempool;
 
 /// Maximum number of pending transactions held in the mempool.
 pub const MAX_MEMPOOL_TXS: usize = 10_000;
@@ -124,7 +125,7 @@ pub struct Node {
     recent: BTreeMap<u64, RecentBlock>,
     /// Transaction mempool (pending transactions). Each sender's transactions
     /// have consecutive nonces starting at the account's nonce.
-    pub mempool: Vec<Transaction>,
+    pub mempool: Mempool,
     /// Accepted since the last call to `take_new_transactions`.
     new_transactions: Vec<Transaction>,
     /// Consensus engine of the current epoch.
@@ -217,7 +218,7 @@ impl Node {
             genesis_hash: first.hash(),
             latest,
             recent,
-            mempool: Vec::new(),
+            mempool: Mempool::new(),
             new_transactions: Vec::new(),
             consensus,
             validator_set: meta.validator_set,
@@ -377,7 +378,7 @@ impl Node {
     /// Next nonce the given sender should use, counting its pending mempool txs.
     pub fn next_nonce(&self, address: &crypto::Address) -> u64 {
         let account_nonce = self.state.read().unwrap().get_account(address).nonce;
-        let pending = self.mempool.iter().filter(|t| t.from == *address).count() as u64;
+        let pending = self.mempool.pending_from(address) as u64;
         account_nonce.saturating_add(pending)
     }
 
@@ -435,7 +436,7 @@ impl Node {
         }
 
         let tx_hash = tx.hash();
-        if self.mempool.iter().any(|t| t.hash() == tx_hash) {
+        if self.mempool.contains(&tx_hash) {
             return Err("transaction already in mempool".to_string());
         }
 
@@ -464,7 +465,7 @@ impl Node {
 
         // --- Anti-Spam Mempool Rate Limiting ---
         let max_tx_per_sender = 5;
-        let sender_tx_count = self.mempool.iter().filter(|t| t.from == tx.from).count();
+        let sender_tx_count = self.mempool.pending_from(&tx.from);
         if sender_tx_count >= max_tx_per_sender {
             return Err(format!(
                 "Mempool rate limit exceeded for address {:?}: Max {} pending transactions allowed",
@@ -473,7 +474,7 @@ impl Node {
         }
 
         self.new_transactions.push(tx.clone());
-        self.mempool.push(tx);
+        self.mempool.push(tx_hash, tx);
         Ok(())
     }
 
@@ -536,8 +537,9 @@ impl Node {
         let (mut bytes, mut gas) = (0usize, 0u64);
         let payload: Vec<Transaction> = self
             .mempool
-            .iter()
-            .filter(|tx| !undecided.contains(&tx.hash()))
+            .entries()
+            .filter(|(hash, _)| !undecided.contains(*hash))
+            .map(|(_, tx)| tx)
             .take_while(|tx| {
                 bytes += bincode::serialized_size(tx).unwrap_or(u64::MAX) as usize;
                 gas = gas.saturating_add(tx.gas_limit);
