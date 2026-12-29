@@ -16,6 +16,7 @@ pub fn gas_cost(opcode: OpCode) -> u64 {
         // Arithmetic — cheap.
         OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Mod => 3,
         OpCode::Div => 5, // Division is slightly more expensive.
+        OpCode::AddMod | OpCode::MulMod => 8,
 
         // Comparison — cheap.
         OpCode::Eq | OpCode::Neq | OpCode::Lt | OpCode::Gt | OpCode::Lte | OpCode::Gte => 3,

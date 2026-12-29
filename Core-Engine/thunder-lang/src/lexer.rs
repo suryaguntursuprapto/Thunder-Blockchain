@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+use thunder_vm::Word;
+
 // ── Token Types ────────────────────────────────────────────────────────────
 
 /// A token produced by the lexer.
@@ -38,13 +40,14 @@ pub enum TokenKind {
 
     // ── Types ──────────────────────────────────────────────────────────
     U64,
+    U256,
     Bool,
     Address,
     StringType,
     Map,
 
     // ── Literals ───────────────────────────────────────────────────────
-    IntLiteral(u64),
+    IntLiteral(Word),
     StringLiteral(String),
 
     // ── Identifiers ────────────────────────────────────────────────────
@@ -125,9 +128,13 @@ impl Lexer {
         let mut tokens = Vec::new();
 
         loop {
-            self.skip_whitespace();
-            self.skip_comments();
-            self.skip_whitespace();
+            // Whitespace and comments, any number of them in a row.
+            loop {
+                self.skip_whitespace();
+                if !self.skip_comments() {
+                    break;
+                }
+            }
 
             if self.is_at_end() {
                 tokens.push(self.make_token(TokenKind::Eof, ""));
@@ -268,14 +275,35 @@ impl Lexer {
         let start_col = self.column;
         let mut num_str = String::new();
 
-        while !self.is_at_end() && self.peek().is_ascii_digit() {
+        // Decimal, or hex after `0x`; digits may be grouped with `_`.
+        let hex = self.peek() == '0' && matches!(self.peek_next(), 'x' | 'X');
+        if hex {
+            for _ in 0..2 {
+                num_str.push(self.peek());
+                self.advance();
+            }
+        }
+        while !self.is_at_end()
+            && (self.peek().is_ascii_hexdigit() && (hex || self.peek().is_ascii_digit())
+                || self.peek() == '_')
+        {
             num_str.push(self.peek());
             self.advance();
         }
 
-        let value: u64 = num_str
-            .parse()
-            .map_err(|_| self.error(&format!("invalid number literal: {}", num_str)))?;
+        let digits = num_str.replace('_', "");
+        let value = if hex {
+            Word::from_str_radix(&digits[2..], 16).ok()
+        } else {
+            Word::from_str_radix(&digits, 10).ok()
+        }
+        .filter(|_| digits.len() > if hex { 2 } else { 0 })
+        .ok_or_else(|| {
+            self.error(&format!(
+                "invalid number literal (at most 2^256 - 1): {}",
+                num_str
+            ))
+        })?;
 
         Ok(Token {
             kind: TokenKind::IntLiteral(value),
@@ -310,6 +338,7 @@ impl Lexer {
             "true" => TokenKind::True,
             "false" => TokenKind::False,
             "u64" => TokenKind::U64,
+            "u256" => TokenKind::U256,
             "bool" => TokenKind::Bool,
             "address" => TokenKind::Address,
             "string" => TokenKind::StringType,
@@ -395,13 +424,15 @@ impl Lexer {
         }
     }
 
-    fn skip_comments(&mut self) {
+    /// Skip one single-line comment; tells whether there was one.
+    fn skip_comments(&mut self) -> bool {
         if !self.is_at_end() && self.peek() == '/' && self.peek_next() == '/' {
-            // Single-line comment: skip until end of line.
             while !self.is_at_end() && self.peek() != '\n' {
                 self.advance();
             }
+            return true;
         }
+        false
     }
 
     fn single_char_token(&mut self, kind: TokenKind) -> Token {
@@ -446,6 +477,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_consecutive_comment_lines() {
+        let src = "// one\n// two\n\n  // three\nlet";
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::Let);
+    }
+
+    #[test]
     fn test_basic_tokens() {
         let src = "let x = 42;";
         let mut lexer = Lexer::new(src);
@@ -454,7 +492,7 @@ mod tests {
         assert_eq!(tokens[0].kind, TokenKind::Let);
         assert_eq!(tokens[1].kind, TokenKind::Identifier("x".to_string()));
         assert_eq!(tokens[2].kind, TokenKind::Assign);
-        assert_eq!(tokens[3].kind, TokenKind::IntLiteral(42));
+        assert_eq!(tokens[3].kind, TokenKind::IntLiteral(Word::from(42u64)));
         assert_eq!(tokens[4].kind, TokenKind::Semicolon);
         assert_eq!(tokens[5].kind, TokenKind::Eof);
     }

@@ -48,6 +48,12 @@ This project uses dual licensing and is being structured into the following modu
 
 ### ⚡ ThunderVM & ThunderScript
 - **Stack-based VM**: Extremely lightweight execution environment.
+- **256-bit words**: every value (stack, locals, storage, hashes, addresses) is an
+  unsigned 256-bit word. `+`, `-` and `*` fail the call on overflow instead of
+  wrapping; `addmod(a, b, n)` and `mulmod(a, b, n)` compute with the full 512-bit
+  intermediate. Contracts see full 32-byte addresses, and hashes keep all 256 bits.
+  ThunderScript takes literals up to 2²⁵⁶−1, in decimal or hex (`0xFF_FF`); `u256`
+  and `u64` both name the 256-bit word. Coin amounts on the chain stay 64-bit nano-THDR.
 - **Micro-Gas Metering**: Every single opcode executed consumes precise gas to prevent infinite loops and bounded computation.
 - **Custom Compiler**: The `thunder-lang` crate contains a full Lexer, Parser, AST Generator, and Compiler that translates ThunderScript directly to Bytecode.
 
@@ -185,7 +191,9 @@ thunder-cli node start --genesis genesis.json --genesis-hash <network-id> \
   included, is burned and its address can never be a validator again. The rest of its
   stake can still be unstaked.
 - Data directories and genesis files of older versions are refused. They are not
-  deleted; create a new genesis file and pass a new `--data-dir`.
+  deleted; create a new genesis file and pass a new `--data-dir`. Genesis files
+  name the VM their contracts are compiled for (`"vm": 2`, the 256-bit VM); files of
+  the 64-bit VM (v2.3.0 and earlier) are refused.
 
 ### Sending Transactions with the CLI
 `wallet`, `tx` and `contract` talk to the node at `--rpc-url` (or `THUNDER_RPC_URL`;
@@ -244,6 +252,8 @@ Nodes expose a JSON-RPC endpoint at `http://127.0.0.1:8080`. It only listens on
 localhost unless you pass `--rpc-host 0.0.0.0`; do that only behind a firewall or
 reverse proxy.
 
+- **Contract results:** `thunder_call` returns `return_value` as a decimal string
+  (a 256-bit word) and `return_hex` as its 32 bytes in hex.
 - **Browsers:** web pages cannot call the RPC unless you allow their origin with
   `--rpc-cors-origin https://your.site` (repeatable; `*` allows every site). The
   browser wallet extension is not affected.

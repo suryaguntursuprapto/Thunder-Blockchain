@@ -11,7 +11,11 @@ fuzzing = []
 
 [dependencies]
 sha3 = { workspace = true }
+ruint = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 ed25519-dalek = { workspace = true }
 fips204 = { workspace = true }
+
+[dev-dependencies]
+bincode = { workspace = true }

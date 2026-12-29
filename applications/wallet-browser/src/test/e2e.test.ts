@@ -52,8 +52,8 @@ describe.skipIf(!secret)('against a live node', () => {
       t => Boolean(t?.contract_address),
     )
     const counter = new Contract(tx!.contract_address!, provider, wallet)
-    await until(() => counter.read('getCount').catch(() => null), r => r?.return_value === 0)
+    await until(() => counter.read('getCount').catch(() => null), r => r?.return_value === '0')
     await counter.send(Buffer.from('increment').toString('hex'), 0n, 200_000n, 1n)
-    await until(() => counter.read('getCount'), r => r.return_value === 1)
+    await until(() => counter.read('getCount'), r => r.return_value === '1')
   }, 60_000)
 })

@@ -3,16 +3,22 @@
 // ---------------------------------------------------------------------------
 //  Executes Thunder bytecode with gas metering, local variables, persistent
 //  contract storage, and blockchain context access.
+//
+//  Every value is a 256-bit unsigned word. Arithmetic never wraps: a result
+//  that does not fit fails the call. Words are stored in memory and in
+//  contract storage as 32 big-endian bytes, so a hash or an address keeps its
+//  byte order when it is written out.
 // ---------------------------------------------------------------------------
 
 use std::collections::BTreeMap;
 
 use sha3::{Digest, Sha3_256};
 
-pub type Address = [u8; 32];
-
 use crate::gas::GasMeter;
 use crate::opcode::{Instruction, OpCode};
+use crate::Word;
+
+pub type Address = [u8; 32];
 
 /// Maximum operand stack depth.
 pub const MAX_STACK_DEPTH: usize = 1024;
@@ -28,35 +34,73 @@ pub const HASH_GAS_PER_WORD: u64 = 6;
 pub const COPY_GAS_PER_WORD: u64 = 3;
 /// Maximum topics per log entry.
 pub const MAX_LOG_TOPICS: usize = 16;
+/// Bytes in a word.
+pub const WORD_BYTES: usize = 32;
 
-/// The 64-bit account id the VM uses for a 32-byte address (`caller()`,
-/// `self_address()`, `transfer()` targets). The chain state keeps an id →
-/// address registry that rejects collisions, so an id always names exactly
-/// one account.
-pub fn address_id(address: &Address) -> u64 {
-    u64::from_le_bytes(address[..8].try_into().unwrap())
+/// The word contract code sees for an address (`caller()`, `self_address()`,
+/// `transfer()` targets): all 32 bytes, so every account has its own.
+pub fn address_word(address: &Address) -> Word {
+    Word::from_be_bytes(*address)
+}
+
+/// The address a word names.
+pub fn address_of(word: Word) -> Address {
+    word.to_be_bytes::<WORD_BYTES>()
+}
+
+/// A word as the 32 big-endian bytes stored in memory and storage.
+pub fn word_bytes(word: Word) -> [u8; WORD_BYTES] {
+    word.to_be_bytes::<WORD_BYTES>()
+}
+
+/// The contract-storage key of `key`.
+pub fn storage_key(key: Word) -> Vec<u8> {
+    word_bytes(key).to_vec()
+}
+
+/// A stored value as a word; nothing stored (or not a word) reads as 0.
+pub fn storage_value(bytes: Option<&[u8]>) -> Word {
+    bytes
+        .and_then(|b| <[u8; WORD_BYTES]>::try_from(b).ok())
+        .map_or(Word::ZERO, Word::from_be_bytes)
 }
 
 /// A coin transfer requested by contract code; applied by the state layer
-/// (which resolves `to_id` to a full address) only if execution succeeds.
+/// only if execution succeeds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmTransfer {
-    pub to_id: u64,
+    pub to: Address,
     pub amount: u64,
 }
 
 /// Storage key of entry `key` in the map stored at state slot `slot`.
 ///
 /// Hashing (slot, key) with a domain tag keeps maps from overlapping each
-/// other and the plain state slots (the old `slot * 1_000_000 + key` layout
-/// let e.g. key 1_000_000 of map 0 alias key 0 of map 1).
-pub fn map_storage_key(slot: u64, key: u64) -> u64 {
+/// other and the plain state slots.
+pub fn map_storage_key(slot: Word, key: Word) -> Word {
     let mut hasher = Sha3_256::new();
-    hasher.update(b"thunder-map-v1");
-    hasher.update(slot.to_le_bytes());
-    hasher.update(key.to_le_bytes());
-    let hash = hasher.finalize();
-    u64::from_le_bytes(hash[..8].try_into().unwrap())
+    hasher.update(b"thunder-map-v2");
+    hasher.update(word_bytes(slot));
+    hasher.update(word_bytes(key));
+    Word::from_be_bytes::<WORD_BYTES>(hasher.finalize().into())
+}
+
+fn flag(condition: bool) -> Word {
+    if condition {
+        Word::from(1u64)
+    } else {
+        Word::ZERO
+    }
+}
+
+fn sha3_word(bytes: &[u8]) -> Word {
+    Word::from_be_bytes::<WORD_BYTES>(Sha3_256::digest(bytes).into())
+}
+
+/// A word used as an index or length; one too large for the machine
+/// saturates, so it fails the bounds checks that follow.
+fn index(word: Word) -> usize {
+    usize::try_from(word).unwrap_or(usize::MAX)
 }
 
 // ── Execution Context ──────────────────────────────────────────────────────
@@ -94,8 +138,8 @@ struct CallFrame {
 /// An emitted event/log.
 #[derive(Debug, Clone)]
 pub struct LogEntry {
-    pub topics: Vec<u64>,
-    pub data: u64,
+    pub topics: Vec<Word>,
+    pub data: Word,
 }
 
 // ── VM ─────────────────────────────────────────────────────────────────────
@@ -107,16 +151,16 @@ pub struct ThunderVm {
     /// Instruction pointer.
     pc: usize,
     /// Operand stack.
-    stack: Vec<u64>,
+    stack: Vec<Word>,
     /// Local variables (flat array, partitioned by call frames).
-    locals: Vec<u64>,
+    locals: Vec<Word>,
     /// Call stack.
     call_stack: Vec<CallFrame>,
     /// Gas meter.
     gas: GasMeter,
     /// Blockchain context.
     ctx: ExecutionContext,
-    /// Persistent contract storage (key → value).
+    /// Persistent contract storage (32-byte key → 32-byte value).
     pub storage: BTreeMap<Vec<u8>, Vec<u8>>,
     /// Emitted logs.
     pub logs: Vec<LogEntry>,
@@ -129,11 +173,10 @@ pub struct ThunderVm {
     /// Revert reason (if any).
     pub revert_reason: Option<String>,
     /// Return value (top of stack upon Halt).
-    pub return_value: Option<u64>,
-    /// Balances of accounts (simplified — in production this is in WorldState).
-    /// Balances known to this execution, by account id (the contract's own
-    /// balance plus anything it transferred out during this run).
-    pub balances: BTreeMap<u64, u64>,
+    pub return_value: Option<Word>,
+    /// Balances known to this execution (the contract's own balance plus
+    /// anything it transferred out during this run).
+    pub balances: BTreeMap<Address, u64>,
     /// Transfers requested by the contract, in order.
     pub transfers: Vec<VmTransfer>,
 }
@@ -148,13 +191,13 @@ impl ThunderVm {
         storage: BTreeMap<Vec<u8>, Vec<u8>>,
     ) -> Self {
         let mut balances = BTreeMap::new();
-        balances.insert(address_id(&ctx.contract_address), 0);
+        balances.insert(ctx.contract_address, 0);
 
         Self {
             program,
             pc: 0,
             stack: Vec::with_capacity(1024),
-            locals: vec![0u64; 256],
+            locals: vec![Word::ZERO; 256],
             call_stack: Vec::new(),
             gas: GasMeter::new(gas_limit, base_fee),
             ctx,
@@ -170,13 +213,12 @@ impl ThunderVm {
         }
     }
 
-    /// Set the instruction pointer (for entering a specific function).
     /// Set the contract's spendable balance (call value already included).
     pub fn set_contract_balance(&mut self, balance: u64) {
-        self.balances
-            .insert(address_id(&self.ctx.contract_address), balance);
+        self.balances.insert(self.ctx.contract_address, balance);
     }
 
+    /// Set the instruction pointer (for entering a specific function).
     pub fn set_pc(&mut self, pc: usize) {
         self.pc = pc;
     }
@@ -241,51 +283,51 @@ impl ThunderVm {
             }
 
             // ── Arithmetic ─────────────────────────────────────────────
-            OpCode::Add => self.binary_op(|a, b| a.wrapping_add(b))?,
-            OpCode::Sub => self.binary_op(|a, b| a.wrapping_sub(b))?,
-            OpCode::Mul => self.binary_op(|a, b| a.wrapping_mul(b))?,
-            OpCode::Div => {
+            OpCode::Add => self.checked_op(Word::checked_add)?,
+            OpCode::Sub => self.checked_op(Word::checked_sub)?,
+            OpCode::Mul => self.checked_op(Word::checked_mul)?,
+            OpCode::Div => self.checked_op(Word::checked_div).map_err(division)?,
+            OpCode::Mod => self.checked_op(Word::checked_rem).map_err(division)?,
+            OpCode::AddMod | OpCode::MulMod => {
+                let n = self.pop()?;
                 let b = self.pop()?;
                 let a = self.pop()?;
-                if b == 0 {
+                if n.is_zero() {
                     return Err(VmError::DivisionByZero);
                 }
-                self.stack.push(a / b);
-            }
-            OpCode::Mod => {
-                let b = self.pop()?;
-                let a = self.pop()?;
-                if b == 0 {
-                    return Err(VmError::DivisionByZero);
-                }
-                self.stack.push(a % b);
+                self.stack.push(if opcode == OpCode::AddMod {
+                    a.add_mod(b, n)
+                } else {
+                    a.mul_mod(b, n)
+                });
             }
 
             // ── Comparison ─────────────────────────────────────────────
-            OpCode::Eq => self.binary_op(|a, b| if a == b { 1 } else { 0 })?,
-            OpCode::Neq => self.binary_op(|a, b| if a != b { 1 } else { 0 })?,
-            OpCode::Lt => self.binary_op(|a, b| if a < b { 1 } else { 0 })?,
-            OpCode::Gt => self.binary_op(|a, b| if a > b { 1 } else { 0 })?,
-            OpCode::Lte => self.binary_op(|a, b| if a <= b { 1 } else { 0 })?,
-            OpCode::Gte => self.binary_op(|a, b| if a >= b { 1 } else { 0 })?,
+            OpCode::Eq => self.binary_op(|a, b| flag(a == b))?,
+            OpCode::Neq => self.binary_op(|a, b| flag(a != b))?,
+            OpCode::Lt => self.binary_op(|a, b| flag(a < b))?,
+            OpCode::Gt => self.binary_op(|a, b| flag(a > b))?,
+            OpCode::Lte => self.binary_op(|a, b| flag(a <= b))?,
+            OpCode::Gte => self.binary_op(|a, b| flag(a >= b))?,
 
             // ── Logic ──────────────────────────────────────────────────
-            OpCode::And => self.binary_op(|a, b| if a != 0 && b != 0 { 1 } else { 0 })?,
-            OpCode::Or => self.binary_op(|a, b| if a != 0 || b != 0 { 1 } else { 0 })?,
+            OpCode::And => self.binary_op(|a, b| flag(!a.is_zero() && !b.is_zero()))?,
+            OpCode::Or => self.binary_op(|a, b| flag(!a.is_zero() || !b.is_zero()))?,
             OpCode::Not => {
                 let a = self.pop()?;
-                self.stack.push(if a == 0 { 1 } else { 0 });
+                self.stack.push(flag(a.is_zero()));
             }
 
             // ── Control Flow ───────────────────────────────────────────
+            // A target past the end of the program ends execution.
             OpCode::Jump => {
-                self.pc = operand as usize;
+                self.pc = index(operand);
                 return Ok(()); // Skip pc increment.
             }
             OpCode::JumpIf => {
                 let cond = self.pop()?;
-                if cond != 0 {
-                    self.pc = operand as usize;
+                if !cond.is_zero() {
+                    self.pc = index(operand);
                     return Ok(());
                 }
             }
@@ -302,21 +344,20 @@ impl ThunderVm {
                     locals_count: 16, // default local var slots per function
                 };
                 self.locals
-                    .resize(frame.locals_base + frame.locals_count, 0);
+                    .resize(frame.locals_base + frame.locals_count, Word::ZERO);
                 self.call_stack.push(frame);
-                self.pc = operand as usize;
+                self.pc = index(operand);
                 return Ok(());
             }
             OpCode::Return => {
                 if let Some(frame) = self.call_stack.pop() {
                     self.locals.truncate(frame.locals_base);
                     self.pc = frame.return_pc;
-                    return Ok(());
                 } else {
                     self.halted = true;
                     self.return_value = self.stack.last().copied();
-                    return Ok(());
                 }
+                return Ok(());
             }
             OpCode::Halt => {
                 self.halted = true;
@@ -331,112 +372,99 @@ impl ThunderVm {
 
             // ── Local Variables ────────────────────────────────────────
             OpCode::LoadLocal => {
-                let idx = operand as usize;
                 let base = self.call_stack.last().map(|f| f.locals_base).unwrap_or(0);
                 let val = base
-                    .checked_add(idx)
+                    .checked_add(index(operand))
                     .and_then(|slot| self.locals.get(slot))
                     .copied()
-                    .unwrap_or(0);
+                    .unwrap_or(Word::ZERO);
                 self.stack.push(val);
             }
             OpCode::StoreLocal => {
-                let idx = operand as usize;
                 let base = self.call_stack.last().map(|f| f.locals_base).unwrap_or(0);
                 let val = self.pop()?;
                 let slot = base
-                    .checked_add(idx)
+                    .checked_add(index(operand))
                     .filter(|s| *s < MAX_LOCALS)
                     .ok_or(VmError::LimitExceeded("local variables"))?;
                 if slot >= self.locals.len() {
-                    self.locals.resize(slot + 1, 0);
+                    self.locals.resize(slot + 1, Word::ZERO);
                 }
-                let idx = slot - base;
-                self.locals[base + idx] = val;
+                self.locals[slot] = val;
             }
 
             // ── Contract Storage ───────────────────────────────────────
             OpCode::SLoad => {
                 let key = self.pop()?;
-                let key_bytes = key.to_le_bytes().to_vec();
-                let val = self
-                    .storage
-                    .get(&key_bytes)
-                    .and_then(|v| {
-                        if v.len() >= 8 {
-                            Some(u64::from_le_bytes(v[..8].try_into().unwrap()))
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(0);
+                let val = storage_value(self.storage.get(&storage_key(key)).map(Vec::as_slice));
                 self.stack.push(val);
             }
             OpCode::SStore => {
                 let val = self.pop()?;
                 let key = self.pop()?;
-                let key_bytes = key.to_le_bytes().to_vec();
-                let val_bytes = val.to_le_bytes().to_vec();
-                self.storage.insert(key_bytes, val_bytes);
+                self.storage
+                    .insert(storage_key(key), word_bytes(val).to_vec());
             }
+
             // ── Linear Memory ──────────────────────────────────────────
             OpCode::MLoad => {
-                let ptr = self.pop()? as usize;
-                let bytes = self.read_mem(ptr, 8)?;
-                let val = u64::from_le_bytes(bytes.try_into().unwrap());
+                let ptr = index(self.pop()?);
+                let bytes = self.read_mem(ptr, WORD_BYTES)?;
+                let val = Word::from_be_bytes::<WORD_BYTES>(bytes.try_into().unwrap());
                 self.stack.push(val);
             }
             OpCode::MStore => {
                 let val = self.pop()?;
                 let ptr = usize::try_from(self.pop()?).map_err(|_| VmError::MemoryOutOfBounds)?;
                 let end = ptr
-                    .checked_add(8)
+                    .checked_add(WORD_BYTES)
                     .filter(|e| *e <= MAX_MEMORY_BYTES)
                     .ok_or(VmError::LimitExceeded("memory"))?;
                 if end > self.memory.len() {
                     self.memory.resize(end, 0);
                 }
-                self.memory[ptr..end].copy_from_slice(&val.to_le_bytes());
+                self.memory[ptr..end].copy_from_slice(&word_bytes(val));
             }
 
             // ── Blockchain Context ─────────────────────────────────────
             OpCode::Caller => {
-                // 64-bit account id (unique on-chain, see `address_id`).
-                self.stack.push(address_id(&self.ctx.caller));
+                self.stack.push(address_word(&self.ctx.caller));
             }
             OpCode::Balance => {
-                let id = self.pop()?;
-                let balance = self.balances.get(&id).copied().unwrap_or(0);
-                self.stack.push(balance);
+                let account = address_of(self.pop()?);
+                let balance = self.balances.get(&account).copied().unwrap_or(0);
+                self.stack.push(Word::from(balance));
             }
             OpCode::Transfer => {
                 let amount = self.pop()?;
-                let to_id = self.pop()?;
-                let self_id = address_id(&self.ctx.contract_address);
+                let to = address_of(self.pop()?);
+                let me = self.ctx.contract_address;
 
-                let contract_bal = self.balances.get(&self_id).copied().unwrap_or(0);
-                if contract_bal < amount {
-                    return Err(VmError::InsufficientBalance);
-                }
-                if to_id != self_id && amount > 0 {
-                    self.balances.insert(self_id, contract_bal - amount);
-                    let target = self.balances.entry(to_id).or_insert(0);
+                let contract_bal = self.balances.get(&me).copied().unwrap_or(0);
+                // Coin balances are 64-bit; a larger amount cannot be covered.
+                let amount = u64::try_from(amount)
+                    .ok()
+                    .filter(|a| *a <= contract_bal)
+                    .ok_or(VmError::InsufficientBalance)?;
+                if to != me && amount > 0 {
+                    self.balances.insert(me, contract_bal - amount);
+                    let target = self.balances.entry(to).or_insert(0);
                     *target = target.saturating_add(amount);
-                    self.transfers.push(VmTransfer { to_id, amount });
+                    self.transfers.push(VmTransfer { to, amount });
                 }
-                self.stack.push(1); // success
+                self.stack.push(flag(true));
             }
             OpCode::Timestamp => {
-                self.stack.push(self.ctx.timestamp);
+                self.stack.push(Word::from(self.ctx.timestamp));
             }
             OpCode::BlockHeight => {
-                self.stack.push(self.ctx.block_height);
+                self.stack.push(Word::from(self.ctx.block_height));
             }
             OpCode::SelfAddress => {
-                self.stack.push(address_id(&self.ctx.contract_address));
+                self.stack.push(address_word(&self.ctx.contract_address));
             }
             OpCode::CallValue => {
-                self.stack.push(self.ctx.value);
+                self.stack.push(Word::from(self.ctx.value));
             }
 
             // ── Data & Cryptography ────────────────────────────────────
@@ -446,38 +474,28 @@ impl ThunderVm {
                     return Err(VmError::LimitExceeded("memory"));
                 }
                 self.charge_words(data_len, COPY_GAS_PER_WORD)?;
-                let offset = self.memory.len() as u64;
-                let length = data_len as u64;
+                let offset = self.memory.len();
                 self.memory.extend_from_slice(&self.program[self.pc].data);
-                self.stack.push(length);
-                self.stack.push(offset);
+                self.stack.push(Word::from(data_len as u64));
+                self.stack.push(Word::from(offset as u64));
             }
             OpCode::Hash => {
                 let val = self.pop()?;
-                let mut hasher = Sha3_256::new();
-                hasher.update(val.to_le_bytes());
-                let hash = hasher.finalize();
-                let hash_val = u64::from_le_bytes(hash[..8].try_into().unwrap());
-                self.stack.push(hash_val);
+                self.stack.push(sha3_word(&word_bytes(val)));
             }
             OpCode::Keccak256 => {
-                // Uses SHA3-256 for post-quantum Grover-resistant hashing.
-                let len = self.pop()? as usize;
-                let ptr = self.pop()? as usize;
+                let len = index(self.pop()?);
+                let ptr = index(self.pop()?);
                 self.charge_words(len, HASH_GAS_PER_WORD)?;
-                let bytes = self.read_mem(ptr, len)?;
-                let mut hasher = Sha3_256::new();
-                hasher.update(bytes);
-                let hash = hasher.finalize();
-                let hash_val = u64::from_le_bytes(hash[..8].try_into().unwrap());
-                self.stack.push(hash_val);
+                let hash = sha3_word(self.read_mem(ptr, len)?);
+                self.stack.push(hash);
             }
             OpCode::VerifySig => {
-                let sig_ptr = self.pop()? as usize;
-                let pubkey_ptr = self.pop()? as usize;
-                let msg_len = self.pop()? as usize;
+                let sig_ptr = index(self.pop()?);
+                let pubkey_ptr = index(self.pop()?);
+                let msg_len = index(self.pop()?);
                 self.charge_words(msg_len, HASH_GAS_PER_WORD)?;
-                let msg_ptr = self.pop()? as usize;
+                let msg_ptr = index(self.pop()?);
 
                 use ed25519_dalek::{Signature as EdSig, VerifyingKey};
                 use fips204::ml_dsa_65;
@@ -506,12 +524,12 @@ impl ThunderVm {
                     .map(|pk| pk.verify(msg, &pq_sig_arr, b""))
                     .unwrap_or(false);
 
-                self.stack.push(if ed_ok && pq_ok { 1 } else { 0 });
+                self.stack.push(flag(ed_ok && pq_ok));
             }
 
             // ── Events ─────────────────────────────────────────────────
             OpCode::Log => {
-                let topic_count = self.pop()? as usize;
+                let topic_count = index(self.pop()?);
                 if topic_count > MAX_LOG_TOPICS {
                     return Err(VmError::LimitExceeded("log topics"));
                 }
@@ -523,16 +541,17 @@ impl ThunderVm {
                 self.logs.push(LogEntry { topics, data });
             }
 
-            // ── Assertions ─────────────────────────────────────────────
+            // ── Storage layout ─────────────────────────────────────────
             OpCode::MapKey => {
                 let key = self.pop()?;
                 let slot = self.pop()?;
                 self.stack.push(map_storage_key(slot, key));
             }
 
+            // ── Assertions ─────────────────────────────────────────────
             OpCode::Require => {
                 let condition = self.pop()?;
-                if condition == 0 {
+                if condition.is_zero() {
                     self.reverted = true;
                     self.revert_reason = Some("require failed".to_string());
                     return Ok(());
@@ -553,7 +572,7 @@ impl ThunderVm {
             .map_err(|e| VmError::OutOfGas(e.to_string()))
     }
 
-    fn pop(&mut self) -> Result<u64, VmError> {
+    fn pop(&mut self) -> Result<Word, VmError> {
         self.stack.pop().ok_or(VmError::StackUnderflow)
     }
 
@@ -567,12 +586,32 @@ impl ThunderVm {
 
     fn binary_op<F>(&mut self, f: F) -> Result<(), VmError>
     where
-        F: FnOnce(u64, u64) -> u64,
+        F: FnOnce(Word, Word) -> Word,
     {
         let b = self.pop()?;
         let a = self.pop()?;
         self.stack.push(f(a, b));
         Ok(())
+    }
+
+    /// `a op b`, failing with `Overflow` when the result does not fit (or,
+    /// for division, when `b` is 0: see `division`).
+    fn checked_op<F>(&mut self, f: F) -> Result<(), VmError>
+    where
+        F: FnOnce(Word, Word) -> Option<Word>,
+    {
+        let b = self.pop()?;
+        let a = self.pop()?;
+        self.stack.push(f(a, b).ok_or(VmError::Overflow)?);
+        Ok(())
+    }
+}
+
+/// Division and remainder only fail when dividing by zero.
+fn division(e: VmError) -> VmError {
+    match e {
+        VmError::Overflow => VmError::DivisionByZero,
+        other => other,
     }
 }
 
@@ -582,7 +621,7 @@ impl ThunderVm {
 #[derive(Debug, Clone)]
 pub struct VmResult {
     pub gas_used: u64,
-    pub return_value: Option<u64>,
+    pub return_value: Option<Word>,
     pub reverted: bool,
     pub revert_reason: Option<String>,
     pub logs: Vec<LogEntry>,
@@ -598,6 +637,9 @@ pub enum VmError {
 
     #[error("division by zero")]
     DivisionByZero,
+
+    #[error("arithmetic overflow: the result does not fit in 256 bits or is below zero")]
+    Overflow,
 
     #[error("out of gas: {0}")]
     OutOfGas(String),
@@ -660,6 +702,199 @@ mod tests {
 
     fn run(program: Vec<Instruction>) -> Result<VmResult, VmError> {
         ThunderVm::new(program, default_ctx(), 10_000_000, 1, BTreeMap::new()).execute()
+    }
+
+    fn w(v: u64) -> Word {
+        Word::from(v)
+    }
+
+    fn push(v: Word) -> Instruction {
+        Instruction::with_word(OpCode::Push, v)
+    }
+
+    /// The value a program leaves on top of the stack.
+    fn result_of(mut program: Vec<Instruction>) -> Result<Option<Word>, VmError> {
+        program.push(Instruction::new(OpCode::Halt));
+        run(program).map(|r| r.return_value)
+    }
+
+    #[test]
+    fn test_words_are_256_bits() {
+        // 2^255 + 2^255 - 1 = 2^256 - 1: the top of the range is reachable.
+        let half = w(1) << 255;
+        assert_eq!(
+            result_of(vec![
+                push(half),
+                push(half - w(1)),
+                Instruction::new(OpCode::Add)
+            ])
+            .unwrap(),
+            Some(Word::MAX)
+        );
+        // 2^128 * 2^127 = 2^255: a product a 64-bit or 128-bit VM cannot hold.
+        assert_eq!(
+            result_of(vec![
+                push(w(1) << 128),
+                push(w(1) << 127),
+                Instruction::new(OpCode::Mul)
+            ])
+            .unwrap(),
+            Some(half)
+        );
+    }
+
+    #[test]
+    fn test_arithmetic_fails_instead_of_wrapping() {
+        let cases = [
+            (Word::MAX, w(1), OpCode::Add),
+            (w(0), w(1), OpCode::Sub),
+            (w(1) << 128, w(1) << 128, OpCode::Mul),
+        ];
+        for (a, b, op) in cases {
+            let program = vec![push(a), push(b), Instruction::new(op)];
+            assert!(
+                matches!(result_of(program), Err(VmError::Overflow)),
+                "{op:?} wrapped"
+            );
+        }
+        for op in [OpCode::Div, OpCode::Mod, OpCode::AddMod, OpCode::MulMod] {
+            let program = vec![push(w(5)), push(w(3)), push(w(0)), Instruction::new(op)];
+            assert!(matches!(result_of(program), Err(VmError::DivisionByZero)));
+        }
+    }
+
+    #[test]
+    fn test_addmod_and_mulmod_keep_the_full_intermediate() {
+        // (2^256 - 1)^2 overflows 256 bits; mod 7 it is 1 (2^256 = 2 mod 7).
+        let mulmod = vec![
+            push(Word::MAX),
+            push(Word::MAX),
+            push(w(7)),
+            Instruction::new(OpCode::MulMod),
+        ];
+        assert_eq!(result_of(mulmod).unwrap(), Some(w(1)));
+        // (2^256 - 1) + 5 overflows; mod 2^256 - 1 it is 5.
+        let addmod = vec![
+            push(Word::MAX),
+            push(w(5)),
+            push(Word::MAX),
+            Instruction::new(OpCode::AddMod),
+        ];
+        assert_eq!(result_of(addmod).unwrap(), Some(w(5)));
+    }
+
+    #[test]
+    fn test_hashes_keep_all_256_bits() {
+        let mut data = Instruction::new(OpCode::PushBytes);
+        data.data = b"thunder".to_vec();
+        let hashed = result_of(vec![
+            data,
+            Instruction::new(OpCode::Swap),
+            Instruction::new(OpCode::Keccak256),
+        ])
+        .unwrap()
+        .unwrap();
+        let expected: [u8; 32] = Sha3_256::digest(b"thunder").into();
+        assert_eq!(word_bytes(hashed), expected);
+
+        let word_hash = result_of(vec![push(w(9)), Instruction::new(OpCode::Hash)])
+            .unwrap()
+            .unwrap();
+        let expected: [u8; 32] = Sha3_256::digest(word_bytes(w(9))).into();
+        assert_eq!(word_bytes(word_hash), expected);
+    }
+
+    #[test]
+    fn test_contracts_see_full_addresses() {
+        let caller = result_of(vec![Instruction::new(OpCode::Caller)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(address_of(caller), default_ctx().caller);
+
+        // Two addresses sharing their first 8 bytes are different accounts.
+        let mut to = [7u8; 32];
+        to[31] = 1;
+        let program = vec![
+            push(address_word(&to)),
+            push(w(40)),
+            Instruction::new(OpCode::Transfer),
+            Instruction::new(OpCode::Halt),
+        ];
+        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 1, BTreeMap::new());
+        vm.set_contract_balance(100);
+        let result = vm.execute().unwrap();
+        assert_eq!(result.transfers, vec![VmTransfer { to, amount: 40 }]);
+
+        // An amount no 64-bit balance can cover is refused, not truncated.
+        let program = vec![
+            push(address_word(&to)),
+            push((w(1) << 64) + w(40)),
+            Instruction::new(OpCode::Transfer),
+        ];
+        let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 1, BTreeMap::new());
+        vm.set_contract_balance(100);
+        assert!(matches!(vm.execute(), Err(VmError::InsufficientBalance)));
+    }
+
+    #[test]
+    fn test_memory_and_storage_hold_whole_words() {
+        let big = Word::MAX - w(12345);
+        let memory = vec![
+            push(w(64)),
+            push(big),
+            Instruction::new(OpCode::MStore),
+            push(w(64)),
+            Instruction::new(OpCode::MLoad),
+        ];
+        assert_eq!(result_of(memory).unwrap(), Some(big));
+
+        let key = Word::MAX;
+        let program = vec![
+            push(key),
+            push(big),
+            Instruction::new(OpCode::SStore),
+            push(key),
+            Instruction::new(OpCode::SLoad),
+            Instruction::new(OpCode::Halt),
+        ];
+        let result = run(program).unwrap();
+        assert_eq!(result.return_value, Some(big));
+        assert_eq!(result.storage[&storage_key(key)], word_bytes(big).to_vec());
+    }
+
+    #[test]
+    fn test_pointers_beyond_the_machine_are_rejected() {
+        // (ptr, len): a pointer past any memory, with a small length.
+        for op in [OpCode::MLoad, OpCode::Keccak256] {
+            let program = vec![push(Word::MAX), push(w(32)), Instruction::new(op)];
+            assert!(matches!(
+                result_of(program),
+                Err(VmError::MemoryOutOfBounds)
+            ));
+        }
+        // A huge length is charged before it is read: it runs out of gas.
+        let hash_all = vec![
+            push(w(0)),
+            push(Word::MAX),
+            Instruction::new(OpCode::Keccak256),
+        ];
+        assert!(matches!(result_of(hash_all), Err(VmError::OutOfGas(_))));
+        let store = vec![
+            push(Word::MAX),
+            push(w(1)),
+            Instruction::new(OpCode::MStore),
+        ];
+        assert!(result_of(store).is_err());
+        let jump = vec![Instruction::with_word(OpCode::Jump, Word::MAX)];
+        assert_eq!(run(jump).unwrap().return_value, None);
+    }
+
+    #[test]
+    fn test_bytecode_keeps_256_bit_operands() {
+        let program = vec![push(Word::MAX - w(1)), Instruction::new(OpCode::Halt)];
+        let bytes = bincode::serialize(&program).unwrap();
+        let back: Vec<Instruction> = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(back[0].operand, Word::MAX - w(1));
     }
 
     #[test]
@@ -778,7 +1013,7 @@ mod tests {
         ];
         let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, BTreeMap::new());
         let result = vm.execute().unwrap();
-        assert_eq!(result.return_value, Some(30));
+        assert_eq!(result.return_value, Some(w(30)));
         assert!(!result.reverted);
     }
 
@@ -794,7 +1029,7 @@ mod tests {
         ];
         let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, BTreeMap::new());
         let result = vm.execute().unwrap();
-        assert_eq!(result.return_value, Some(60)); // (50-30) * 3
+        assert_eq!(result.return_value, Some(w(60))); // (50-30) * 3
     }
 
     #[test]
@@ -819,7 +1054,7 @@ mod tests {
         ];
         let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, BTreeMap::new());
         let result = vm.execute().unwrap();
-        assert_eq!(result.return_value, Some(1)); // 10 < 20 = true
+        assert_eq!(result.return_value, Some(w(1))); // 10 < 20 = true
     }
 
     #[test]
@@ -834,7 +1069,7 @@ mod tests {
         ];
         let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, BTreeMap::new());
         let result = vm.execute().unwrap();
-        assert_eq!(result.return_value, Some(100));
+        assert_eq!(result.return_value, Some(w(100)));
     }
 
     #[test]
@@ -849,7 +1084,7 @@ mod tests {
         ];
         let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, BTreeMap::new());
         let result = vm.execute().unwrap();
-        assert_eq!(result.return_value, Some(42));
+        assert_eq!(result.return_value, Some(w(42)));
     }
 
     #[test]
@@ -864,7 +1099,7 @@ mod tests {
         ];
         let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, BTreeMap::new());
         let result = vm.execute().unwrap();
-        assert_eq!(result.return_value, Some(999));
+        assert_eq!(result.return_value, Some(w(999)));
     }
 
     #[test]
@@ -877,7 +1112,7 @@ mod tests {
         ];
         let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, BTreeMap::new());
         let result = vm.execute().unwrap();
-        assert_eq!(result.return_value, Some(42));
+        assert_eq!(result.return_value, Some(w(42)));
         assert!(!result.reverted);
     }
 
@@ -916,7 +1151,7 @@ mod tests {
         ];
         let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 10, BTreeMap::new());
         let result = vm.execute().unwrap();
-        assert_eq!(result.return_value, Some(1000));
+        assert_eq!(result.return_value, Some(w(1000)));
     }
 
     #[test]
@@ -931,7 +1166,7 @@ mod tests {
         let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 1, BTreeMap::new());
         let result = vm.execute().unwrap();
         assert_eq!(result.logs.len(), 1);
-        assert_eq!(result.logs[0].topics, vec![1001]);
-        assert_eq!(result.logs[0].data, 42);
+        assert_eq!(result.logs[0].topics, vec![w(1001)]);
+        assert_eq!(result.logs[0].data, w(42));
     }
 }

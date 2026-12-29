@@ -155,6 +155,7 @@ impl Parser {
         let token = self.advance();
         match &token.kind {
             TokenKind::U64 => Ok(Type::U64),
+            TokenKind::U256 => Ok(Type::U256),
             TokenKind::Bool => Ok(Type::Bool),
             TokenKind::Address => Ok(Type::Address),
             TokenKind::StringType => Ok(Type::String),

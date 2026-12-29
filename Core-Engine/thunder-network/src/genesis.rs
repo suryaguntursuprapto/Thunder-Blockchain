@@ -52,10 +52,23 @@ pub const SYSTEM_CONTRACTS: [&str; 2] = ["GenesisPool", "StakingPool"];
 const GENESIS_POOL_SOURCE: &str = include_str!("../../contracts/genesis/genesiscontract.ths");
 const STAKING_POOL_SOURCE: &str = include_str!("../../contracts/staking-pool/StakingPool.ths");
 
+/// The ThunderVM this version runs: 2 is the 256-bit VM. The system
+/// contracts in a genesis file are bytecode for one VM, and its storage
+/// layout, so a file made for another is refused.
+pub const VM_VERSION: u32 = 2;
+
+/// Files made before the field existed were for the 64-bit VM.
+fn first_vm() -> u32 {
+    1
+}
+
 /// The genesis file (JSON).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Genesis {
+    /// The ThunderVM the system contracts are compiled for (`VM_VERSION`).
+    #[serde(default = "first_vm")]
+    pub vm: u32,
     pub chain_id: u64,
     /// Unix seconds; the time of block 0.
     pub timestamp: u64,
@@ -137,6 +150,7 @@ impl Genesis {
     pub fn new(chain_id: u64, public_keys: Vec<String>) -> Self {
         let n = public_keys.len().max(1) as u64;
         Self {
+            vm: VM_VERSION,
             chain_id,
             timestamp: 0,
             params: ChainParams::default(),
@@ -164,7 +178,7 @@ impl Genesis {
     /// Commitment to the whole file.
     pub fn config_hash(&self) -> Hash {
         let bytes = bincode::serialize(self).expect("serialize genesis");
-        crypto::hash_sha3_256(&[b"thunder-genesis-v2".as_slice(), &bytes].concat())
+        crypto::hash_sha3_256(&[b"thunder-genesis-v3".as_slice(), &bytes].concat())
     }
 
     /// Hash of the block 0 this file makes: the network id that nodes,
@@ -186,6 +200,15 @@ impl Genesis {
 
     /// Everything that can be checked without building the state.
     pub fn validate(&self) -> Result<(), String> {
+        if self.vm != VM_VERSION {
+            return Err(format!(
+                "this genesis file is for ThunderVM v{} ({}); this node runs v{} (256-bit). \
+                 Create a new genesis file with `node genesis`",
+                self.vm,
+                if self.vm == 1 { "64-bit" } else { "unknown" },
+                VM_VERSION
+            ));
+        }
         let p = &self.params;
         if p.min_stake == 0 {
             return Err("params.min_stake must be above 0".into());
@@ -300,7 +323,6 @@ impl Genesis {
                 .checked_add(validator.stake)
                 .ok_or("genesis balance overflows")?;
             state.set_account(&address, account);
-            state.register_id(&address).map_err(|e| e.to_string())?;
 
             let mut tx = Transaction::new_stake(
                 self.chain_id,
@@ -325,7 +347,6 @@ impl Genesis {
             let mut account = state.get_account(&address);
             account.balance = funded.balance;
             state.set_account(&address, account);
-            state.register_id(&address).map_err(|e| e.to_string())?;
         }
 
         Ok(GenesisState {
@@ -411,6 +432,7 @@ mod tests {
         let base = genesis();
         type Change = Box<dyn Fn(&mut Genesis)>;
         let cases: Vec<(&str, Change)> = vec![
+            ("ThunderVM v1", Box::new(|g| g.vm = 1)),
             ("min_stake", Box::new(|g| g.params.min_stake = 0)),
             ("epoch_rounds", Box::new(|g| g.params.epoch_rounds = 1)),
             ("slash_percent", Box::new(|g| g.params.slash_percent = 101)),

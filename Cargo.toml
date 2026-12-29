@@ -36,6 +36,8 @@ rpassword = "7"
 
 sha2 = "0.10"
 sha3 = "0.10"
+# 256-bit words of ThunderVM.
+ruint = { version = "1", default-features = false, features = ["std"] }
 rand = "0.8"
 hex = "0.4"
 

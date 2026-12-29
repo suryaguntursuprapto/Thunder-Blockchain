@@ -45,7 +45,9 @@ pub const MAX_BLOCK_BYTES: usize = 8 * 1024 * 1024;
 /// How far ahead of our chain block signatures are remembered.
 const MAX_EARLY_SIGNATURE_BLOCKS: u64 = 64;
 
-const META_KEY: &[u8] = b"node_meta";
+/// Named for the format: data of the 64-bit VM (stored as `node_meta`) has
+/// no entry here, so it is refused as incompatible instead of misread.
+const META_KEY: &[u8] = b"node_meta_vm2";
 
 /// How a finalised transaction ran on this node. Every node computes the
 /// same outcome, but it is only an index: blocks do not commit to it.
@@ -1204,19 +1206,14 @@ fn credit_reward(state: &mut WorldState, validator: &Address, reward: u64) {
         return;
     };
     let mut pool = state.get_account(&pool_address);
-    let validator_id = u64::from_le_bytes(validator[..8].try_into().unwrap());
-    for slot in [
-        2,                                                     // total_rewards_distributed
-        thunder_core::state::map_storage_key(3, validator_id), // validator_rewards
+    use thunder_core::state::{slot_key, stake_key, stored, stored_amount};
+    for key in [
+        slot_key(2),             // total_rewards_distributed
+        stake_key(3, validator), // validator_rewards
     ] {
-        let key = slot.to_le_bytes().to_vec();
-        let current = pool
-            .storage
-            .get(&key)
-            .and_then(|v| v.get(..8))
-            .map_or(0, |v| u64::from_le_bytes(v.try_into().unwrap()));
+        let current = stored_amount(pool.storage.get(&key)).unwrap_or(u64::MAX);
         pool.storage
-            .insert(key, current.saturating_add(reward).to_le_bytes().to_vec());
+            .insert(key, stored(current.saturating_add(reward)));
     }
     state.set_account(&pool_address, pool);
 }

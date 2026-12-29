@@ -7,6 +7,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use thunder_vm::opcode::{Instruction, OpCode};
+use thunder_vm::Word;
+
+/// Bytes a word takes in memory: the stride of struct fields.
+const WORD: u64 = thunder_vm::vm::WORD_BYTES as u64;
 
 use crate::ast::*;
 
@@ -37,7 +41,7 @@ impl Compiler {
             next_state_slot: 0,
             struct_defs: HashMap::new(),
             variable_types: HashMap::new(),
-            next_heap_ptr: 8, // start heap at 8 to avoid null pointer
+            next_heap_ptr: WORD, // the first word stays free: 0 is never a struct
         }
     }
 
@@ -177,7 +181,7 @@ impl Compiler {
 
                     // Patch jump-to-else.
                     let else_start = self.instructions.len();
-                    self.instructions[jump_to_else].operand = else_start as u64;
+                    self.instructions[jump_to_else].operand = Word::from(else_start as u64);
 
                     for s in else_body {
                         self.compile_statement(s)?;
@@ -185,11 +189,11 @@ impl Compiler {
 
                     // Patch jump-over-else.
                     let after_else = self.instructions.len();
-                    self.instructions[jump_over_else].operand = after_else as u64;
+                    self.instructions[jump_over_else].operand = Word::from(after_else as u64);
                 } else {
                     // Patch jump-to-else to skip the body.
                     let after_if = self.instructions.len();
-                    self.instructions[jump_to_else].operand = after_if as u64;
+                    self.instructions[jump_to_else].operand = Word::from(after_if as u64);
                 }
             }
             Statement::While { condition, body } => {
@@ -210,7 +214,7 @@ impl Compiler {
 
                 // Patch exit jump.
                 let after_loop = self.instructions.len();
-                self.instructions[jump_exit].operand = after_loop as u64;
+                self.instructions[jump_exit].operand = Word::from(after_loop as u64);
             }
             Statement::Return { value } => {
                 if let Some(expr) = value {
@@ -267,7 +271,7 @@ impl Compiler {
     fn compile_expression(&mut self, expr: &Expression) -> Result<(), CompileError> {
         match expr {
             Expression::IntLiteral(val) => {
-                self.emit(Instruction::with_operand(OpCode::Push, *val));
+                self.emit(Instruction::with_word(OpCode::Push, *val));
             }
             Expression::BoolLiteral(val) => {
                 self.emit(Instruction::with_operand(
@@ -276,15 +280,13 @@ impl Compiler {
                 ));
             }
             Expression::StringLiteral(val) => {
-                // Strings are stored as their hash for simplicity.
-                let hash_val = {
-                    use sha2::{Digest, Sha256};
-                    let mut hasher = Sha256::new();
-                    hasher.update(val.as_bytes());
-                    let result = hasher.finalize();
-                    u64::from_le_bytes(result[..8].try_into().unwrap())
-                };
-                self.emit(Instruction::with_operand(OpCode::Push, hash_val));
+                // A string is its whole SHA-256 hash, as one word.
+                use sha2::{Digest, Sha256};
+                let hash: [u8; 32] = Sha256::digest(val.as_bytes()).into();
+                self.emit(Instruction::with_word(
+                    OpCode::Push,
+                    Word::from_be_bytes(hash),
+                ));
             }
             Expression::Variable(name) => {
                 let slot = self.resolve_local(name)?;
@@ -369,6 +371,19 @@ impl Compiler {
                             return Err(CompileError::InvalidBuiltinCall);
                         }
                     }
+                    "addmod" | "mulmod" => {
+                        let [a, b, n] = args.as_slice() else {
+                            return Err(CompileError::InvalidBuiltinCall);
+                        };
+                        for arg in [a, b, n] {
+                            self.compile_expression(arg)?;
+                        }
+                        self.emit(Instruction::new(if name == "addmod" {
+                            OpCode::AddMod
+                        } else {
+                            OpCode::MulMod
+                        }));
+                    }
                     "hash" => {
                         if let Some(arg) = args.first() {
                             self.compile_expression(arg)?;
@@ -390,13 +405,14 @@ impl Compiler {
             }
             Expression::StructInit { name: _, fields } => {
                 let base_ptr = self.next_heap_ptr;
-                self.next_heap_ptr += (fields.len() as u64) * 8;
+                self.next_heap_ptr += (fields.len() as u64) * WORD;
+                // MStore takes the value from the top, the address under it.
                 for (i, (_, expr)) in fields.iter().enumerate() {
-                    self.compile_expression(expr)?;
                     self.emit(Instruction::with_operand(
                         OpCode::Push,
-                        base_ptr + (i as u64) * 8,
+                        base_ptr + (i as u64) * WORD,
                     ));
+                    self.compile_expression(expr)?;
                     self.emit(Instruction::new(OpCode::MStore));
                 }
                 self.emit(Instruction::with_operand(OpCode::Push, base_ptr));
@@ -411,7 +427,7 @@ impl Compiler {
                             if let Some(idx) =
                                 struct_def.fields.iter().position(|p| &p.name == field)
                             {
-                                (idx as u64) * 8
+                                (idx as u64) * WORD
                             } else {
                                 0
                             }
@@ -582,6 +598,99 @@ mod tests {
                 let _ = vm.execute();
             }
         });
+    }
+
+    /// Run `function` of `source` and return what it leaves on the stack.
+    fn call(source: &str, function: &str) -> Result<Option<Word>, String> {
+        let compiled = compile_source(source)?;
+        let ctx = thunder_vm::ExecutionContext {
+            caller: [0xAB; 32],
+            contract_address: [2; 32],
+            value: 0,
+            timestamp: 1_700_000_000,
+            block_height: 5,
+        };
+        let mut vm = thunder_vm::ThunderVm::new(
+            compiled.instructions,
+            ctx,
+            1_000_000,
+            1,
+            Default::default(),
+        );
+        vm.set_pc(compiled.function_table[function]);
+        let result = vm.execute().map_err(|e| e.to_string())?;
+        if result.reverted {
+            return Err("reverted".into());
+        }
+        Ok(result.return_value)
+    }
+
+    #[test]
+    fn test_literals_and_arithmetic_are_256_bit() {
+        let max = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+        let src = format!(
+            "contract C {{
+                fn top() -> u256 {{ return {max}; }}
+                fn hex() -> u256 {{ return 0xFFFF_FFFF_FFFF_FFFF_FFFF; }}
+                fn big() -> u256 {{ return 340282366920938463463374607431768211456 * 2; }}
+                fn wraps() -> u256 {{ return {max} + 1; }}
+                fn below_zero() -> u256 {{ return 1 - 2; }}
+                fn mm() -> u256 {{ return mulmod({max}, {max}, 7); }}
+                fn am() -> u256 {{ return addmod({max}, 5, {max}); }}
+                fn me() -> address {{ return caller(); }}
+            }}"
+        );
+        assert_eq!(call(&src, "top").unwrap(), Some(Word::MAX));
+        assert_eq!(
+            call(&src, "hex").unwrap(),
+            Some((Word::from(1u64) << 80) - Word::from(1u64))
+        );
+        assert_eq!(call(&src, "big").unwrap(), Some(Word::from(1u64) << 129));
+        assert!(call(&src, "wraps").is_err(), "overflow must fail the call");
+        assert!(
+            call(&src, "below_zero").is_err(),
+            "underflow must fail the call"
+        );
+        assert_eq!(call(&src, "mm").unwrap(), Some(Word::from(1u64)));
+        assert_eq!(call(&src, "am").unwrap(), Some(Word::from(5u64)));
+        assert_eq!(
+            call(&src, "me").unwrap().map(thunder_vm::address_of),
+            Some([0xAB; 32])
+        );
+    }
+
+    #[test]
+    fn test_number_literals_out_of_range_are_rejected() {
+        let too_big =
+            "115792089237316195423570985008687907853269984665640564039457584007913129639936";
+        for literal in [
+            too_big,
+            "0x",
+            "0x1_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000",
+        ] {
+            let src = format!("contract C {{ fn f() -> u256 {{ return {literal}; }} }}");
+            assert!(compile_source(&src).is_err(), "{literal} compiled");
+        }
+    }
+
+    #[test]
+    fn test_struct_fields_hold_words() {
+        let src = "contract C {
+            struct Pair { a: u256; b: u256; }
+            fn second() -> u256 {
+                let p = Pair { a: 7, b: 0xFFFF_FFFF_FFFF_FFFF_FFFF };
+                return p.b;
+            }
+            fn first() -> u256 {
+                let p = Pair { a: 7, b: 9 };
+                return p.a;
+            }
+        }";
+        assert_eq!(
+            call(src, "second").unwrap(),
+            Some((Word::from(1u64) << 80) - Word::from(1u64))
+        );
+        assert_eq!(call(src, "first").unwrap(), Some(Word::from(7u64)));
     }
 
     #[test]

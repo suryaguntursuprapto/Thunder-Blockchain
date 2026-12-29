@@ -1,8 +1,8 @@
 contract StakingPool {
-    state total_staked: u64;
-    state stakes: map<u64, u64>;
-    state total_rewards_distributed: u64;
-    state validator_rewards: map<u64, u64>;
+    state total_staked: u256;
+    state stakes: map<u256, u256>;
+    state total_rewards_distributed: u256;
+    state validator_rewards: map<u256, u256>;
     
     fn deposit() {
         let sender = caller();
@@ -18,7 +18,7 @@ contract StakingPool {
         emit Deposit(sender, amount);
     }
     
-    fn withdraw(amount: u64) {
+    fn withdraw(amount: u256) {
         let sender = caller();
         let current = self.stakes[sender];
         
@@ -42,19 +42,19 @@ contract StakingPool {
         emit Withdraw(sender, current);
     }
 
-    fn get_total_staked() -> u64 {
+    fn get_total_staked() -> u256 {
         return self.total_staked;
     }
 
-    fn get_stake(user: u64) -> u64 {
+    fn get_stake(user: u256) -> u256 {
         return self.stakes[user];
     }
 
-    fn get_total_rewards() -> u64 {
+    fn get_total_rewards() -> u256 {
         return self.total_rewards_distributed;
     }
 
-    fn get_validator_reward(user: u64) -> u64 {
+    fn get_validator_reward(user: u256) -> u256 {
         return self.validator_rewards[user];
     }
 }

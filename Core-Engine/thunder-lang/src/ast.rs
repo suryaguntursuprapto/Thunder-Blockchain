@@ -54,7 +54,9 @@ pub struct Parameter {
 /// ThunderScript types.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Type {
+    /// Every number is a 256-bit word; `u64` is kept as another name for it.
     U64,
+    U256,
     Bool,
     Address,
     String,
@@ -118,7 +120,7 @@ pub enum AssignTarget {
 #[derive(Debug, Clone)]
 pub enum Expression {
     /// Integer literal.
-    IntLiteral(u64),
+    IntLiteral(thunder_vm::Word),
     /// Boolean literal.
     BoolLiteral(bool),
     /// String literal.

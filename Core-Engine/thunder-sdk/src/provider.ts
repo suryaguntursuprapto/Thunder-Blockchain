@@ -2,7 +2,10 @@ import { Transaction } from './transaction';
 import { parseJsonExact } from './json';
 
 export interface ViewCallResult {
-    return_value: number | null;
+    /** The 256-bit result in decimal; use `BigInt(return_value)` to compute with it. */
+    return_value: string | null;
+    /** The same word as 32 bytes of hex: for hashes and addresses. */
+    return_hex: string | null;
     reverted: boolean;
     revert_reason: string | null;
 }

@@ -1,5 +1,5 @@
 contract Counter {
-    state count: u64;
+    state count: u256;
 
     fn init() {
         self.count = 0;

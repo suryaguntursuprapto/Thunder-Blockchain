@@ -936,7 +936,10 @@ impl RpcHandler {
                     Ok(Ok(res)) => JsonRpcResponse::success(
                         request.id,
                         serde_json::json!({
-                            "return_value": res.return_value,
+                            // 256-bit words: decimal, like amounts, and as
+                            // 32 hex bytes for hashes and addresses.
+                            "return_value": res.return_value.map(|v| v.to_string()),
+                            "return_hex": res.return_value.map(|v| hex::encode(thunder_vm::word_bytes(v))),
                             "reverted": res.reverted,
                             "revert_reason": res.revert_reason,
                         }),
@@ -1359,7 +1362,8 @@ mod tests {
     #[tokio::test]
     async fn test_view_call_runs_the_requested_function() {
         let ctx = get_ctx().await;
-        let source = "contract V { fn one() -> u64 { return 1; } fn two() -> u64 { return 2; } }";
+        let source = "contract V { fn one() -> u64 { return 1; } fn two() -> u64 { return 2; } \
+            fn big() -> u256 { return 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF; } }";
         let code = bincode::serialize(&thunder_lang::compile_source(source).unwrap()).unwrap();
         let addr = [5u8; 32];
         {
@@ -1376,7 +1380,16 @@ mod tests {
             )
         };
         let res = RpcHandler::handle(&call("two"), ctx.clone()).await;
-        assert_eq!(res.result.unwrap()["return_value"], 2);
+        assert_eq!(res.result.unwrap()["return_value"], "2");
+        let res = RpcHandler::handle(&call("big"), ctx.clone())
+            .await
+            .result
+            .unwrap();
+        assert_eq!(
+            res["return_value"],
+            "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+        );
+        assert_eq!(res["return_hex"], "ff".repeat(32));
         assert!(RpcHandler::handle(&call("init"), ctx.clone())
             .await
             .error

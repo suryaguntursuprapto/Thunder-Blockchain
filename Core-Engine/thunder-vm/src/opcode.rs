@@ -6,12 +6,14 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::Word;
+
 /// The complete opcode set for the Thunder VM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum OpCode {
     // ── Stack Operations ───────────────────────────────────────────────
-    /// Push a u64 value onto the stack.
+    /// Push a 256-bit value onto the stack.
     Push = 0x01,
     /// Pop the top value from the stack.
     Pop = 0x02,
@@ -21,11 +23,11 @@ pub enum OpCode {
     Swap = 0x04,
 
     // ── Arithmetic ─────────────────────────────────────────────────────
-    /// a + b
+    /// a + b (fails on overflow)
     Add = 0x10,
-    /// a - b
+    /// a - b (fails below zero)
     Sub = 0x11,
-    /// a * b
+    /// a * b (fails on overflow)
     Mul = 0x12,
     /// a / b
     Div = 0x13,
@@ -75,9 +77,9 @@ pub enum OpCode {
     StoreLocal = 0x51,
 
     // ── Memory (Linear Sandbox) ────────────────────────────────────────
-    /// Load 8 bytes (u64) from linear memory at offset.
+    /// Load a 32-byte big-endian word from linear memory at offset.
     MLoad = 0x52,
-    /// Store 8 bytes (u64) into linear memory at offset.
+    /// Store a 32-byte big-endian word into linear memory at offset.
     MStore = 0x53,
 
     // ── Contract Storage ───────────────────────────────────────────────
@@ -105,11 +107,13 @@ pub enum OpCode {
     // ── Data & Cryptography ────────────────────────────────────────────
     /// Push a byte array into linear memory, pushes offset + length.
     PushBytes = 0x80,
-    /// Compute SHA-256 hash of top stack value (legacy).
+    /// SHA3-256 of the top word (its 32 big-endian bytes) → 256-bit hash.
     Hash = 0x81,
-    /// Compute Keccak-256 Hash of a memory slice (ptr, len → hash value).
+    /// SHA3-256 of a memory slice (ptr, len → 256-bit hash). The name is
+    /// historical: the hash is SHA3-256, not Keccak-256.
     Keccak256 = 0x82,
-    /// Verify Ed25519 Signature reading from memory (msg_ptr, pubkey_ptr, sig_ptr → 1/0).
+    /// Verify a hybrid Ed25519 + ML-DSA-65 signature read from memory
+    /// (msg_ptr, msg_len, pubkey_ptr, sig_ptr → 1/0).
     VerifySig = 0x83,
 
     // ── Events ─────────────────────────────────────────────────────────
@@ -126,6 +130,10 @@ pub enum OpCode {
     /// Pop (slot, key), push the storage key of `map[slot][key]`
     /// (domain-separated SHA3-256, see `vm::map_storage_key`).
     MapKey = 0xB0,
+    /// (a + b) mod n, computed without overflow; fails if n is 0.
+    AddMod = 0x15,
+    /// (a * b) mod n, computed with a 512-bit product; fails if n is 0.
+    MulMod = 0x16,
 }
 
 impl OpCode {
@@ -142,6 +150,8 @@ impl OpCode {
             0x12 => Some(Self::Mul),
             0x13 => Some(Self::Div),
             0x14 => Some(Self::Mod),
+            0x15 => Some(Self::AddMod),
+            0x16 => Some(Self::MulMod),
 
             0x20 => Some(Self::Eq),
             0x21 => Some(Self::Neq),
@@ -205,21 +215,24 @@ impl OpCode {
 pub struct Instruction {
     pub opcode: OpCode,
     /// Immediate operand (used by Push, Jump, Call, LoadLocal, StoreLocal, etc).
-    pub operand: u64,
+    #[serde(with = "word_bytes")]
+    pub operand: Word,
     /// Byte data operand (used by PushBytes).
     pub data: Vec<u8>,
 }
 
 impl Instruction {
     pub fn new(opcode: OpCode) -> Self {
-        Self {
-            opcode,
-            operand: 0,
-            data: Vec::new(),
-        }
+        Self::with_word(opcode, Word::ZERO)
     }
 
+    /// An instruction with a small operand: a jump target, local slot or number.
     pub fn with_operand(opcode: OpCode, operand: u64) -> Self {
+        Self::with_word(opcode, Word::from(operand))
+    }
+
+    /// An instruction with a full 256-bit operand.
+    pub fn with_word(opcode: OpCode, operand: Word) -> Self {
         Self {
             opcode,
             operand,
@@ -230,9 +243,24 @@ impl Instruction {
     pub fn with_data(opcode: OpCode, data: Vec<u8>) -> Self {
         Self {
             opcode,
-            operand: 0,
+            operand: Word::ZERO,
             data,
         }
+    }
+}
+
+/// Operands are stored as 32 big-endian bytes, so bytecode does not depend
+/// on how the integer library chooses to serialize itself.
+mod word_bytes {
+    use super::Word;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(word: &Word, s: S) -> Result<S::Ok, S::Error> {
+        word.to_be_bytes::<32>().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Word, D::Error> {
+        <[u8; 32]>::deserialize(d).map(Word::from_be_bytes)
     }
 }
 
@@ -254,6 +282,8 @@ mod tests {
             OpCode::Log,
             OpCode::Require,
             OpCode::MapKey,
+            OpCode::AddMod,
+            OpCode::MulMod,
         ];
         for op in opcodes {
             let byte = op.to_byte();

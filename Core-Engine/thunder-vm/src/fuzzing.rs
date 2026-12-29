@@ -6,7 +6,7 @@
 //  Only built for tests and with the `fuzzing` feature.
 // ---------------------------------------------------------------------------
 
-use crate::{Instruction, OpCode};
+use crate::{Instruction, OpCode, Word};
 
 /// SplitMix64: tiny, fast and good enough to drive input generation.
 #[derive(Debug, Clone)]
@@ -51,6 +51,21 @@ impl Rng {
             2 => u64::MAX - self.below(4) as u64,
             3 => (1u64 << self.below(64)).wrapping_sub(1),
             _ => self.next_u64(),
+        }
+    }
+
+    /// A word that is often an edge case: a small or 64-bit edge case, a
+    /// power of two anywhere in the 256 bits, near the top, or anything.
+    pub fn interesting_word(&mut self) -> Word {
+        match self.below(5) {
+            0 => Word::from(self.interesting_u64()),
+            1 => Word::from(1u64) << self.below(256),
+            2 => Word::MAX - Word::from(self.below(4) as u64),
+            3 => (Word::from(1u64) << self.below(256)) - Word::from(1u64),
+            _ => {
+                let limbs = [0; 4].map(|_: u64| self.next_u64());
+                Word::from_limbs(limbs)
+            }
         }
     }
 
@@ -116,9 +131,9 @@ impl Rng {
                     }
                 };
                 let operand = match if i < prelude { 1 } else { self.below(4) } {
-                    0 => self.below(len + 2) as u64,
-                    1 => self.below(300) as u64,
-                    _ => self.interesting_u64(),
+                    0 => Word::from(self.below(len + 2) as u64),
+                    1 => Word::from(self.below(300) as u64),
+                    _ => self.interesting_word(),
                 };
                 let data = if opcode == OpCode::PushBytes || self.chance(16) {
                     let size = if self.chance(2) { 32 } else { self.below(80) };
