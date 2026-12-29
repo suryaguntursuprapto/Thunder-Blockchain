@@ -1,8 +1,11 @@
 import { useState, useEffect } from 'react'
-import { Send as SendIcon, ArrowDownToLine, Coins, LayoutGrid, ChevronDown, ArrowLeft, Settings as SettingsIcon, Lock, Copy, Check, X, AlertTriangle } from 'lucide-react'
+import { ArrowUpRight, ArrowDownLeft, Coins, LayoutGrid, ChevronDown, Settings as SettingsIcon, Lock, Copy, Check, X, AlertTriangle, Plus, Activity, Info } from 'lucide-react'
 import Onboarding from './Onboarding'
 import QrCode from './QrCode'
 import Settings from './Settings'
+import TxDetails from './TxDetails'
+import { Avatar, Empty, Loading, PageHeader } from './ui'
+import { shortAddress } from './lib/display'
 import { formatAmount, parseAmount } from './lib/amount'
 import { MAINNET, MAX_HISTORY, TESTNET, explorerTxUrl, fetchHistory, loadTestnet, maxFee, parseAddress, rpc, sendTx, type HistoryEntry, type TxRequest } from './lib/chain'
 import { disconnectAddress } from './lib/dapp'
@@ -11,7 +14,7 @@ import { addAccount, removeAccount } from './lib/vault'
 import './index.css'
 
 type Tab = 'tokens' | 'nfts' | 'activity'
-type View = 'home' | 'send' | 'receive' | 'stake' | 'token_details' | 'onboarding' | 'settings'
+type View = 'home' | 'send' | 'receive' | 'stake' | 'token_details' | 'tx_details' | 'onboarding' | 'settings'
 
 const ACTIVE_KEY = 'thunder_active_wallet_index'
 
@@ -30,6 +33,8 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
   const [activeTab, setActiveTab] = useState<Tab>('tokens')
   const [view, setView] = useState<View>('home')
   const [poolAddress, setPoolAddress] = useState('')
+  // The transaction opened from a history list, and the screen to go back to.
+  const [openTx, setOpenTx] = useState<{ tx: HistoryEntry; from: View } | null>(null)
 
   // Network & Balance State
   // Mainnet is not live, so the testnet is the only network; its node can be
@@ -76,7 +81,6 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
 
   // Fetch Live Balance
   useEffect(() => {
-    let interval: any;
     const fetchBalance = async () => {
       if (!wallet) return
       try {
@@ -101,13 +105,13 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
     }
 
     fetchBalance()
-    interval = setInterval(fetchBalance, 5000)
+    const interval = setInterval(fetchBalance, 5000)
     return () => clearInterval(interval)
   }, [wallet, network])
 
   // Fetch Activity
   useEffect(() => {
-    let interval: any;
+    let interval: ReturnType<typeof setInterval> | undefined
     const fetchActivity = async () => {
       if (!wallet || network.id !== 'testnet') {
         setTransactions([])
@@ -228,32 +232,34 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
         const isSender = tx.from.toLowerCase() === wallet?.address.toLowerCase()
         const failed = tx.status === 'failed'
         const link = explorerTxUrl(network, tx.hash)
-        const short = `${tx.hash.substring(0, 6)}...${tx.hash.substring(tx.hash.length - 4)}`
+        const short = shortAddress(tx.hash)
         return (
-          <div className="list-item" key={`${tx.hash}-${idx}`}>
+          <div
+            className="list-item clickable" key={`${tx.hash}-${idx}`}
+            role="button" tabIndex={0} aria-label={`Details of ${isSender ? 'sent' : 'received'} ${tx.kind} ${short}`}
+            onClick={() => { setOpenTx({ tx, from: view }); setView('tx_details') }}
+            onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setOpenTx({ tx, from: view }); setView('tx_details') } }}
+          >
             <div className="list-item-left">
-              <div className="list-item-icon" style={{
-                background: isSender ? 'rgba(255, 77, 79, 0.1)' : 'rgba(0, 229, 255, 0.1)',
-                color: isSender ? '#ff4d4f' : 'var(--cyan)'
-              }}>
-                {isSender ? <ArrowDownToLine size={18} style={{ transform: 'rotate(180deg)' }} /> : <ArrowDownToLine size={18} />}
+              <div className={`list-item-icon ${failed ? 'failed' : isSender ? 'out' : 'in'}`}>
+                {failed ? <X size={18} /> : isSender ? <ArrowUpRight size={18} /> : <ArrowDownLeft size={18} />}
               </div>
-              <div>
+              <div style={{ minWidth: 0 }}>
                 <div className="list-item-title">{isSender ? 'Send' : 'Receive'}</div>
                 <div className="list-item-subtitle">
                   {tx.kind}
-                  {failed && <span style={{ color: '#ff4d4f' }} title="It ran and was rolled back; the fee was still paid"> · Failed</span>}
+                  {failed && <span className="text-danger" title="It ran and was rolled back; the fee was still paid"> · Failed</span>}
                 </div>
               </div>
             </div>
             <div className="list-item-right">
               {/* A failed transaction moved no coins. */}
-              <div className="list-item-title" style={{ color: failed ? 'var(--text-secondary)' : isSender ? 'var(--text-primary)' : 'var(--cyan)', textDecoration: failed ? 'line-through' : undefined }}>
-                {isSender ? '-' : '+'}{formatAmount(tx.value, 4)} THDR
+              <div className={`list-item-title num ${failed ? 'amount-failed' : isSender ? '' : 'amount-in'}`}>
+                {isSender ? '−' : '+'}{formatAmount(tx.value, 4)} THDR
               </div>
-              <div className="list-item-subtitle" style={{ opacity: 0.7 }}>
+              <div className="list-item-subtitle mono">
                 {link
-                  ? <a href={link} target="_blank" rel="noreferrer" style={{ color: 'inherit', textDecoration: 'underline' }}>{short}</a>
+                  ? <a href={link} target="_blank" rel="noreferrer" title="Open in ThunderScan" onClick={e => e.stopPropagation()}>{short}</a>
                   : short}
               </div>
             </div>
@@ -261,96 +267,85 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
         )
       })}
       {transactions.length >= historyLimit && historyLimit < MAX_HISTORY && (
-        <button className="btn-outline" onClick={() => setHistoryLimit(Math.min(historyLimit * 2, MAX_HISTORY))}
-          style={{ width: '100%', padding: 10, marginTop: 8, borderRadius: 12, border: '1px solid var(--border)', background: 'transparent', color: 'var(--text-primary)', cursor: 'pointer' }}>
+        <button className="btn-ghost btn-sm btn-block" style={{ marginTop: 8 }} onClick={() => setHistoryLimit(Math.min(historyLimit * 2, MAX_HISTORY))}>
           Show more
         </button>
       )}
       {transactions.length >= MAX_HISTORY && (
-        <p style={{ textAlign: 'center', fontSize: '0.8rem', color: 'var(--text-secondary)', padding: '8px 0' }}>
+        <p className="faint" style={{ textAlign: 'center', fontSize: 12, padding: '8px 0' }}>
           The node keeps the latest {MAX_HISTORY} here{network.explorerUrl ? '; ThunderScan shows the address in full.' : '.'}
         </p>
       )}
     </>
   )
 
+  const renderActivity = (emptyTitle: string) => (
+    <div className="activity-list">
+      {isLoadingActivity && transactions.length === 0 ? (
+        <><div className="skeleton" /><div className="skeleton" /><div className="skeleton" /></>
+      ) : transactions.length > 0 ? (
+        renderHistory()
+      ) : (
+        <Empty icon={<Activity size={20} />} title={emptyTitle}>Transactions you send or receive show up here.</Empty>
+      )}
+    </div>
+  )
+
+  const closeModal = () => setModal({ ...modal, show: false })
+
   const renderModal = () => {
-    if (!modal.show) return null;
+    if (!modal.show) return null
+    const kind = modal.type
     return (
-      <div className="modal-overlay" onClick={() => setModal({ ...modal, show: false })}>
-        <div className={`modal-content ${modal.type === 'error' ? 'error' : ''}`} onClick={e => e.stopPropagation()}>
-          <div className={`modal-icon-container ${modal.type === 'error' ? 'error' : ''}`}>
-            {modal.type === 'success' ? <Check size={32} /> : modal.type === 'error' ? <X size={32} /> : <AlertTriangle size={32} />}
+      <div className="modal-overlay" onClick={closeModal}>
+        <div className="modal-content" role="dialog" aria-modal="true" onClick={e => e.stopPropagation()}>
+          <div className={`modal-icon-container ${kind}`}>
+            {kind === 'success' ? <Check size={26} /> : kind === 'error' ? <X size={26} /> : <AlertTriangle size={24} />}
           </div>
-          <h3 className="modal-title">{modal.type === 'success' ? 'Transaction Submitted' : modal.type === 'error' ? 'Something Went Wrong' : 'Please Confirm'}</h3>
-          <p className="modal-message" style={{ overflowWrap: 'anywhere' }}>{modal.message}</p>
-          {modal.type === 'confirm' ? (
-            <div style={{ display: 'flex', gap: '12px', marginTop: '24px' }}>
-              <button
-                className="btn-outline"
-                style={{ flex: 1, padding: '12px', borderRadius: '12px', border: '1px solid var(--border)', background: 'transparent', color: 'white', cursor: 'pointer' }}
-                onClick={() => setModal({ ...modal, show: false })}
-              >
-                Cancel
-              </button>
-              <button
-                className="btn-primary"
-                style={{ flex: 1, padding: '12px', borderRadius: '12px', background: 'var(--cyan-dim)', border: '1px solid var(--cyan)', color: 'var(--cyan)', fontWeight: 600, cursor: 'pointer' }}
-                onClick={modal.onConfirm}
-              >
-                Confirm
-              </button>
+          <h3 className="modal-title">{kind === 'success' ? 'Transaction Submitted' : kind === 'error' ? 'Something Went Wrong' : 'Please Confirm'}</h3>
+          <p className="modal-message">{modal.message}</p>
+          {kind === 'confirm' ? (
+            <div className="row">
+              <button className="btn-outline" onClick={closeModal}>Cancel</button>
+              <button className="btn-primary" onClick={modal.onConfirm}>Confirm</button>
             </div>
           ) : (
-            <button
-              className="btn-primary"
-              style={{ width: '100%', padding: '12px', marginTop: '24px', borderRadius: '12px', background: 'var(--bg-secondary)', border: '1px solid var(--border)', color: 'white', cursor: 'pointer' }}
-              onClick={() => setModal({ ...modal, show: false })}
-            >
-              Close
-            </button>
+            <button className="btn-outline btn-block" onClick={closeModal}>Close</button>
           )}
         </div>
       </div>
-    );
-  };
+    )
+  }
 
   if (view === 'send') {
     return (
       <div className="app-container">
-        <header className="header" style={{ justifyContent: 'flex-start', gap: 16 }}>
-          <ArrowLeft size={20} style={{ cursor: 'pointer' }} onClick={() => setView('home')} />
-          <h2 style={{ fontSize: '1.1rem' }}>Send THDR</h2>
-        </header>
-        <main className="main-content">
-          <div className="form-group" style={{ marginBottom: 16 }}>
-            <label style={{ display: 'block', fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: 8 }}>Send to</label>
-            <input
-              type="text"
-              placeholder="0x..."
-              value={sendTo}
-              onChange={e => setSendTo(e.target.value)}
-              style={{ width: '100%', padding: '12px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg-secondary)', color: 'white' }}
-            />
+        <PageHeader title="Send THDR" onBack={() => setView('home')} />
+        <form className="main-content" onSubmit={handleSend}>
+          <div className="stack grow">
+            <div className="field">
+              <label className="field-label" htmlFor="send-to">To</label>
+              <input
+                id="send-to" className="input-field mono" type="text" placeholder="0x… recipient address"
+                value={sendTo} onChange={e => setSendTo(e.target.value)} spellCheck={false} autoComplete="off" autoFocus
+              />
+            </div>
+            <div className="field">
+              <label className="field-label" htmlFor="send-amount">Amount</label>
+              <div className="input-affix">
+                <input
+                  id="send-amount" className="input-field input-lg num" type="text" inputMode="decimal" placeholder="0.0"
+                  value={sendAmount} onChange={e => setSendAmount(e.target.value)} autoComplete="off"
+                />
+                <span className="affix">THDR</span>
+              </div>
+              <div className="field-hint"><span>Available</span><span className="num">{balance} THDR</span></div>
+            </div>
           </div>
-          <div className="form-group" style={{ marginBottom: 24 }}>
-            <label style={{ display: 'block', fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: 8 }}>Amount</label>
-            <input
-              type="text"
-              inputMode="decimal"
-              placeholder="0.0"
-              value={sendAmount}
-              onChange={e => setSendAmount(e.target.value)}
-              style={{ width: '100%', padding: '12px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg-secondary)', color: 'white', fontSize: '1.2rem' }}
-            />
-          </div>
-          <button
-            className="btn-outline"
-            onClick={handleSend}
-            style={{ width: '100%', padding: '14px', borderRadius: 12, background: 'var(--cyan-dim)', border: '1px solid var(--cyan)', color: 'var(--cyan)', fontWeight: 600, cursor: 'pointer' }}>
-            Confirm Send
+          <button className="btn-primary btn-block" type="submit" disabled={!sendTo.trim() || !sendAmount.trim()}>
+            Review
           </button>
-        </main>
+        </form>
         {renderModal()}
       </div>
     )
@@ -359,34 +354,17 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
   if (view === 'receive') {
     return (
       <div className="app-container">
-        <header className="header" style={{ justifyContent: 'flex-start', gap: 16 }}>
-          <ArrowLeft size={20} style={{ cursor: 'pointer' }} onClick={() => setView('home')} />
-          <h2 style={{ fontSize: '1.1rem' }}>Receive THDR</h2>
-        </header>
-        <main className="main-content" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
-          <div style={{ padding: 24, background: 'white', borderRadius: 16, marginBottom: 24 }}>
-            {wallet && <QrCode text={wallet.address} />}
+        <PageHeader title="Receive THDR" onBack={() => setView('home')} />
+        <main className="main-content" style={{ alignItems: 'center', gap: 16 }}>
+          <div className="qr-frame">
+            {wallet && <QrCode text={wallet.address} size={184} />}
           </div>
-          <p style={{ color: 'var(--text-secondary)', fontSize: '0.9rem', marginBottom: 8 }}>Your Wallet Address</p>
-          <div
-            style={{
-              background: 'var(--bg-card)',
-              border: '1px solid var(--border-color)',
-              padding: '12px 16px',
-              borderRadius: 12,
-              width: '100%',
-              textAlign: 'center',
-              wordBreak: 'break-all',
-              fontSize: '0.85rem',
-              marginBottom: 24
-            }}
-          >
-            {wallet?.address}
+          <div style={{ textAlign: 'center' }}>
+            <div style={{ fontWeight: 600 }}>Account {wallets.indexOf(wallet) + 1}</div>
+            <div className="muted" style={{ fontSize: 12.5 }}>Only send THDR on {network.name} to this address.</div>
           </div>
-          <button
-            className="btn-primary"
-            onClick={handleCopyAddress}
-            style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
+          <div className="address-box">{wallet?.address}</div>
+          <button className="btn-primary btn-block" onClick={handleCopyAddress} style={{ marginTop: 'auto' }}>
             {copied ? <Check size={18} /> : <Copy size={18} />}
             {copied ? 'Copied!' : 'Copy Address'}
           </button>
@@ -399,46 +377,40 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
   if (view === 'stake') {
     return (
       <div className="app-container">
-        <header className="header" style={{ justifyContent: 'flex-start', gap: 16 }}>
-          <ArrowLeft size={20} style={{ cursor: 'pointer' }} onClick={() => setView('home')} />
-          <h2 style={{ fontSize: '1.1rem' }}>Staking Pools</h2>
-        </header>
+        <PageHeader title="Staking Pool" onBack={() => setView('home')} />
         <main className="main-content">
-          <div style={{ textAlign: 'center', marginBottom: 24 }}>
-            <div className="action-icon" style={{ margin: '0 auto', marginBottom: 16 }}>
-              <Coins size={24} />
+          <div className="stack grow">
+            <div className="callout info">
+              <Info size={16} />
+              <span>Stake THDR in the system staking pool to help secure the network.</span>
             </div>
-            <p style={{ color: 'var(--text-secondary)', fontSize: '0.9rem' }}>Stake THDR in the system staking pool to help secure the network.</p>
-          </div>
-          
-
-          
-          <h3 style={{ fontSize: '1rem', marginBottom: 16 }}>Deposit into Pool</h3>
-
-          <div className="form-group" style={{ marginBottom: 16 }}>
-            <label style={{ display: 'block', fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: 8 }}>Pool Name</label>
-            <div style={{ width: '100%', padding: '12px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg-secondary)', color: poolAddress ? 'var(--cyan)' : 'var(--text-secondary)', fontSize: '1rem', fontWeight: 600 }}>
-              {poolAddress ? 'Thunder System Staking Pool' : 'Detecting StakingPool...'}
+            <div className="list-item boxed">
+              <div className="list-item-left">
+                <div className="list-item-icon" style={{ background: 'var(--cyan-soft)', color: 'var(--cyan)' }}><Coins size={18} /></div>
+                <div style={{ minWidth: 0 }}>
+                  <div className="list-item-title">{poolAddress ? 'Thunder System Staking Pool' : 'Detecting the staking pool…'}</div>
+                  <div className="list-item-subtitle mono">{poolAddress ? shortAddress(poolAddress, 10, 8) : 'Asking the node'}</div>
+                </div>
+              </div>
+            </div>
+            {stakedBalance > 0n && (
+              <div className="field-hint" style={{ padding: '0 4px' }}>
+                <span>You have staked</span><span className="num" style={{ color: 'var(--cyan)' }}>{formatAmount(stakedBalance)} THDR</span>
+              </div>
+            )}
+            <div className="field" style={{ marginTop: 4 }}>
+              <label className="field-label" htmlFor="stake-amount">Amount to deposit</label>
+              <div className="input-affix">
+                <input
+                  id="stake-amount" className="input-field input-lg num" type="text" inputMode="decimal" placeholder="0.0"
+                  value={stakeAmount} onChange={e => setStakeAmount(e.target.value)} autoComplete="off"
+                />
+                <span className="affix">THDR</span>
+              </div>
+              <div className="field-hint"><span>Available</span><span className="num">{balance} THDR</span></div>
             </div>
           </div>
-
-          <div className="form-group" style={{ marginBottom: 24 }}>
-            <label style={{ display: 'block', fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: 8 }}>Amount to Deposit</label>
-            <input
-              type="text"
-              inputMode="decimal"
-              placeholder="0.0"
-              value={stakeAmount}
-              onChange={e => setStakeAmount(e.target.value)}
-              style={{ width: '100%', padding: '12px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg-secondary)', color: 'white', fontSize: '1.2rem' }}
-            />
-            <div style={{ textAlign: 'right', fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: 8 }}>Balance: {balance} THDR</div>
-          </div>
-
-          <button
-            className="btn-outline"
-            onClick={handleDepositPool}
-            style={{ width: '100%', padding: '14px', borderRadius: 12, background: 'var(--cyan-dim)', border: '1px solid var(--cyan)', color: 'var(--cyan)', fontWeight: 600, cursor: 'pointer' }}>
+          <button className="btn-primary btn-block" onClick={handleDepositPool} disabled={!poolAddress || !stakeAmount.trim()}>
             Deposit to Pool
           </button>
         </main>
@@ -447,7 +419,7 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
     )
   }
 
-  if (isLoading) return <div className="app-container" style={{ display: 'flex', justifyContent: 'center', alignItems: 'center' }}>Loading...</div>
+  if (isLoading) return <Loading text="Signing and sending…" />
   if (view === 'settings') {
     return (
       <>
@@ -467,274 +439,192 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
     return <Onboarding onComplete={handleOnboardingComplete} onCancel={() => setView('home')} />
   }
 
-  const displayAddress = `${wallet.address.substring(0, 6)}...${wallet.address.substring(wallet.address.length - 4)}`
+  if (view === 'tx_details' && openTx) {
+    // The list refreshes every few seconds; show the latest copy of this one.
+    const tx = transactions.find(t => t.hash === openTx.tx.hash) ?? openTx.tx
+    return <TxDetails tx={tx} address={wallet.address} network={network} onBack={() => { setView(openTx.from); setOpenTx(null) }} />
+  }
+
+  if (view === 'token_details') {
+    return (
+      <div className="app-container">
+        <PageHeader title="Thunder" onBack={() => setView('home')} />
+        <main className="main-content">
+          <div className="card" style={{ marginBottom: 16 }}>
+            <div className="list-item-left" style={{ marginBottom: 16 }}>
+              <div className="list-item-icon" style={{ width: 44, height: 44 }}><img src="/logo.png" alt="" /></div>
+              <div>
+                <div className="balance-amount" style={{ fontSize: 24 }}>{balance} <span className="symbol">THDR</span></div>
+                {stakedBalance > 0n && <div className="balance-staked">Staked <strong className="num">{formatAmount(stakedBalance)} THDR</strong></div>}
+              </div>
+            </div>
+            <div className="row">
+              <button className="btn-primary btn-sm" onClick={() => setView('send')}><ArrowUpRight size={16} /> Send</button>
+              <button className="btn-outline btn-sm" onClick={() => setView('receive')}><ArrowDownLeft size={16} /> Receive</button>
+            </div>
+          </div>
+          <div className="settings-section" style={{ marginBottom: 0 }}>
+            <h3>History</h3>
+          </div>
+          {renderActivity('No transactions yet')}
+        </main>
+        {renderModal()}
+      </div>
+    )
+  }
+
+  const accountNumber = wallets.indexOf(wallet) + 1
 
   return (
-    <div className="app-container" onClick={() => setShowNetworkDropdown(false)}>
-      {/* Header */}
-      <header className="header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <div style={{ display: 'flex', gap: '8px' }}>
-          <div
-            className="network-selector"
-            onClick={(e) => { e.stopPropagation(); setShowAccountDropdown(!showAccountDropdown); setShowNetworkDropdown(false); }}
-            style={{ background: 'rgba(139, 92, 246, 0.1)', borderColor: 'rgba(139, 92, 246, 0.3)', color: '#b894ff' }}
+    <div className="app-container" onClick={() => { setShowNetworkDropdown(false); setShowAccountDropdown(false) }}>
+      <header className="header">
+        <div style={{ position: 'relative', justifySelf: 'start' }}>
+          <button
+            className="account-pill"
+            aria-haspopup="menu"
+            aria-expanded={showAccountDropdown}
+            onClick={(e) => { e.stopPropagation(); setShowAccountDropdown(!showAccountDropdown); setShowNetworkDropdown(false) }}
           >
-            Account {wallets.indexOf(wallet) + 1}
-            <ChevronDown size={14} style={{ marginLeft: 4 }} />
+            <Avatar address={wallet.address} />
+            Account {accountNumber}
+            <ChevronDown size={14} className="chev" />
+          </button>
 
-            {showAccountDropdown && (
-              <div className="network-dropdown" style={{ left: 0, right: 'auto' }}>
-                {wallets.map((w, idx) => (
-                  <div
-                    key={idx}
-                    className="network-item"
-                    onClick={() => handleSwitchAccount(idx)}
-                    style={{ justifyContent: 'space-between' }}
-                  >
-                    <span>Account {idx + 1}</span>
-                    <span style={{ fontSize: '0.75rem', opacity: 0.6 }}>
-                      {w.address.substring(0, 4)}...{w.address.substring(w.address.length - 4)}
-                    </span>
-                  </div>
-                ))}
+          {showAccountDropdown && (
+            <div className="network-dropdown" role="menu" onClick={e => e.stopPropagation()}>
+              {wallets.map((w, idx) => (
                 <div
-                  className="network-item"
-                  onClick={(e) => { e.stopPropagation(); handleAddAccount(); }}
-                  style={{ borderTop: '1px solid rgba(255,255,255,0.1)', color: 'var(--cyan)', justifyContent: 'center' }}
+                  key={w.address}
+                  role="menuitem"
+                  className={`network-item ${w.address === wallet.address ? 'selected' : ''}`}
+                  onClick={() => handleSwitchAccount(idx)}
                 >
-                  + Add Account
+                  <Avatar address={w.address} small />
+                  <span>Account {idx + 1}</span>
+                  <span className="end mono">{shortAddress(w.address, 4, 4)}</span>
+                  {w.address === wallet.address && <Check size={14} style={{ color: 'var(--accent)' }} />}
                 </div>
+              ))}
+              <div className="dropdown-sep" />
+              <div className="network-item accent" role="menuitem" onClick={() => { void handleAddAccount() }}>
+                <Plus size={16} /> Add Account
               </div>
-            )}
-          </div>
+            </div>
+          )}
         </div>
 
-        <div style={{ display: 'flex', gap: 8 }}>
-        <div className="account-icon" onClick={onLock} title="Lock wallet">
-          <Lock size={16} />
-        </div>
-        <div className="account-icon" onClick={() => setView('settings')} title="Settings" aria-label="Settings">
-          <SettingsIcon size={16} />
-        </div>
+        <div className="header-actions">
+          <button className="icon-btn" onClick={onLock} title="Lock wallet" aria-label="Lock wallet">
+            <Lock size={17} />
+          </button>
+          <button className="icon-btn" onClick={() => setView('settings')} title="Settings" aria-label="Settings">
+            <SettingsIcon size={17} />
+          </button>
         </div>
       </header>
 
-      {/* Dynamic View Rendering */}
-      {view === 'token_details' && (
-        <div className="view-container" style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
-          {/* Header */}
-          <div style={{ display: 'flex', alignItems: 'center', marginBottom: 32, padding: '0 8px' }}>
-            <button
-              onClick={() => setView('home')}
-              style={{ background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '50%', width: 36, height: 36, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-primary)', cursor: 'pointer', transition: 'all 0.2s' }}
-            >
-              <ArrowLeft size={18} />
-            </button>
-            <div style={{ flex: 1, textAlign: 'center', marginRight: 36, fontSize: 16, fontWeight: 600, letterSpacing: '0.5px' }}>
-              Thunder
-            </div>
-          </div>
-
-          {/* Token Info & Balance */}
-          <div style={{ display: 'flex', flexDirection: 'column', padding: '0 20px', marginBottom: 24 }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 16 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                <div style={{
-                  width: 48, height: 48, borderRadius: 16,
-                  background: 'linear-gradient(135deg, rgba(139, 92, 246, 0.2), rgba(0, 229, 255, 0.1))',
-                  border: '1px solid rgba(255, 255, 255, 0.1)',
-                  display: 'flex', alignItems: 'center', justifyContent: 'center',
-                  boxShadow: '0 4px 12px rgba(139, 92, 246, 0.1)'
-                }}>
-                  <img src="/logo.png" alt="Thunder" style={{ width: 28, height: 28 }} />
-                </div>
-                <div>
-                  <div style={{ fontSize: 18, fontWeight: 600, color: '#fff' }}>Thunder</div>
-                  <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>THDR</div>
-                </div>
-              </div>
-              <div style={{ textAlign: 'right' }}>
-                <div style={{ fontSize: 18, fontWeight: 600, color: '#fff' }}>{balance}</div>
-              </div>
-            </div>
-
-            {/* Action Buttons */}
-            <div style={{ display: 'flex', gap: 12 }}>
-              <button
-                style={{ flex: 1, padding: '12px', borderRadius: 12, background: 'var(--cyan-dim)', color: 'var(--cyan)', border: '1px solid rgba(0, 229, 255, 0.2)', fontWeight: 600, fontSize: 14, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6, transition: 'all 0.2s' }}
-                onClick={() => setView('send')}
-              >
-                <SendIcon size={16} /> Send
-              </button>
-              <button
-                style={{ flex: 1, padding: '12px', borderRadius: 12, background: 'rgba(255,255,255,0.05)', color: 'var(--text-primary)', border: '1px solid rgba(255,255,255,0.1)', fontWeight: 600, fontSize: 14, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6, transition: 'all 0.2s' }}
-                onClick={() => setView('receive')}
-              >
-                <ArrowDownToLine size={16} /> Receive
-              </button>
-            </div>
-          </div>
-
-          {/* Activity List */}
-          <div style={{ padding: '0 8px' }}>
-            <h3 style={{ fontSize: 14, textTransform: 'uppercase', letterSpacing: '1px', color: 'var(--text-secondary)', marginBottom: 16, fontWeight: 600 }}>History</h3>
-          </div>
-          <div className="activity-list" style={{ flex: 1, overflowY: 'auto', padding: '0 8px', paddingBottom: 20 }}>
-            {isLoadingActivity && transactions.length === 0 ? (
-              <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '24px 0' }}>
-                Loading activity...
-              </div>
-            ) : transactions.length > 0 ? (
-              renderHistory()
-            ) : (
-              <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '24px 0', background: 'rgba(255,255,255,0.02)', borderRadius: 16 }}>
-                <p>No transactions yet.</p>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {view === 'home' && (
+      <main className="main-content">
         <div className="view-container">
-          <div className="balance-section">
-            <h1 className="balance-amount">{balance} {network.symbol}</h1>
-            {stakedBalance > 0n && (
-              <div style={{ marginTop: 8, fontSize: '0.9rem', color: 'var(--cyan)' }}>
-                Staked: {formatAmount(stakedBalance)} {network.symbol}
-              </div>
-            )}
-            <div style={{ marginTop: 10, opacity: 0.7, fontSize: 12, background: 'rgba(255,255,255,0.05)', padding: '4px 8px', borderRadius: 12, display: 'inline-block' }}>
-              {displayAddress}
-            </div>
-
-            <div style={{ marginTop: 16, display: 'flex', justifyContent: 'center' }}>
+          <section className="balance-section">
+            <div className="balance-top">
               <div
                 className="network-selector"
-                onClick={(e) => { e.stopPropagation(); setShowNetworkDropdown(!showNetworkDropdown); setShowAccountDropdown(false); }}
+                role="button"
+                aria-haspopup="menu"
+                onClick={(e) => { e.stopPropagation(); setShowNetworkDropdown(!showNetworkDropdown); setShowAccountDropdown(false) }}
               >
-                <div className="network-dot"></div>
-                {network.name}
-                <ChevronDown size={14} style={{ marginLeft: 4 }} />
+                <span className="network-dot" />
+                <span className="network-name">{network.name}</span>
+                <ChevronDown size={13} />
 
                 {showNetworkDropdown && (
-                  <div className="network-dropdown" style={{ top: '100%', bottom: 'auto' }}>
-                    <div className="network-item" onClick={() => setShowNetworkDropdown(false)}>
-                      <div className="network-dot" style={{ backgroundColor: 'var(--cyan)' }}></div>
+                  <div className="network-dropdown" role="menu">
+                    <div className="network-item selected" role="menuitem" onClick={() => setShowNetworkDropdown(false)}>
+                      <span className="network-dot" />
                       {network.name}
+                      <Check size={14} style={{ marginLeft: 'auto', color: 'var(--accent)' }} />
                     </div>
                     {/* Shown so people know it is coming; nothing can be sent there yet. */}
-                    <div className="network-item" aria-disabled="true" title="Mainnet is not live yet"
-                      onClick={e => e.stopPropagation()} style={{ opacity: 0.45, cursor: 'not-allowed' }}>
-                      <div className="network-dot" style={{ backgroundColor: 'var(--primary-color)' }}></div>
-                      {MAINNET.name} · coming soon
+                    <div className="network-item" role="menuitem" aria-disabled="true" title="Mainnet is not live yet"
+                      onClick={e => e.stopPropagation()}>
+                      <span className="network-dot off" />
+                      {MAINNET.name}
+                      <span className="end">Coming soon</span>
                     </div>
                   </div>
                 )}
               </div>
+              <button className="chip mono" onClick={(e) => { e.stopPropagation(); handleCopyAddress() }} title="Copy address">
+                {shortAddress(wallet.address)}
+                {copied ? <Check size={12} /> : <Copy size={12} />}
+              </button>
             </div>
-          </div>
 
-          {/* Actions */}
+            <div className="balance-label">Balance</div>
+            <h1 className="balance-amount">{balance} <span className="symbol">{network.symbol}</span></h1>
+            {stakedBalance > 0n && (
+              <div className="balance-staked">
+                Staked <strong className="num">{formatAmount(stakedBalance)} {network.symbol}</strong>
+              </div>
+            )}
+          </section>
+
           <section className="action-buttons">
             <button className="action-btn" onClick={() => setView('send')}>
-              <div className="action-icon">
-                <SendIcon size={20} />
-              </div>
-              <span>Send</span>
+              <span className="action-icon"><ArrowUpRight size={18} /></span>
+              Send
             </button>
             <button className="action-btn" onClick={() => setView('receive')}>
-              <div className="action-icon">
-                <ArrowDownToLine size={20} />
-              </div>
-              <span>Receive</span>
+              <span className="action-icon"><ArrowDownLeft size={18} /></span>
+              Receive
             </button>
             <button className="action-btn" onClick={() => setView('stake')}>
-              <div className="action-icon">
-                <Coins size={20} />
-              </div>
-              <span>Pools</span>
+              <span className="action-icon"><Coins size={18} /></span>
+              Stake
             </button>
           </section>
 
-          {/* Tabs */}
-          <div className="tabs">
-            <div
-              className={`tab ${activeTab === 'tokens' ? 'active' : ''}`}
-              onClick={() => setActiveTab('tokens')}
-            >
-              Tokens
-            </div>
-            <div
-              className={`tab ${activeTab === 'nfts' ? 'active' : ''}`}
-              onClick={() => setActiveTab('nfts')}
-            >
-              NFTs
-            </div>
-            <div
-              className={`tab ${activeTab === 'activity' ? 'active' : ''}`}
-              onClick={() => setActiveTab('activity')}
-            >
-              Activity
-            </div>
+          <div className="tabs" role="tablist">
+            {(['tokens', 'nfts', 'activity'] as const).map(tab => (
+              <div
+                key={tab}
+                role="tab"
+                aria-selected={activeTab === tab}
+                className={`tab ${activeTab === tab ? 'active' : ''}`}
+                onClick={() => setActiveTab(tab)}
+              >
+                {tab === 'tokens' ? 'Tokens' : tab === 'nfts' ? 'NFTs' : 'Activity'}
+              </div>
+            ))}
           </div>
 
-          {/* Tab Content */}
-          <div className="tab-content">
-            {activeTab === 'tokens' && (
-              <div className="token-list">
-                <div
-                  className="list-item"
-                  style={{ cursor: 'pointer' }}
-                  onClick={() => setView('token_details')}
-                >
-                  <div className="list-item-left">
-                    <div className="list-item-icon" style={{ background: 'rgba(139, 92, 246, 0.2)', border: '1px solid rgba(139, 92, 246, 0.3)' }}>
-                      <img src="/logo.png" alt="Thunder" style={{ width: 24, height: 24 }} />
-                    </div>
-                    <div>
-                      <div className="list-item-title">Thunder</div>
-                      <div className="list-item-subtitle">{balance} THDR</div>
-                    </div>
+          {activeTab === 'tokens' && (
+            <div className="token-list">
+              <div className="list-item clickable" onClick={() => setView('token_details')}>
+                <div className="list-item-left">
+                  <div className="list-item-icon"><img src="/logo.png" alt="" /></div>
+                  <div>
+                    <div className="list-item-title">Thunder</div>
+                    <div className="list-item-subtitle">{network.name}</div>
                   </div>
-                  {stakedBalance > 0n && (
-                    <div className="list-item-right">
-                      <div className="list-item-subtitle">Staked</div>
-                      <div className="list-item-title">{formatAmount(stakedBalance, 4)}</div>
-                    </div>
-                  )}
+                </div>
+                <div className="list-item-right">
+                  <div className="list-item-title num">{balance} THDR</div>
+                  {stakedBalance > 0n && <div className="list-item-subtitle num">{formatAmount(stakedBalance, 4)} staked</div>}
                 </div>
               </div>
-            )}
+            </div>
+          )}
 
-            {activeTab === 'nfts' && (
-              <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '24px 0' }}>
-                <LayoutGrid size={32} style={{ opacity: 0.5, marginBottom: 8 }} />
-                <p>No NFTs found.</p>
-                <p style={{ fontSize: '0.8rem', opacity: 0.7 }}>NFTs are not supported by this wallet yet.</p>
-              </div>
-            )}
+          {activeTab === 'nfts' && (
+            <Empty icon={<LayoutGrid size={20} />} title="No NFTs yet">NFTs are not supported by this wallet yet.</Empty>
+          )}
 
-            {activeTab === 'activity' && (
-              <div className="activity-list">
-                {isLoadingActivity ? (
-                  <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '24px 0' }}>
-                    Loading activity...
-                  </div>
-                ) : transactions.length > 0 ? (
-                  renderHistory()
-                ) : (
-                  <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '24px 0' }}>
-                    <p>No recent activity.</p>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
+          {activeTab === 'activity' && renderActivity('No recent activity')}
+
         </div>
-      )}
+      </main>
 
-      
       {renderModal()}
     </div>
   )

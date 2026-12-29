@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
-import { LockKeyhole } from 'lucide-react'
+import { AlertTriangle } from 'lucide-react'
 import Onboarding from './Onboarding'
+import { Loading } from './ui'
 import type { Account } from './lib/keys'
 import {
   MIN_PASSWORD_LENGTH, absorbLegacy, createVault, isUnlocked, loadAccounts, lock, readLegacyAccounts, touch, unlock, vaultExists,
@@ -71,11 +72,15 @@ export default function Gate({ children }: { children: (controls: GateControls) 
 
   switch (state.stage) {
     case 'loading':
-      return <div className="app-container" style={{ display: 'flex', justifyContent: 'center', alignItems: 'center' }}>Loading...</div>
+      return <Loading />
     case 'broken':
       return (
-        <div className="app-container" style={{ padding: 24 }}>
-          <p>Could not open the wallet data on this device: {state.message}. Nothing was deleted.</p>
+        <div className="app-container">
+          <div className="centered">
+            <div className="modal-icon-container error"><AlertTriangle size={24} /></div>
+            <h2 className="brand-title" style={{ fontSize: 18 }}>Could not open the wallet</h2>
+            <p className="muted">Could not open the wallet data on this device: {state.message}. Nothing was deleted.</p>
+          </div>
         </div>
       )
     case 'onboarding':
@@ -100,8 +105,8 @@ export default function Gate({ children }: { children: (controls: GateControls) 
     case 'locked':
       return (
         <PasswordForm
-          title="Wallet locked"
-          text="Enter your password to continue."
+          title="Welcome back"
+          text="Enter your password to unlock the wallet."
           action="Unlock"
           onSubmit={async password => {
             const accounts = await unlock(password)
@@ -144,25 +149,30 @@ function PasswordForm({ title, text, action, confirm = false, onSubmit }: Passwo
   }
 
   return (
-    <div className="app-container" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '32px 24px' }}>
-      <form onSubmit={submit} style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 16 }}>
-        <LockKeyhole size={40} color="var(--cyan)" style={{ alignSelf: 'center' }} />
-        <h2 style={{ textAlign: 'center' }}>{title}</h2>
-        <p style={{ color: 'var(--text-secondary)', textAlign: 'center', fontSize: 14 }}>{text}</p>
-        <input
-          className="input-field" type="password" placeholder="Password" aria-label="Password" autoFocus
-          autoComplete={confirm ? 'new-password' : 'current-password'}
-          value={password} onChange={e => setPassword(e.target.value)}
-        />
-        {confirm && (
+    <div className="app-container">
+      <form onSubmit={submit} className="main-content" style={{ padding: '28px 24px 24px' }}>
+        <div className="centered" style={{ padding: '8px 0 24px', flex: 'none' }}>
+          <img src="/logo.png" alt="" className="brand-logo" />
+          <h2 className="brand-title" style={{ marginTop: 8 }}>{title}</h2>
+          <p className="brand-sub">{text}</p>
+        </div>
+        <div className="stack grow">
           <input
-            className="input-field" type="password" placeholder="Repeat password" aria-label="Repeat password"
-            autoComplete="new-password" value={repeat} onChange={e => setRepeat(e.target.value)}
+            className="input-field" type="password" placeholder="Password" aria-label="Password" autoFocus
+            autoComplete={confirm ? 'new-password' : 'current-password'}
+            value={password} onChange={e => setPassword(e.target.value)}
           />
-        )}
-        {error && <p role="alert" style={{ color: '#ff4d4f', fontSize: 13 }}>{error}</p>}
-        <button className="btn-primary" type="submit" disabled={busy || !password}>
-          {busy ? 'Please wait...' : action}
+          {confirm && (
+            <input
+              className="input-field" type="password" placeholder="Repeat password" aria-label="Repeat password"
+              autoComplete="new-password" value={repeat} onChange={e => setRepeat(e.target.value)}
+            />
+          )}
+          {confirm && !error && <p className="field-hint">At least {MIN_PASSWORD_LENGTH} characters.</p>}
+          {error && <p role="alert" className="status bad">{error}</p>}
+        </div>
+        <button className="btn-primary btn-block" type="submit" disabled={busy || !password}>
+          {busy ? 'Please wait…' : action}
         </button>
       </form>
     </div>

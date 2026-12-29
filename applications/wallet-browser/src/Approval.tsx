@@ -1,11 +1,19 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
+import { Globe, Info } from 'lucide-react'
 import { formatAmount } from './lib/amount'
 import { TESTNET, loadTestnet, maxFee, sendTx } from './lib/chain'
 import { connectSite, connectedAddress, getPending, savePending, settle, toTxRequest, type PendingRequest } from './lib/dapp'
 import type { Account } from './lib/keys'
+import { Avatar } from './ui'
 
-const row = { marginBottom: 16, overflowWrap: 'anywhere' as const }
-const label = { display: 'block', fontSize: 12, color: 'var(--text-secondary)', marginBottom: 4 }
+function Detail({ label, children, mono = false }: { label: string; children: ReactNode; mono?: boolean }) {
+  return (
+    <div className="detail-row">
+      <span className="detail-label">{label}</span>
+      <span className={`detail-value${mono ? ' mono' : ''}`}>{children}</span>
+    </div>
+  )
+}
 
 /** The window opened by background.ts when a site asks for something. */
 export default function Approval({ id, accounts }: { id: string; accounts: Account[] }) {
@@ -30,7 +38,14 @@ export default function Approval({ id, accounts }: { id: string; accounts: Accou
 
   if (request === undefined) return null
   if (request === null) {
-    return <div className="app-container" style={{ padding: 24 }}>This request is no longer waiting for approval.</div>
+    return (
+      <div className="app-container">
+        <div className="centered">
+          <div className="empty-icon"><Info size={20} /></div>
+          <p className="muted">This request is no longer waiting for approval.</p>
+        </div>
+      </div>
+    )
   }
 
   const answer = async (result: { result: unknown } | { error: string }) => {
@@ -56,24 +71,34 @@ export default function Approval({ id, accounts }: { id: string; accounts: Accou
 
   const tx = request.tx && toTxRequest(request.tx)
   return (
-    <div className="app-container" style={{ padding: 24, display: 'flex', flexDirection: 'column' }}>
-      <h2 style={{ marginBottom: 24 }}>{tx ? 'Approve transaction' : 'Connect to this site?'}</h2>
-      <div style={{ flex: 1, overflowY: 'auto' }}>
-        <div style={row}><span style={label}>Site</span><strong>{request.origin}</strong></div>
+    <div className="app-container">
+      <header className="header" style={{ gridTemplateColumns: '1fr' }}>
+        <h2 className="header-title">{tx ? 'Approve transaction' : 'Connect to this site?'}</h2>
+      </header>
+      <main className="main-content" style={{ gap: 14 }}>
+        <div className="site-badge">
+          <span className="site-icon"><Globe size={16} /></span>
+          <span>{request.origin}</span>
+        </div>
         {tx ? (
           <>
-            <div style={row}><span style={label}>Action</span>{tx.functionName ? `Run contract function "${tx.functionName}"` : 'Send THDR'}</div>
-            <div style={row}><span style={label}>To</span>{tx.to}</div>
-            <div style={row}><span style={label}>Amount</span>{formatAmount(tx.value)} THDR</div>
-            <div style={row}><span style={label}>Network fee, at most</span>{formatAmount(maxFee(tx.kind))} THDR on {network.name}</div>
-            <div style={row}><span style={label}>From</span>{account?.address ?? 'The connected account is no longer in this wallet.'}</div>
+            <div style={{ textAlign: 'center', padding: '6px 0' }}>
+              <div className="balance-label">{tx.functionName ? 'Value sent with the call' : 'Amount'}</div>
+              <div className="balance-amount" style={{ fontSize: 28 }}>{formatAmount(tx.value)} <span className="symbol">THDR</span></div>
+            </div>
+            <div className="detail-list">
+              <Detail label="Action">{tx.functionName ? `Run contract function "${tx.functionName}"` : 'Send THDR'}</Detail>
+              <Detail label="To" mono>{tx.to}</Detail>
+              <Detail label="From" mono>{account?.address ?? 'The connected account is no longer in this wallet.'}</Detail>
+              <Detail label="Network fee, at most">{formatAmount(maxFee(tx.kind))} THDR on {network.name}</Detail>
+            </div>
           </>
         ) : (
           <>
-            <div style={row}>
-              <label style={label} htmlFor="account">Account</label>
+            <div className="field">
+              <label className="field-label" htmlFor="account">Account</label>
               <select
-                id="account" className="input-field" style={{ width: '100%' }} value={account?.address}
+                id="account" className="input-field" value={account?.address}
                 onChange={e => setAccount(accounts.find(a => a.address === e.target.value))}
               >
                 {accounts.map((a, i) => (
@@ -81,15 +106,24 @@ export default function Approval({ id, accounts }: { id: string; accounts: Accou
                 ))}
               </select>
             </div>
-            <p style={{ color: 'var(--text-secondary)', fontSize: 14 }}>
-              The site will see this address and can ask you to approve transactions. It cannot send anything by itself.
-            </p>
+            {account && (
+              <div className="list-item boxed">
+                <div className="list-item-left">
+                  <Avatar address={account.address} />
+                  <span className="mono" style={{ overflowWrap: 'anywhere', fontSize: 12 }}>{account.address}</span>
+                </div>
+              </div>
+            )}
+            <div className="callout info">
+              <Info size={16} />
+              <span>The site will see this address and can ask you to approve transactions. It cannot send anything by itself.</span>
+            </div>
           </>
         )}
-      </div>
-      <div style={{ display: 'flex', gap: 12, marginTop: 16 }}>
-        <button className="btn-outline" style={{ flex: 1 }} disabled={busy} onClick={() => answer({ error: 'User rejected the request' })}>Reject</button>
-        <button className="btn-primary" style={{ flex: 1 }} disabled={busy || !account} onClick={approve}>{busy ? 'Working...' : tx ? 'Approve' : 'Connect'}</button>
+      </main>
+      <div className="footer-bar row">
+        <button className="btn-outline" disabled={busy} onClick={() => answer({ error: 'User rejected the request' })}>Reject</button>
+        <button className="btn-primary" disabled={busy || !account} onClick={approve}>{busy ? 'Working…' : tx ? 'Approve' : 'Connect'}</button>
       </div>
     </div>
   )

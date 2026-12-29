@@ -167,10 +167,23 @@ export interface HistoryEntry {
   /** success, failed, or unknown for transactions from before nodes kept
    *  outcomes. A failed transaction still cost its fee. */
   status: 'success' | 'failed' | 'unknown'
+  nonce: number | null
+  gas_limit: bigint | null
+  gas_price: bigint | null
+  /** Known only where the node recorded how the transaction ran. */
+  gas_used: bigint | null
+  /** nano-THDR actually paid; null where the node did not record it. */
+  fee: bigint | null
+  /** Why a failed transaction was rolled back. */
+  error: string | null
+  /** The address a ContractDeploy created. */
+  contract_address: string | null
 }
 
 /** The most the node returns for one address. */
 export const MAX_HISTORY = 100
+
+const optionalBig = (v: string | number | null | undefined) => (v == null ? null : BigInt(v))
 
 /** Recent transactions of `address`, newest first, as recorded by the node. */
 export async function fetchHistory(network: Network, address: string, limit = 50): Promise<HistoryEntry[]> {
@@ -185,5 +198,12 @@ export async function fetchHistory(network: Network, address: string, limit = 50
     block_height: Number(tx.block_height),
     timestamp: Number(tx.timestamp),
     status: tx.status === 'success' || tx.status === 'failed' ? tx.status : 'unknown',
+    nonce: tx.nonce == null ? null : Number(tx.nonce),
+    gas_limit: optionalBig(tx.gas_limit),
+    gas_price: optionalBig(tx.gas_price),
+    gas_used: optionalBig(tx.gas_used),
+    fee: optionalBig(tx.fee),
+    error: tx.error == null ? null : String(tx.error),
+    contract_address: tx.contract_address == null ? null : String(tx.contract_address),
   }))
 }

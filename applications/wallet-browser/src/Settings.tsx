@@ -1,9 +1,11 @@
-import { useEffect, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
-import { ArrowLeft } from 'lucide-react'
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { CheckCircle2, Globe, ShieldAlert, XCircle } from 'lucide-react'
 import { TESTNET, checkServiceUrl, permissionFor, resetTestnet, rpc, saveTestnet, type Network } from './lib/chain'
 import { connectedSites, disconnectSite } from './lib/dapp'
 import type { Account } from './lib/keys'
 import { MIN_PASSWORD_LENGTH, changePassword, revealAccounts } from './lib/vault'
+import { PageHeader } from './ui'
+import { shortAddress } from './lib/display'
 
 interface SettingsProps {
   wallet: Account
@@ -16,30 +18,23 @@ interface SettingsProps {
 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : 'Something went wrong')
 
-const input: CSSProperties = {
-  width: '100%', padding: '10px 12px', borderRadius: 8, border: '1px solid var(--border)',
-  background: 'var(--bg-secondary)', color: 'white', marginBottom: 8, fontSize: '0.9rem',
-}
-const button: CSSProperties = {
-  padding: '10px 14px', borderRadius: 10, background: 'var(--cyan-dim)', border: '1px solid var(--cyan)',
-  color: 'var(--cyan)', fontWeight: 600, cursor: 'pointer', fontSize: '0.85rem',
-}
-const quiet: CSSProperties = { ...button, background: 'transparent', border: '1px solid var(--border)', color: 'var(--text-primary)' }
-const danger: CSSProperties = { ...button, background: 'rgba(255, 77, 79, 0.1)', border: '1px solid rgba(255, 77, 79, 0.4)', color: '#ff4d4f' }
-const note: CSSProperties = { fontSize: '0.8rem', color: 'var(--text-secondary)', marginBottom: 10, lineHeight: 1.4 }
-
-function Section({ title, children }: { title: string; children: ReactNode }) {
+function Section({ title, danger = false, children }: { title: string; danger?: boolean; children: ReactNode }) {
   return (
-    <section style={{ marginBottom: 28 }}>
-      <h3 style={{ fontSize: 13, textTransform: 'uppercase', letterSpacing: '1px', color: 'var(--text-secondary)', marginBottom: 12 }}>{title}</h3>
-      {children}
+    <section className={`settings-section${danger ? ' danger' : ''}`}>
+      <h3>{title}</h3>
+      <div className="card stack">{children}</div>
     </section>
   )
 }
 
 function Result({ value }: { value: { ok: boolean; text: string } | null }) {
   if (!value) return null
-  return <p role="status" style={{ fontSize: '0.8rem', marginTop: 4, color: value.ok ? 'var(--cyan)' : '#ff4d4f', overflowWrap: 'anywhere' }}>{value.text}</p>
+  return (
+    <p role="status" className={`status ${value.ok ? 'ok' : 'bad'}`}>
+      {value.ok ? <CheckCircle2 size={14} /> : <XCircle size={14} />}
+      <span>{value.text}</span>
+    </p>
+  )
 }
 
 /** The sites that can see an account, and a way to cut them off. */
@@ -49,18 +44,21 @@ function ConnectedSites({ wallets }: { wallets: Account[] }) {
   useEffect(() => { void refresh() }, [])
 
   if (!sites) return null
-  if (sites.length === 0) return <p style={note}>No site is connected. A site has to ask, and you approve, before it can see an address.</p>
+  if (sites.length === 0) return <p className="note">No site is connected. A site has to ask, and you approve, before it can see an address.</p>
   return (
-    <div>
+    <div style={{ margin: '-4px -8px' }}>
       {sites.map(site => {
         const index = wallets.findIndex(w => w.address === site.address)
         return (
-          <div key={site.origin} className="list-item" style={{ gap: 8 }}>
-            <div style={{ minWidth: 0 }}>
-              <div className="list-item-title" style={{ overflowWrap: 'anywhere' }}>{site.origin}</div>
-              <div className="list-item-subtitle">sees {index >= 0 ? `Account ${index + 1}` : site.address}</div>
+          <div key={site.origin} className="list-item" style={{ padding: '8px' }}>
+            <div className="list-item-left">
+              <div className="list-item-icon" style={{ width: 32, height: 32, borderRadius: 9 }}><Globe size={16} /></div>
+              <div style={{ minWidth: 0 }}>
+                <div className="list-item-title" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', fontSize: 13 }}>{site.origin}</div>
+                <div className="list-item-subtitle">sees {index >= 0 ? `Account ${index + 1}` : shortAddress(site.address)}</div>
+              </div>
             </div>
-            <button style={quiet} onClick={async () => { await disconnectSite(site.origin); await refresh() }}>
+            <button className="btn-outline btn-sm" onClick={async () => { await disconnectSite(site.origin); await refresh() }}>
               Disconnect
             </button>
           </div>
@@ -102,36 +100,39 @@ function Backup({ wallet }: { wallet: Account }) {
   if (secret) {
     return (
       <div>
-        <p style={{ ...note, color: '#ffb400' }}>
-          Anyone who sees this can take everything in the account. Write it down offline; never paste it into a website.
-        </p>
-        <div data-testid="secret" className="mono" style={{ padding: 12, borderRadius: 8, background: 'var(--bg-secondary)', border: '1px solid var(--border)', overflowWrap: 'anywhere', marginBottom: 10, userSelect: 'all' }}>
+        <div className="callout warning" style={{ marginBottom: 10 }}>
+          <ShieldAlert size={16} />
+          <span>Anyone who sees this can take everything in the account. Write it down offline; never paste it into a website.</span>
+        </div>
+        <div data-testid="secret" className="secret-box" style={{ marginBottom: 10 }}>
           {secret}
         </div>
-        <button style={quiet} onClick={() => { setSecret(null); setWhat(null) }}>Hide</button>
+        <button className="btn-outline btn-sm" onClick={() => { setSecret(null); setWhat(null) }}>Hide</button>
       </div>
     )
   }
   if (what) {
     return (
-      <form onSubmit={reveal}>
-        <p style={note}>Enter your password to show the {what === 'phrase' ? 'recovery phrase' : 'private key'} of this account.</p>
-        <input style={input} type="password" autoComplete="current-password" placeholder="Password" value={password} onChange={e => setPassword(e.target.value)} autoFocus />
-        <div style={{ display: 'flex', gap: 8 }}>
-          <button type="submit" style={button}>Show</button>
-          <button type="button" style={quiet} onClick={() => { setWhat(null); setResult(null) }}>Cancel</button>
+      <form onSubmit={reveal} className="stack">
+        <p className="note">Enter your password to show the {what === 'phrase' ? 'recovery phrase' : 'private key'} of this account.</p>
+        <input className="input-field" type="password" autoComplete="current-password" placeholder="Password" value={password} onChange={e => setPassword(e.target.value)} autoFocus />
+        <div className="row">
+          <button type="submit" className="btn-primary btn-sm" disabled={!password}>Show</button>
+          <button type="button" className="btn-outline btn-sm" onClick={() => { setWhat(null); setResult(null) }}>Cancel</button>
         </div>
         <Result value={result} />
       </form>
     )
   }
   return (
-    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-      {wallet.mnemonic
-        ? <button style={quiet} onClick={() => setWhat('phrase')}>Show recovery phrase</button>
-        : <p style={note}>This account was imported from a private key; it has no recovery phrase.</p>}
-      <button style={quiet} onClick={() => setWhat('key')}>Show private key</button>
-    </div>
+    <>
+      <p className="note">Needs your password. Nobody from Thunder will ever ask you for these.</p>
+      {!wallet.mnemonic && <p className="note">This account was imported from a private key; it has no recovery phrase.</p>}
+      <div className="row">
+        {wallet.mnemonic && <button className="btn-outline btn-sm" onClick={() => setWhat('phrase')}>Show recovery phrase</button>}
+        <button className="btn-outline btn-sm" onClick={() => setWhat('key')}>Show private key</button>
+      </div>
+    </>
   )
 }
 
@@ -158,11 +159,11 @@ function ChangePassword() {
   }
 
   return (
-    <form onSubmit={submit}>
-      <input style={input} type="password" autoComplete="current-password" placeholder="Current password" value={current} onChange={e => setCurrent(e.target.value)} />
-      <input style={input} type="password" autoComplete="new-password" placeholder={`New password (at least ${MIN_PASSWORD_LENGTH} characters)`} value={next} onChange={e => setNext(e.target.value)} />
-      <input style={input} type="password" autoComplete="new-password" placeholder="Repeat the new password" value={repeat} onChange={e => setRepeat(e.target.value)} />
-      <button type="submit" style={button} disabled={busy}>{busy ? 'Changing…' : 'Change password'}</button>
+    <form onSubmit={submit} className="stack">
+      <input className="input-field" type="password" autoComplete="current-password" placeholder="Current password" value={current} onChange={e => setCurrent(e.target.value)} />
+      <input className="input-field" type="password" autoComplete="new-password" placeholder={`New password (at least ${MIN_PASSWORD_LENGTH} characters)`} value={next} onChange={e => setNext(e.target.value)} />
+      <input className="input-field" type="password" autoComplete="new-password" placeholder="Repeat the new password" value={repeat} onChange={e => setRepeat(e.target.value)} />
+      <button type="submit" className="btn-primary btn-sm" style={{ alignSelf: 'flex-start' }} disabled={busy || !current || !next}>{busy ? 'Changing…' : 'Change password'}</button>
       <Result value={result} />
     </form>
   )
@@ -209,18 +210,22 @@ function TestnetNode({ testnet, onChange }: { testnet: Network; onChange: (netwo
   }
 
   return (
-    <form onSubmit={save}>
-      <label style={note} htmlFor="rpc">Node (JSON-RPC)</label>
-      <input id="rpc" style={input} value={rpcUrl} onChange={e => setRpcUrl(e.target.value)} spellCheck={false} />
-      <label style={note} htmlFor="explorer">ThunderScan</label>
-      <input id="explorer" style={input} value={explorerUrl} onChange={e => setExplorerUrl(e.target.value)} spellCheck={false} />
-      <p style={note}>
+    <form onSubmit={save} className="stack">
+      <div className="field">
+        <label className="field-label" htmlFor="rpc">Node (JSON-RPC)</label>
+        <input id="rpc" className="input-field mono" value={rpcUrl} onChange={e => setRpcUrl(e.target.value)} spellCheck={false} />
+      </div>
+      <div className="field">
+        <label className="field-label" htmlFor="explorer">ThunderScan</label>
+        <input id="explorer" className="input-field mono" value={explorerUrl} onChange={e => setExplorerUrl(e.target.value)} spellCheck={false} />
+      </div>
+      <p className="note">
         Transactions are always signed for chain {String(TESTNET.chainId)}, whichever node you choose. Use https:// for any node
         that is not on this computer.
       </p>
-      <div style={{ display: 'flex', gap: 8 }}>
-        <button type="submit" style={button}>Save</button>
-        <button type="button" style={quiet} onClick={reset}>Use default</button>
+      <div className="row">
+        <button type="submit" className="btn-primary btn-sm">Save</button>
+        <button type="button" className="btn-outline btn-sm" onClick={reset}>Use default</button>
       </div>
       <Result value={result} />
     </form>
@@ -244,11 +249,8 @@ export default function Settings({ wallet, wallets, testnet, onTestnetChange, on
   const number = wallets.indexOf(wallet) + 1
   return (
     <div className="app-container">
-      <header className="header" style={{ justifyContent: 'flex-start', gap: 16 }}>
-        <ArrowLeft size={20} style={{ cursor: 'pointer' }} onClick={onBack} aria-label="Back" />
-        <h2 style={{ fontSize: '1.1rem' }}>Settings</h2>
-      </header>
-      <main className="main-content" style={{ overflowY: 'auto' }}>
+      <PageHeader title="Settings" onBack={onBack} />
+      <main className="main-content">
         <Section title="Connected sites">
           <ConnectedSites wallets={wallets} />
         </Section>
@@ -261,9 +263,9 @@ export default function Settings({ wallet, wallets, testnet, onTestnetChange, on
         <Section title="Testnet node">
           <TestnetNode testnet={testnet} onChange={onTestnetChange} />
         </Section>
-        <Section title={`Remove Account ${number}`}>
-          <p style={note}>Removes the account from this device and disconnects its sites. Only its recovery phrase or private key can bring it back.</p>
-          <button style={danger} onClick={onRemoveAccount}>Remove Account {number}</button>
+        <Section title={`Remove Account ${number}`} danger>
+          <p className="note">Removes the account from this device and disconnects its sites. Only its recovery phrase or private key can bring it back.</p>
+          <button className="btn-danger btn-sm" style={{ alignSelf: 'flex-start' }} onClick={onRemoveAccount}>Remove Account {number}</button>
         </Section>
       </main>
     </div>

@@ -180,7 +180,8 @@ describe('vault', () => {
 describe('history', () => {
   it('reads the node history with exact amounts', async () => {
     const body = '{"jsonrpc":"2.0","id":1,"result":{"transactions":[' +
-      '{"hash":"0xab","from":"0x01","to":"0x02","value":18446744073709551615,"kind":"Transfer","block_height":7,"timestamp":3,"status":"failed"},' +
+      '{"hash":"0xab","from":"0x01","to":"0x02","value":18446744073709551615,"kind":"ContractCall","block_height":7,"timestamp":3,"status":"failed",' +
+      '"nonce":4,"gas_limit":200000,"gas_price":1,"gas_used":21000,"fee":"21000","error":"target is not a contract","contract_address":null},' +
       '{"hash":"0xcd","from":"0x01","to":"0x02","value":"5","kind":"Transfer","block_height":6,"timestamp":2}]}}'
     const fetchMock = vi.fn(async () => new Response(body))
     vi.stubGlobal('fetch', fetchMock)
@@ -192,6 +193,10 @@ describe('history', () => {
       // Amounts as strings (newer nodes) read the same; no status means unknown.
       expect(history[1].value).toBe(5n)
       expect(history[1].status).toBe('unknown')
+      // What the details screen shows: the cost, and why it failed.
+      expect(history[0]).toMatchObject({ nonce: 4, gas_limit: 200000n, gas_used: 21000n, fee: 21000n, error: 'target is not a contract', contract_address: null })
+      // Older nodes left these out: unknown, not zero.
+      expect(history[1]).toMatchObject({ nonce: null, gas_used: null, fee: null, error: null })
       expect(formatAmount(history[0].value, 4)).toBe('18,446,744,073.7095')
       const sent = JSON.parse((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body as string)
       expect(sent.method).toBe('thunder_getTransactionsByAddress')
