@@ -4,7 +4,16 @@
 //  A thin wrapper around `rocksdb` providing a clean key-value API.
 // ---------------------------------------------------------------------------
 
-use rocksdb::{Direction, IteratorMode, Options, WriteBatch, WriteOptions, DB};
+use rocksdb::{
+    BlockBasedOptions, Cache, Direction, IteratorMode, Options, WriteBatch, WriteOptions, DB,
+};
+
+/// Bloom filter bits per key: about 1% of lookups for a key that is not
+/// stored still read a block.
+const BLOOM_BITS_PER_KEY: f64 = 10.0;
+
+/// Bytes of recently read blocks kept in memory, per database.
+const BLOCK_CACHE_BYTES: usize = 256 << 20;
 
 /// Persistent key-value storage backed by RocksDB.
 pub struct Storage {
@@ -18,7 +27,13 @@ impl Storage {
 
         let mut opts = Options::default();
         opts.create_if_missing(true);
-        // Additional optimizations for high throughput can be added to `opts` here.
+        // Keys are mostly hashes, looked up at random, and many lookups are
+        // for one not stored yet (is this transaction new?). Without a filter
+        // each of those reads blocks of every table from disk.
+        let mut table = BlockBasedOptions::default();
+        table.set_bloom_filter(BLOOM_BITS_PER_KEY, false);
+        table.set_block_cache(&Cache::new_lru_cache(BLOCK_CACHE_BYTES));
+        opts.set_block_based_table_factory(&table);
 
         let db = DB::open(&opts, path).expect("failed to open RocksDB");
         Self { db }
@@ -108,7 +123,8 @@ impl Storage {
 
     /// Check whether a key exists.
     pub fn contains(&self, key: &[u8]) -> bool {
-        self.db.get(key).unwrap_or(None).is_some()
+        // Pinned: the value is not copied out.
+        self.db.get_pinned(key).unwrap_or(None).is_some()
     }
 
     /// Force a flush to disk. (RocksDB flushes atomically)
@@ -203,5 +219,29 @@ mod tests {
         assert!(!store.contains(b"key4"));
         store.put(b"key4", b"val");
         assert!(store.contains(b"key4"));
+    }
+
+    /// Keys in tables on disk (where the bloom filter answers), also after
+    /// the database is opened again: every stored key is found, and none of
+    /// the others.
+    #[test]
+    fn test_contains_in_flushed_tables() {
+        let dir = std::env::temp_dir().join(format!("thunder_rocks_{}", rand::random::<u64>()));
+        let path = dir.to_str().unwrap();
+        let key = |i: u32| crate::crypto::hash_sha3_256(&i.to_le_bytes()).to_vec();
+        {
+            let store = Storage::new(path);
+            for part in 0..4u32 {
+                let writes: Vec<_> = (part * 500..(part + 1) * 500)
+                    .map(|i| (key(i), Some(vec![i as u8; 100])))
+                    .collect();
+                store.write_batch(&writes);
+                store.flush();
+            }
+        }
+        let store = Storage::new(path);
+        assert!((0..2000).all(|i| store.contains(&key(i))));
+        assert!((2000..6000).all(|i| !store.contains(&key(i))));
+        assert_eq!(store.get(&key(7)), Some(vec![7; 100]));
     }
 }
