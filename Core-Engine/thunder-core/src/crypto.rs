@@ -18,6 +18,8 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use sha3::Sha3_256;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, RwLock};
 
 // ── Constants ──────────────────────────────────────────────────────────────
 
@@ -176,41 +178,103 @@ pub fn address_from_public_key(public_key: &PublicKey) -> Address {
     hash_sha3_256(public_key)
 }
 
+/// A hybrid public key, parsed: the Ed25519 point decompressed, and the
+/// ML-DSA-65 key hashed and transformed (NTT) for verification.
+struct ParsedKey {
+    ed: VerifyingKey,
+    pq: ml_dsa_65::PublicKey,
+}
+
+/// Parse a hybrid public key; `None` if either part is not a valid key.
+fn parse_key(public_key: &[u8]) -> Option<ParsedKey> {
+    if public_key.len() != HYBRID_PUBLIC_KEY_LEN {
+        return None;
+    }
+    let (ed_pk_bytes, pq_pk_slice) = public_key.split_at(ED25519_PUBLIC_KEY_LEN);
+    let ed_pk_arr: [u8; ED25519_PUBLIC_KEY_LEN] = ed_pk_bytes.try_into().ok()?;
+    let pq_pk_arr: [u8; ML_DSA_65_PUBLIC_KEY_LEN] = pq_pk_slice.try_into().ok()?;
+    Some(ParsedKey {
+        ed: VerifyingKey::from_bytes(&ed_pk_arr).ok()?,
+        pq: ml_dsa_65::PublicKey::try_from_bytes(pq_pk_arr).ok()?,
+    })
+}
+
+/// Parsed keys by their full bytes.
+type KeyShard = RwLock<HashMap<Box<[u8]>, Arc<ParsedKey>>>;
+
+/// Recently used public keys, parsed, by their full bytes. Parsing an
+/// ML-DSA-65 key costs about a sixth of a verification, and the same senders
+/// and validators sign again and again. Lookups compare every byte of the
+/// key, so a cached key is only ever used for exactly that key; an attacker
+/// with many keys only pushes others out, back to parsing each time. At most
+/// `shards * per_shard` keys (about 8 KB each) are kept.
+struct KeyCache {
+    shards: Vec<KeyShard>,
+    per_shard: usize,
+}
+
+impl KeyCache {
+    fn new(shards: usize, per_shard: usize) -> Self {
+        Self {
+            shards: (0..shards).map(|_| Default::default()).collect(),
+            per_shard,
+        }
+    }
+
+    /// The parsed `public_key`, from the cache or parsed now (and kept, if
+    /// valid).
+    fn get(&self, public_key: &[u8]) -> Option<Arc<ParsedKey>> {
+        let shard = &self.shards[usize::from(*public_key.first()?) % self.shards.len()];
+        let cached = shard
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(public_key)
+            .cloned();
+        if cached.is_some() {
+            return cached;
+        }
+        let parsed = Arc::new(parse_key(public_key)?);
+        let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= self.per_shard {
+            // Any one: keys are hashed with a random seed, so an attacker
+            // cannot pick which.
+            if let Some(old) = map.keys().next().cloned() {
+                map.remove(&old);
+            }
+        }
+        map.insert(public_key.into(), parsed.clone());
+        Some(parsed)
+    }
+}
+
+/// 16 shards of 512: up to 8192 keys, about 64 MB.
+static KEY_CACHE: LazyLock<KeyCache> = LazyLock::new(|| KeyCache::new(16, 512));
+
 /// Verify a hybrid signature (`Ed25519 || ML-DSA-65`): BOTH signatures must be valid.
 pub fn verify_signature(public_key: &PublicKey, message: &[u8], signature: &Signature) -> bool {
+    verify_with(&KEY_CACHE, public_key, message, signature)
+}
+
+fn verify_with(cache: &KeyCache, public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     if public_key.len() != HYBRID_PUBLIC_KEY_LEN || signature.len() != HYBRID_SIGNATURE_LEN {
         return false;
     }
-
-    let (ed_pk_bytes, pq_pk_slice) = public_key.split_at(ED25519_PUBLIC_KEY_LEN);
+    let Some(key) = cache.get(public_key) else {
+        return false;
+    };
     let (ed_sig_bytes, pq_sig_slice) = signature.split_at(ED25519_SIGNATURE_LEN);
-
-    let Ok(ed_pk_arr): Result<[u8; ED25519_PUBLIC_KEY_LEN], _> = ed_pk_bytes.try_into() else {
-        return false;
-    };
-    let Ok(ed_vk) = VerifyingKey::from_bytes(&ed_pk_arr) else {
-        return false;
-    };
     let Ok(ed_sig) = ed25519_dalek::Signature::from_slice(ed_sig_bytes) else {
         return false;
     };
     // Strict: also refuses small-order keys and R values, so a signature
     // cannot be valid for more than one message under a weak key.
-    if ed_vk.verify_strict(message, &ed_sig).is_err() {
+    if key.ed.verify_strict(message, &ed_sig).is_err() {
         return false;
     }
-
-    let Ok(pq_pk_arr): Result<[u8; ML_DSA_65_PUBLIC_KEY_LEN], _> = pq_pk_slice.try_into() else {
-        return false;
-    };
     let Ok(pq_sig_arr): Result<[u8; ML_DSA_65_SIGNATURE_LEN], _> = pq_sig_slice.try_into() else {
         return false;
     };
-    let Ok(pq_pk) = ml_dsa_65::PublicKey::try_from_bytes(pq_pk_arr) else {
-        return false;
-    };
-
-    pq_pk.verify(message, &pq_sig_arr, b"")
+    key.pq.verify(message, &pq_sig_arr, b"")
 }
 
 // ── Mnemonic & Display helpers ─────────────────────────────────────────────
@@ -354,6 +418,57 @@ mod tests {
         let mut sig = kp.sign(msg);
         sig[..64].copy_from_slice(&weak_sig);
         assert!(!verify_signature(&pk, msg, &sig));
+    }
+
+    /// Keys that share a shard, cached and pushed out again and again: each
+    /// signature still verifies only under its own key.
+    #[test]
+    fn test_key_cache_never_mixes_keys() {
+        let cache = KeyCache::new(1, 2);
+        let kps: Vec<KeyPair> = (0..4).map(|_| KeyPair::generate()).collect();
+        let msg = b"cached keys";
+        let sigs: Vec<Signature> = kps.iter().map(|kp| kp.sign(msg)).collect();
+        for _ in 0..3 {
+            for (i, kp) in kps.iter().enumerate() {
+                for (j, sig) in sigs.iter().enumerate() {
+                    assert_eq!(verify_with(&cache, &kp.public_key(), msg, sig), i == j);
+                }
+                assert!(!verify_with(&cache, &kp.public_key(), b"other", &sigs[i]));
+            }
+            assert!(cache.shards[0].read().unwrap().len() <= 2);
+        }
+    }
+
+    #[test]
+    fn test_key_cache_keeps_at_most_its_capacity() {
+        let cache = KeyCache::new(2, 3);
+        for _ in 0..12 {
+            assert!(cache.get(&KeyPair::generate().public_key()).is_some());
+        }
+        let kept: usize = cache.shards.iter().map(|s| s.read().unwrap().len()).sum();
+        assert!((1..=6).contains(&kept), "kept {kept}");
+    }
+
+    /// A key that does not parse is refused, and not kept.
+    #[test]
+    fn test_key_cache_does_not_keep_invalid_keys() {
+        let cache = KeyCache::new(1, 4);
+        let kp = KeyPair::generate();
+        let sig = kp.sign(b"m");
+        // An Ed25519 encoding that is not a point on the curve.
+        let not_a_point = (2u8..)
+            .map(|b| {
+                let mut ed = [0u8; 32];
+                ed[0] = b;
+                ed
+            })
+            .find(|ed| VerifyingKey::from_bytes(ed).is_err())
+            .unwrap();
+        let mut pk = kp.public_key();
+        pk[..32].copy_from_slice(&not_a_point);
+        assert!(!verify_with(&cache, &pk, b"m", &sig));
+        assert!(cache.shards[0].read().unwrap().is_empty());
+        assert!(verify_with(&cache, &kp.public_key(), b"m", &sig));
     }
 
     #[test]
