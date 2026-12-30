@@ -26,6 +26,7 @@ use thunder_consensus::types::Event;
 use thunder_core::block::Block;
 use thunder_core::crypto::{self, Address, Hash, KeyPair};
 use thunder_core::transaction::{Transaction, VerifiedTransaction};
+use thunder_core::upgrades::Schedule;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Semaphore};
@@ -37,7 +38,9 @@ use crate::pq_transport::{
     ClientHello, FrameOpener, FrameSealer, HandshakeInitiator, HandshakeResponder, SecureSession,
     ServerHello,
 };
-use crate::protocol::{CompactEvent, NetworkMessage, Restore, MAX_TX_BATCH};
+use crate::protocol::{
+    CompactEvent, NetworkMessage, Restore, MAX_TX_BATCH, MAX_UPGRADES, MAX_UPGRADE_NAME,
+};
 
 /// Largest encrypted frame: a full block plus its certificate.
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -188,6 +191,9 @@ pub struct P2p {
     asked_for_events: Mutex<HashMap<Address, Instant>>,
     /// Per peer, the events in its last status that we did not know.
     unknown_latest: Mutex<HashMap<Address, HashSet<Hash>>>,
+    /// Peers whose upgrade schedule differs from ours from a height still
+    /// ahead: the upgrade they disagree on, and that height.
+    upgrade_mismatch: Mutex<HashMap<Address, (String, u64)>>,
     handshakes: Semaphore,
     next_event_at: Mutex<Instant>,
     first_peer_at: OnceLock<Instant>,
@@ -230,6 +236,7 @@ impl P2p {
             refetched_events: AtomicU64::new(0),
             asked_for_events: Mutex::new(HashMap::new()),
             unknown_latest: Mutex::new(HashMap::new()),
+            upgrade_mismatch: Mutex::new(HashMap::new()),
             handshakes: Semaphore::new(MAX_HANDSHAKES),
             next_event_at: Mutex::new(Instant::now()),
             first_peer_at: OnceLock::new(),
@@ -421,6 +428,7 @@ impl P2p {
             peers.remove(&id);
             self.asked_for_events.lock().unwrap().remove(&id);
             self.unknown_latest.lock().unwrap().remove(&id);
+            self.forget_upgrade_mismatch(&id);
         }
     }
 
@@ -508,6 +516,38 @@ impl P2p {
     /// Process a message. An error means the peer misbehaved.
     fn handle(&self, from: Address, message: NetworkMessage) -> NetResult<()> {
         match message {
+            NetworkMessage::Upgrades(theirs) => {
+                if theirs.entries().count() > MAX_UPGRADES
+                    || theirs
+                        .entries()
+                        .any(|(name, _)| name.len() > MAX_UPGRADE_NAME)
+                {
+                    return Err("upgrade schedule is too large".into());
+                }
+                let (difference, ours, height) = {
+                    let node = self.read_node()?;
+                    let difference = node.upgrades().first_difference(&theirs);
+                    let ours = difference
+                        .as_ref()
+                        .map(|(name, _)| describe_height(node.upgrades(), name));
+                    (difference, ours, node.height())
+                };
+                self.forget_upgrade_mismatch(&from);
+                if let (Some((name, at)), Some(ours)) = (difference, ours) {
+                    let peer = &crypto::address_to_hex(&from)[..10];
+                    tracing::warn!(
+                        "Peer {peer} switches upgrade \"{name}\" on at another height than \
+                         we do (ours: {ours}, theirs: {}); it is dropped from block {at}",
+                        describe_height(&theirs, &name),
+                    );
+                    self.upgrade_mismatch
+                        .lock()
+                        .unwrap()
+                        .insert(from, (name, at));
+                    metrics::PEERS_UPGRADE_MISMATCH.fetch_add(1, Ordering::Relaxed);
+                    self.check_upgrade_mismatch(&from, height)?;
+                }
+            }
             NetworkMessage::Hello { listen_port } => {
                 let remote = self.peers.lock().unwrap().get(&from).map(|p| p.remote);
                 if let Some(remote) = remote {
@@ -532,6 +572,7 @@ impl P2p {
                 latest,
             } => {
                 let node = self.read_node()?;
+                self.check_upgrade_mismatch(&from, node.height())?;
                 if epoch > node.consensus.epoch && height > node.height() {
                     let height = node.height() + 1;
                     self.send(&from, NetworkMessage::GetBlock { height });
@@ -662,6 +703,7 @@ impl P2p {
         );
         self.send(&id, NetworkMessage::GetPeers);
         let Ok(node) = self.read_node() else { return };
+        self.send(&id, NetworkMessage::Upgrades(node.upgrades().clone()));
         self.send(&id, status(&node));
         let pending = node
             .mempool
@@ -671,6 +713,26 @@ impl P2p {
         drop(node);
         for (batch, txs) in tx_batches(pending) {
             self.send_with(&id, batch, txs);
+        }
+    }
+
+    /// A peer whose rules differ from ours for the next block must go: it
+    /// would execute blocks another way.
+    fn check_upgrade_mismatch(&self, peer: &Address, height: u64) -> NetResult<()> {
+        let mismatch = self.upgrade_mismatch.lock().unwrap().get(peer).cloned();
+        match mismatch {
+            Some((name, at)) if at <= height + 1 => Err(format!(
+                "it runs other rules from block {at}: upgrade \"{name}\" is scheduled \
+                 differently"
+            )
+            .into()),
+            _ => Ok(()),
+        }
+    }
+
+    fn forget_upgrade_mismatch(&self, peer: &Address) {
+        if self.upgrade_mismatch.lock().unwrap().remove(peer).is_some() {
+            metrics::PEERS_UPGRADE_MISMATCH.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -1073,6 +1135,14 @@ fn without_unused_forks(node: &Node, events: &[Event]) -> HashSet<Hash> {
         }
     }
     needed
+}
+
+/// "block 1500", or "never" for an upgrade the schedule does not list.
+fn describe_height(schedule: &Schedule, name: &str) -> String {
+    schedule
+        .entries()
+        .find(|(n, _)| *n == name)
+        .map_or("never".to_string(), |(_, h)| format!("block {h}"))
 }
 
 fn cost(message: &NetworkMessage) -> f64 {
@@ -1518,6 +1588,62 @@ mod tests {
         let b = start(&other, &genesis(std::slice::from_ref(&other)), &[a.address]).await;
         sleep(Duration::from_millis(1500)).await;
         assert_eq!(a.p2p.peer_count() + b.p2p.peer_count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_peers_part_where_their_upgrade_schedules_part() {
+        use thunder_core::upgrades::{Feature, Schedule};
+        let keys = [KeyPair::generate(), KeyPair::generate()];
+        let sender = KeyPair::generate();
+        let mut upgraded = genesis(&keys);
+        upgraded.accounts = vec![crate::genesis::GenesisAccount {
+            address: crypto::address_to_hex(&sender.address()),
+            balance: 1_000_000_000,
+        }];
+        upgraded.upgrades = Schedule::new();
+        upgraded.upgrades.insert(Feature::Noop, 3);
+        // The other validator never got the new schedule. Same network id.
+        let outdated = Genesis {
+            upgrades: Schedule::new(),
+            ..upgraded.clone()
+        };
+        assert_eq!(upgraded.network_id(), outdated.network_id());
+
+        let a = start(&keys[0], &upgraded, &[]).await;
+        let b = start(&keys[1], &outdated, &[a.address]).await;
+        // Rules still agree for the next block: they work together, warned.
+        until("connected", || {
+            a.p2p.peer_count() == 1 && b.p2p.peer_count() == 1
+        })
+        .await;
+        until("mismatch noticed", || {
+            a.p2p
+                .upgrade_mismatch
+                .lock()
+                .unwrap()
+                .get(&keys[1].address())
+                == Some(&("noop".to_string(), 3))
+        })
+        .await;
+        for height in 1..=2 {
+            pay(&a, &sender, [7; 32], height);
+            until("block", || {
+                a.node.read().unwrap().height() >= height
+                    && b.node.read().unwrap().height() >= height
+            })
+            .await;
+        }
+        // Block 3 would run under different rules: they part, and the
+        // chain halts instead of forking.
+        until("parted", || {
+            a.p2p.peer_count() == 0 && b.p2p.peer_count() == 0
+        })
+        .await;
+        pay(&a, &sender, [7; 32], 3);
+        sleep(Duration::from_millis(1500)).await;
+        assert_eq!(a.node.read().unwrap().height(), 2);
+        assert_eq!(b.node.read().unwrap().height(), 2);
+        assert_same_chain(&[&a, &b]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -12,6 +12,7 @@ use thunder_consensus::types::{Event, MAX_EVENT_TXS};
 use thunder_core::block::{Block, BlockSignature};
 use thunder_core::crypto::Hash;
 use thunder_core::transaction::Transaction;
+use thunder_core::upgrades::Schedule;
 
 /// Messages exchanged between peers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,7 +66,15 @@ pub enum NetworkMessage {
 
     /// `Event` without the transactions the receiver already has.
     CompactEvent(Box<CompactEvent>),
+
+    /// Sent once after connecting: when each network upgrade switches on
+    /// for the sender. At most `MAX_UPGRADES` entries.
+    Upgrades(Schedule),
 }
+
+/// Most entries an `Upgrades` message may hold, and the longest name.
+pub const MAX_UPGRADES: usize = 256;
+pub const MAX_UPGRADE_NAME: usize = 64;
 
 /// An event whose payload holds only the transactions the receiver may
 /// lack. The others are named by their place in the full payload and their

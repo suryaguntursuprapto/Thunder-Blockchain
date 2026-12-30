@@ -224,6 +224,56 @@ Move to the next host only when this one is back with its peers. A version
 that changes the genesis or data format says so in its release notes and
 needs a new network.
 
+## Scheduling a network upgrade (hard fork)
+
+A release that changes the rules every node applies (a hard fork) ships
+the change as a named upgrade, switched off until a block height the
+network agrees on. Blocks below that height keep the old rules; from it on,
+every node uses the new ones. This switches all nodes at once, without a new
+network.
+
+The heights are in the `upgrades` section of the genesis file (`new-rule`
+stands for the name in the release notes):
+
+```json
+"upgrades": {
+  "noop": 0,
+  "new-rule": 250000
+}
+```
+
+The section is not part of the network id, so it can be edited on a running
+network: `--genesis-hash` stays the same. A network made with `node genesis`
+starts with every upgrade the binary knows at 0.
+
+1. **Install the release on every host**, one at a time as above, with
+   the genesis file unchanged. The new rule is still off.
+2. **Pick the height.** It must be above the height of every node (see
+   `/health`), with room for steps 3 and 4. An idle network makes no blocks,
+   so a height is not a date: choose one well ahead.
+3. **Add it to `/etc/thunder/genesis.json` on every host**, the same name
+   and the same height, then `systemctl restart thunder-node` one host at a
+   time. Check that `/health` shows it under `upgrades.next`.
+4. **Check that all nodes agree**: `thunder_peers_upgrade_mismatch` must be
+   0 on every node. A node with another schedule is logged as `switches
+   upgrade "..." on at another height` and is dropped by its peers when the
+   rules start to differ.
+5. **Wait for the height.** From it on, `/health` lists the upgrade under
+   `upgrades.active`.
+
+Before the height, the upgrade can still be moved or taken out: change the
+file on every host again. Once a node has made the block at that height, it
+refuses to start with a schedule that changes it, because that would change
+blocks it already made.
+
+If validators with more than a third of the stake have not scheduled the
+upgrade, the others drop them at the height and the chain stops there,
+rather than splitting in two. Add the missing schedule and restart them, and
+the chain goes on.
+
+Rehearse on a testnet first, with the `noop` upgrade, which changes
+nothing.
+
 ## Moving a validator to a new host
 
 1. Install the new host (steps 1, 2, 5, 6) without starting it.

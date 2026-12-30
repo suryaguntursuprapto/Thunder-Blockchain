@@ -49,6 +49,10 @@ impl Stage {
 }
 
 // Network.
+/// Peers that switch some upgrade on at another height than we do, still
+/// ahead of us. They are dropped when the first such height comes.
+pub static PEERS_UPGRADE_MISMATCH: AtomicU64 = AtomicU64::new(0);
+
 pub static P2P_BYTES_IN: Stage = Stage::new("p2p_in", "bytes");
 pub static P2P_BYTES_OUT: Stage = Stage::new("p2p_out", "bytes");
 /// Waiting for the node's lock while handling a peer's message.

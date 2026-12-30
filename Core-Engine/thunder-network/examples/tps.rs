@@ -264,6 +264,7 @@ fn steps(options: &Options, work: &Load) {
         chain_id: CHAIN,
         height: 1,
         timestamp: 1_700_000_001,
+        features: thunder_core::upgrades::FeatureSet::NONE,
     };
     for tx in &work.first {
         assert!(state.apply_transaction(tx, &block).unwrap().success);

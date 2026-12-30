@@ -25,6 +25,7 @@ use thunder_core::state::{BlockContext, SignatureCheck, WorldState, MAX_TX_GAS, 
 use thunder_core::transaction::{
     verify_signatures, Transaction, TransactionKind, VerifiedTransaction,
 };
+use thunder_core::upgrades::Schedule;
 
 use crate::genesis::{ChainParams, Genesis};
 use crate::mempool::Mempool;
@@ -78,6 +79,9 @@ const MAX_EARLY_SIGNATURE_BLOCKS: u64 = 64;
 /// whole transactions in blocks, `node_meta_vm2`) has no entry here, so it is
 /// refused as incompatible instead of misread.
 const META_KEY: &[u8] = b"node_meta_v3";
+/// The upgrade schedule the node last ran with. Databases made before
+/// upgrades existed have none: they ran without any.
+const UPGRADES_KEY: &[u8] = b"upgrades_v1";
 
 /// How a finalised transaction ran on this node. Every node computes the
 /// same outcome, but it is only an index: blocks do not commit to it.
@@ -143,6 +147,8 @@ pub struct Node {
     pub chain_id: u64,
     /// Rules of the network, from its genesis.
     pub params: ChainParams,
+    /// When each network upgrade switches on, from the genesis file.
+    upgrades: Schedule,
     /// World state (accounts, contracts).
     pub state: Arc<RwLock<WorldState>>,
     /// Hash of the genesis block: the network id.
@@ -219,6 +225,7 @@ impl Node {
             return Err(NodeError::WrongGenesis);
         }
         let latest = load_block(state.storage(), meta.height).ok_or(NodeError::CorruptState)?;
+        Self::check_upgrades(&state, &genesis.upgrades, meta.height)?;
         if latest.header.state_root != state.compute_state_root() {
             return Err(NodeError::CorruptState);
         }
@@ -262,6 +269,7 @@ impl Node {
             key_pair,
             chain_id: genesis.chain_id,
             params: genesis.params,
+            upgrades: genesis.upgrades.clone(),
             state: Arc::new(RwLock::new(state)),
             genesis_hash: first.hash(),
             latest,
@@ -339,8 +347,49 @@ impl Node {
         };
         let (mut writes, _) = block_writes(&built.block, state, &[]);
         writes.push((META_KEY.to_vec(), Some(encode(&meta))));
+        writes.push((UPGRADES_KEY.to_vec(), Some(encode(&genesis.upgrades))));
         state.commit_with(writes);
         Ok(())
+    }
+
+    /// Refuse a schedule that would change the rules of blocks this node
+    /// already executed, then remember it. A new upgrade must be scheduled
+    /// above the current height of every node.
+    fn check_upgrades(
+        state: &WorldState,
+        upgrades: &Schedule,
+        height: u64,
+    ) -> Result<(), NodeError> {
+        let ran: Schedule = match state.storage().get(UPGRADES_KEY) {
+            Some(bytes) => bincode::deserialize(&bytes).map_err(|_| NodeError::CorruptState)?,
+            None => Schedule::new(),
+        };
+        if let Some((name, from)) = ran.first_difference(upgrades) {
+            if from <= height {
+                return Err(NodeError::UpgradeInThePast { name, from, height });
+            }
+        }
+        if ran != *upgrades {
+            state
+                .storage()
+                .write_batch(&[(UPGRADES_KEY.to_vec(), Some(encode(upgrades)))]);
+        }
+        Ok(())
+    }
+
+    /// When each network upgrade switches on.
+    pub fn upgrades(&self) -> &Schedule {
+        &self.upgrades
+    }
+
+    /// The values block `height` executes with.
+    fn block_context(&self, height: u64, timestamp: u64) -> BlockContext {
+        BlockContext {
+            chain_id: self.chain_id,
+            height,
+            timestamp,
+            features: self.upgrades.features_at(height),
+        }
     }
 
     /// Hash of the genesis block: identifies the network.
@@ -1007,11 +1056,7 @@ impl Node {
     ) -> Option<Block> {
         let previous = &self.latest_block().header;
         let (height, prev_hash) = (previous.height + 1, previous.hash());
-        let ctx = BlockContext {
-            chain_id: self.chain_id,
-            height,
-            timestamp: timestamp.max(previous.timestamp),
-        };
+        let ctx = self.block_context(height, timestamp.max(previous.timestamp));
 
         // Punishments come first: they do not depend on the transactions.
         let mut punished = Vec::new();
@@ -1562,6 +1607,15 @@ pub enum NodeError {
     WrongGenesis,
     #[error("the database is damaged: the stored state does not match the latest block")]
     CorruptState,
+    #[error(
+        "upgrade \"{name}\" would change the rules from block {from}, but this node is \
+         already at block {height}. Schedule it above the height of every node"
+    )]
+    UpgradeInThePast {
+        name: String,
+        from: u64,
+        height: u64,
+    },
 }
 
 #[derive(Debug, PartialEq, thiserror::Error)]
@@ -1875,6 +1929,57 @@ mod tests {
             }
         }
         assert!(ours.is_validator() && !full.is_validator());
+    }
+
+    #[test]
+    fn test_an_upgrade_is_scheduled_only_above_the_chain() {
+        use thunder_core::upgrades::{Feature, Schedule};
+        let dir = temp_dir();
+        let kp = KeyPair::generate();
+        let mut genesis = test_genesis(&[&kp]);
+        genesis.upgrades = Schedule::new();
+        let mut node = open(&dir, &kp, &genesis).unwrap();
+        node.add_transaction(transfer(&kp, 0, [9; 32], 5)).unwrap();
+        produce_blocks(&mut node);
+        assert_eq!(node.height(), 1);
+        drop(node);
+
+        let with = |height: u64| {
+            let mut g = genesis.clone();
+            g.upgrades.insert(Feature::Noop, height);
+            g
+        };
+        // Block 1 already ran without it.
+        assert!(matches!(
+            open(&dir, &kp, &with(1)),
+            Err(NodeError::UpgradeInThePast {
+                from: 1,
+                height: 1,
+                ..
+            })
+        ));
+        // One still ahead can be moved.
+        drop(open(&dir, &kp, &with(4)).unwrap());
+        let mut node = open(&dir, &kp, &with(2)).unwrap();
+        assert!(!node.block_context(1, 0).features.contains(Feature::Noop));
+        assert!(node.block_context(2, 0).features.contains(Feature::Noop));
+        node.add_transaction(transfer(&kp, 1, [9; 32], 5)).unwrap();
+        produce_blocks(&mut node);
+        assert_eq!(node.height(), 2);
+        drop(node);
+
+        // Block 2 ran with it: it can no longer be moved or taken out.
+        for changed in [with(5), genesis.clone()] {
+            assert!(matches!(
+                open(&dir, &kp, &changed),
+                Err(NodeError::UpgradeInThePast {
+                    from: 2,
+                    height: 2,
+                    ..
+                })
+            ));
+        }
+        assert!(open(&dir, &kp, &with(2)).is_ok());
     }
 
     #[test]

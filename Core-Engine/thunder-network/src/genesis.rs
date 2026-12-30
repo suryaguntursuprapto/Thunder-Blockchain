@@ -19,6 +19,7 @@ use thunder_core::block::Block;
 use thunder_core::crypto::{self, Hash, KeyPair};
 use thunder_core::state::{BlockContext, WorldState};
 use thunder_core::transaction::{Transaction, TransactionKind};
+use thunder_core::upgrades::Schedule;
 
 /// Chain id of the Thunder testnet, the one the wallet signs for. Any other
 /// network needs a chain id of its own: a transaction signed for one network
@@ -78,6 +79,11 @@ pub struct Genesis {
     #[serde(default)]
     pub accounts: Vec<GenesisAccount>,
     pub system_contracts: Vec<SystemContract>,
+    /// Block height from which each network upgrade is on, by name. Not
+    /// part of the network id: upgrades are added to a running network.
+    /// Every node must have the same section (see `thunder_core::upgrades`).
+    #[serde(default, skip_serializing_if = "Schedule::is_empty")]
+    pub upgrades: Schedule,
 }
 
 /// Rules of the network that every node must apply the same way.
@@ -164,6 +170,7 @@ impl Genesis {
                 .collect(),
             accounts: Vec::new(),
             system_contracts: compile_system_contracts(),
+            upgrades: Schedule::all_from_genesis(),
         }
     }
 
@@ -175,9 +182,15 @@ impl Genesis {
         }
     }
 
-    /// Commitment to the whole file.
+    /// Commitment to the whole file except `upgrades`, which may be added
+    /// later. Files without upgrades hash as they did before the section
+    /// existed, so their network ids stay the same.
     pub fn config_hash(&self) -> Hash {
-        let bytes = bincode::serialize(self).expect("serialize genesis");
+        let without_upgrades = Genesis {
+            upgrades: Schedule::new(),
+            ..self.clone()
+        };
+        let bytes = bincode::serialize(&without_upgrades).expect("serialize genesis");
         crypto::hash_sha3_256(&[b"thunder-genesis-v3".as_slice(), &bytes].concat())
     }
 
@@ -209,6 +222,7 @@ impl Genesis {
                 VM_VERSION
             ));
         }
+        self.upgrades.check_known()?;
         let p = &self.params;
         if p.min_stake == 0 {
             return Err("params.min_stake must be above 0".into());
@@ -288,6 +302,7 @@ impl Genesis {
             chain_id: self.chain_id,
             height: 0,
             timestamp: self.timestamp,
+            features: self.upgrades.features_at(0),
         };
         let mut transactions = Vec::new();
 
@@ -413,6 +428,36 @@ mod tests {
         let mut other = g.clone();
         other.params.block_subsidy += 1;
         assert_ne!(other.network_id().unwrap(), id);
+    }
+
+    #[test]
+    fn test_upgrades_are_not_part_of_the_network_id() {
+        use thunder_core::upgrades::{Feature, Schedule};
+        let g = genesis();
+        assert_eq!(g.upgrades, Schedule::all_from_genesis());
+        let id = g.network_id().unwrap();
+        let mut later = g.clone();
+        later.upgrades = Schedule::new();
+        assert_eq!(later.network_id().unwrap(), id);
+        later.upgrades.insert(Feature::Noop, 1_000);
+        assert_eq!(later.network_id().unwrap(), id);
+
+        // A file without the section reads as one that never upgraded.
+        let mut json: serde_json::Value = serde_json::to_value(&g).unwrap();
+        json.as_object_mut().unwrap().remove("upgrades");
+        let old: Genesis = serde_json::from_value(json).unwrap();
+        assert!(old.upgrades.is_empty());
+        assert_eq!(old.network_id().unwrap(), id);
+        // And is written without it.
+        assert!(!serde_json::to_string(&old).unwrap().contains("upgrades"));
+    }
+
+    #[test]
+    fn test_an_unknown_upgrade_is_refused() {
+        let mut json: serde_json::Value = serde_json::to_value(genesis()).unwrap();
+        json["upgrades"]["warp-drive"] = 10.into();
+        let g: Genesis = serde_json::from_value(json).unwrap();
+        assert!(g.validate().unwrap_err().contains("warp-drive"));
     }
 
     #[test]

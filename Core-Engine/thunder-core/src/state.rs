@@ -13,6 +13,7 @@ use crate::crypto::{self, Address, Hash, PublicKey};
 use crate::state_hash::StateHash;
 use crate::storage::Storage;
 use crate::transaction::{Transaction, TransactionKind};
+use crate::upgrades::FeatureSet;
 use thunder_vm::{CompiledContract, ExecutionContext, ThunderVm};
 
 /// Storage layout helper shared with native code that touches contract maps.
@@ -67,6 +68,8 @@ pub struct BlockContext {
     pub chain_id: u64,
     pub height: u64,
     pub timestamp: u64,
+    /// The network upgrades on for this block (`Schedule::features_at`).
+    pub features: FeatureSet,
 }
 
 /// Result of executing a valid (block-includable) transaction.
@@ -899,6 +902,7 @@ mod tests {
         chain_id: 1,
         height: 1,
         timestamp: 1_700_000_000,
+        features: FeatureSet::NONE,
     };
 
     /// Install a contract with `init`, `ok` (stores 42 at slot 0) and `fail`

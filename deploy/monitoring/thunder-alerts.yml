@@ -49,6 +49,15 @@ groups:
           summary: "A validator was slashed for signing conflicting events"
           description: "Make sure no keystore runs on two machines at once."
 
+      - alert: ThunderUpgradeScheduleMismatch
+        expr: thunder_peers_upgrade_mismatch > 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $value }} peers schedule an upcoming upgrade at another height"
+          description: "Nodes with another schedule are dropped when the upgrade switches on. Give every node the same upgrades section in genesis.json (deploy/README.md, Scheduling a network upgrade)."
+
       - alert: ThunderRpcInternalErrors
         expr: increase(thunder_rpc_internal_errors_total[10m]) > 0
         labels:

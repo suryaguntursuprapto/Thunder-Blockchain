@@ -1137,6 +1137,12 @@ async fn health_endpoint(State(state): State<ServerState>) -> Response {
             "peers": s.peers,
             "is_validator": s.is_validator,
             "last_block_time": s.last_block_time,
+            "upgrades": {
+                "active": s.active_upgrades,
+                "next": s.next_upgrade.map(|(name, height)| {
+                    serde_json::json!({ "name": name, "height": height })
+                }),
+            },
         }))
         .into_response(),
         None => (
@@ -1214,6 +1220,24 @@ async fn metrics_endpoint(State(state): State<ServerState>) -> Response {
             "Validators punished for equivocation.",
             s.slashed,
         );
+        metric(
+            "thunder_upgrades_active",
+            "gauge",
+            "Network upgrades on for the next block.",
+            s.active_upgrades.len() as u64,
+        );
+        metric(
+            "thunder_upgrade_next_height",
+            "gauge",
+            "Height at which the next scheduled upgrade switches on; 0 if none.",
+            s.next_upgrade.map_or(0, |(_, height)| height),
+        );
+        metric(
+            "thunder_peers_upgrade_mismatch",
+            "gauge",
+            "Peers that schedule an upcoming upgrade at another height.",
+            thunder_network::metrics::PEERS_UPGRADE_MISMATCH.load(Ordering::Relaxed),
+        );
     }
     metric(
         "thunder_rpc_requests_total",
@@ -1241,6 +1265,10 @@ struct NodeSnapshot {
     is_validator: bool,
     unbonding: u64,
     slashed: u64,
+    /// Network upgrades on for the next block.
+    active_upgrades: Vec<String>,
+    /// The next upgrade to switch on, and its height.
+    next_upgrade: Option<(String, u64)>,
 }
 
 /// The numbers health and metrics report; `None` if the node lock is poisoned.
@@ -1257,6 +1285,16 @@ fn node_snapshot(ctx: &RpcContext) -> Option<NodeSnapshot> {
         is_validator: node.is_validator(),
         unbonding: node.unbonding.len() as u64,
         slashed: node.tombstoned.len() as u64,
+        active_upgrades: node
+            .upgrades()
+            .entries()
+            .filter(|&(_, from)| from <= node.height() + 1)
+            .map(|(name, _)| name.to_string())
+            .collect(),
+        next_upgrade: node
+            .upgrades()
+            .next_after(node.height() + 1)
+            .map(|(name, height)| (name.to_string(), height)),
     })
 }
 
