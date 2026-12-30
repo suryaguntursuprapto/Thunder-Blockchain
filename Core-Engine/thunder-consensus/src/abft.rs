@@ -488,11 +488,11 @@ impl AbftConsensus {
             .collect();
         keyed.sort();
 
-        let ordered: Vec<&Event> = keyed
+        let entries: Vec<_> = keyed
             .iter()
             .filter_map(|(_, _, _, x)| self.dag.get(x))
-            .map(|e| &e.event)
             .collect();
+        let ordered: Vec<&Event> = entries.iter().map(|e| &e.event).collect();
         let mut reported = BTreeSet::new();
         let evidence = ordered
             .iter()
@@ -513,6 +513,10 @@ impl AbftConsensus {
             transactions: ordered
                 .iter()
                 .flat_map(|e| e.payload.iter().cloned())
+                .collect(),
+            payload_hashes: entries
+                .iter()
+                .flat_map(|e| e.header.payload.iter().copied())
                 .collect(),
             evidence,
         }

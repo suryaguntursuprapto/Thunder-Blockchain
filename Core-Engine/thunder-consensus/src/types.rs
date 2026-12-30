@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use thunder_core::crypto::{self, Address, Hash, KeyPair, PublicKey, Signature};
+use thunder_core::crypto::{Address, Hash, KeyPair, PublicKey, Signature};
 use thunder_core::evidence::{EquivocationProof, EventHeader};
 use thunder_core::transaction::Transaction;
 
@@ -183,7 +183,7 @@ impl Event {
             payload: self
                 .payload
                 .iter()
-                .map(|tx| crypto::hash_sha3_256(&bincode::serialize(tx).expect("serialize tx")))
+                .map(Transaction::encoding_hash)
                 .collect(),
             evidence: self.evidence.iter().map(EquivocationProof::id).collect(),
             signature: self.signature.clone(),
@@ -219,6 +219,9 @@ pub struct RoundOutput {
     pub timestamp: u64,
     /// Transactions in final order. They are ordered but not yet validated.
     pub transactions: Vec<Transaction>,
+    /// `Transaction::encoding_hash` of each, from the headers the events
+    /// were checked against.
+    pub payload_hashes: Vec<Hash>,
     /// Equivocation proofs in final order, at most one per offender. Checked
     /// when their events arrived.
     pub evidence: Vec<EquivocationProof>,

@@ -256,6 +256,13 @@ impl Transaction {
         self.signature = key_pair.sign(&hash);
     }
 
+    /// SHA3-256 of the whole encoding, signature and key included: unlike
+    /// `hash()`, two different bodies never share it. Events commit to
+    /// their transactions with it, and nodes store transactions under it.
+    pub fn encoding_hash(&self) -> Hash {
+        crypto::hash_sha3_256(&bincode::serialize(self).expect("serialize tx"))
+    }
+
     /// Leave the public key out, for a sender whose key the chain records
     /// already. The hash and signature stay the same.
     pub fn without_public_key(mut self) -> Self {

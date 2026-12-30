@@ -73,6 +73,20 @@ fn options() -> Options {
     options
 }
 
+/// Bytes of all files under `dir`: the database, its log included.
+fn disk_used(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| match entry.metadata() {
+            Ok(meta) if meta.is_dir() => disk_used(&entry.path()),
+            Ok(meta) => meta.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
 fn temp_dir(base: &std::path::Path, name: &str) -> String {
     let dir = base.join(format!(
         "thunder-bench-{}-{name}-{}",
@@ -341,6 +355,7 @@ fn single(options: &Options, work: &Load) {
     let config = NodeConfig {
         data_dir: temp_dir(&options.dir, "single"),
     };
+    let data_dir = std::path::PathBuf::from(&config.data_dir);
     let genesis = genesis(&[&validator], &work.senders);
     let mut node =
         Node::open(validator.clone(), config, &genesis).unwrap_or_else(|e| panic!("open: {e}"));
@@ -382,6 +397,10 @@ fn single(options: &Options, work: &Load) {
         "   end to end             {}   ({events} events, {blocks} blocks, {} tx per block)",
         rate(n, admission + ordering),
         n / blocks.max(1)
+    );
+    println!(
+        "   on disk                {:>10.1} MB   (events, blocks, state and log)",
+        disk_used(&data_dir) as f64 / 1e6
     );
 }
 

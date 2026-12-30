@@ -27,6 +27,16 @@ impl Storage {
     /// Apply all writes or none, even if the process or machine dies halfway.
     /// `None` deletes the key. Returns once the data is on disk.
     pub fn write_batch(&self, writes: &[(Vec<u8>, Option<Vec<u8>>)]) {
+        self.write_batch_with(writes, true);
+    }
+
+    /// `write_batch`, but returns before the data is on disk: a crash of the
+    /// machine (not of the process) may lose it, never half of it.
+    pub fn write_batch_unsynced(&self, writes: &[(Vec<u8>, Option<Vec<u8>>)]) {
+        self.write_batch_with(writes, false);
+    }
+
+    fn write_batch_with(&self, writes: &[(Vec<u8>, Option<Vec<u8>>)], sync: bool) {
         let mut batch = WriteBatch::default();
         for (key, value) in writes {
             match value {
@@ -35,7 +45,7 @@ impl Storage {
             }
         }
         let mut options = WriteOptions::default();
-        options.set_sync(true);
+        options.set_sync(sync);
         self.db
             .write_opt(batch, &options)
             .expect("RocksDB batch write failed");

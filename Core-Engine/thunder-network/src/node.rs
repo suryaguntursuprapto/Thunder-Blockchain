@@ -27,6 +27,7 @@ use thunder_core::transaction::{
 
 use crate::genesis::{ChainParams, Genesis};
 use crate::mempool::Mempool;
+use crate::tx_store;
 
 /// Maximum number of pending transactions held in the mempool.
 pub const MAX_MEMPOOL_TXS: usize = 10_000;
@@ -44,9 +45,10 @@ pub const MAX_COMMITTEE: usize = 100;
 /// How far ahead of our chain block signatures are remembered.
 const MAX_EARLY_SIGNATURE_BLOCKS: u64 = 64;
 
-/// Named for the format: data of the 64-bit VM (stored as `node_meta`) has
-/// no entry here, so it is refused as incompatible instead of misread.
-const META_KEY: &[u8] = b"node_meta_vm2";
+/// Named for the format: older data (of the 64-bit VM, `node_meta`, or with
+/// whole transactions in blocks, `node_meta_vm2`) has no entry here, so it is
+/// refused as incompatible instead of misread.
+const META_KEY: &[u8] = b"node_meta_v3";
 
 /// How a finalised transaction ran on this node. Every node computes the
 /// same outcome, but it is only an index: blocks do not commit to it.
@@ -145,6 +147,9 @@ pub struct Node {
     /// How the transactions of the block being built ran, by hash. Stored
     /// with the block in `append_block`; never part of consensus.
     built_outcomes: Vec<(Hash, TxOutcome)>,
+    /// For each transaction of the block being built: its encoding hash if
+    /// it is stored with its event already.
+    built_hashes: Vec<Option<Hash>>,
     /// Committee of the last epoch, whose block signatures may still arrive.
     previous_committee: Option<ValidatorSet>,
     /// Signatures for blocks we have not derived yet.
@@ -201,7 +206,7 @@ impl Node {
         let mut event_index = HashMap::new();
         for (seq, (_, bytes)) in events.into_iter().enumerate() {
             let event =
-                bincode::deserialize::<Event>(&bytes).map_err(|_| NodeError::CorruptState)?;
+                tx_store::read_event(state.storage(), &bytes).ok_or(NodeError::CorruptState)?;
             event_index.insert(event.hash, seq as u64);
             consensus
                 .add_event(event)
@@ -226,6 +231,7 @@ impl Node {
             event_index,
             has_new_events: true,
             built_outcomes: Vec::new(),
+            built_hashes: Vec::new(),
             previous_committee: meta.previous_committee,
             early_signatures: BTreeMap::new(),
             tombstoned: meta.tombstoned,
@@ -284,7 +290,7 @@ impl Node {
             tombstoned: BTreeSet::new(),
             height: 0,
         };
-        let mut writes = block_writes(&built.block, state);
+        let (mut writes, _) = block_writes(&built.block, state, &[]);
         writes.push((META_KEY.to_vec(), Some(encode(&meta))));
         state.commit_with(writes);
         Ok(())
@@ -319,9 +325,9 @@ impl Node {
         let state = self.state.read().unwrap();
         let (height, index): (u64, u32) =
             bincode::deserialize(&state.storage().get(&tx_key(hash))?).ok()?;
-        let block = load_block_body(state.storage(), height)?;
-        let tx = block.transactions.get(index as usize)?.clone();
-        Some((tx, block.header))
+        let record = tx_store::load_block_record(state.storage(), &block_key(height))?;
+        let tx = tx_store::load_tx(state.storage(), record.transactions.get(index as usize)?)?;
+        Some((tx, record.header))
     }
 
     /// How a finalised transaction ran. `None` for block rewards and for
@@ -340,7 +346,7 @@ impl Node {
     ) -> Vec<(Transaction, BlockHeader)> {
         let state = self.state.read().unwrap();
         let storage = state.storage();
-        let mut blocks: BTreeMap<u64, Block> = BTreeMap::new();
+        let mut blocks: BTreeMap<u64, tx_store::BlockRecord> = BTreeMap::new();
         let mut found = Vec::new();
         for (key, _) in
             storage.scan_prefix_rev(&address_prefix(address), limit.min(MAX_ADDRESS_HISTORY))
@@ -351,14 +357,19 @@ impl Node {
             let block = match blocks.entry(height) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    let Some(block) = load_block_body(storage, height) else {
+                    let Some(block) = tx_store::load_block_record(storage, &block_key(height))
+                    else {
                         continue;
                     };
                     entry.insert(block)
                 }
             };
-            if let Some(tx) = block.transactions.get(index) {
-                found.push((tx.clone(), block.header.clone()));
+            let tx = block
+                .transactions
+                .get(index)
+                .and_then(|hash| tx_store::load_tx(storage, hash));
+            if let Some(tx) = tx {
+                found.push((tx, block.header.clone()));
             }
         }
         found
@@ -607,11 +618,19 @@ impl Node {
         let key = event_key(event.epoch, self.stored_events);
         self.event_index.insert(event.hash, self.stored_events);
         self.stored_events += 1;
+        // The header holds the encoding hashes; it is in the graph already.
+        let payload = match self.consensus.dag.get(&event.hash) {
+            Some(entry) => entry.header.payload.clone(),
+            None => event.header().payload,
+        };
         let state = self.state.read().unwrap();
+        let writes = tx_store::event_writes(state.storage(), key, event, &payload, own);
+        // Our own must survive a crash: signing another in its place would
+        // be equivocation. Anyone's can be fetched again.
         if own {
-            state.storage().write_batch(&[(key, Some(encode(event)))]);
+            state.storage().write_batch(&writes);
         } else {
-            state.storage().put(&key, &encode(event));
+            state.storage().write_batch_unsynced(&writes);
         }
     }
 
@@ -631,7 +650,7 @@ impl Node {
                 let bytes = state
                     .storage()
                     .get(&event_key(self.consensus.epoch, *seq))?;
-                bincode::deserialize(&bytes).ok()
+                tx_store::read_event(state.storage(), &bytes)
             })
             .collect()
     }
@@ -651,6 +670,7 @@ impl Node {
                 output.round,
                 output.timestamp,
                 &output.transactions,
+                Some(&output.payload_hashes),
                 &output.evidence,
             );
             if let Some(mut block) = block {
@@ -698,7 +718,14 @@ impl Node {
             .filter(|tx| !tx.kind.is_system())
             .cloned()
             .collect();
-        match self.build_block(header.round, header.timestamp, &candidates, &block.evidence) {
+        // Not from our events: its transactions may not be stored yet.
+        match self.build_block(
+            header.round,
+            header.timestamp,
+            &candidates,
+            None,
+            &block.evidence,
+        ) {
             Some(mut derived) if derived.hash() == block.hash() => {
                 derived.certificate = certificate;
                 self.revalidate_mempool_after(std::slice::from_ref(&derived));
@@ -827,6 +854,7 @@ impl Node {
         round: u64,
         timestamp: u64,
         candidates: &[Transaction],
+        event_hashes: Option<&[Hash]>,
         evidence: &[EquivocationProof],
     ) -> Option<Block> {
         let previous = &self.latest_block().header;
@@ -867,6 +895,7 @@ impl Node {
         }
 
         self.built_outcomes.clear();
+        self.built_hashes.clear();
         // Signatures first, on all cores. One identical to a mempool
         // transaction (same hash, and byte for byte the same signature and
         // key) was checked on admission. One without its key is checked with
@@ -953,6 +982,8 @@ impl Node {
                         },
                     ));
                     transactions.push(tx.clone());
+                    self.built_hashes
+                        .push(event_hashes.and_then(|hashes| hashes.get(i).copied()));
                 }
                 // E.g. two validators proposed the same transaction.
                 Err(e) => tracing::debug!(
@@ -1039,17 +1070,20 @@ impl Node {
     /// Make a block and the state it produced permanent, and start the next
     /// epoch if this was the last round.
     fn append_block(&mut self, block: Block) {
-        let mut writes = block_writes(&block, &self.state.read().unwrap());
+        let stored = std::mem::take(&mut self.built_hashes);
+        let (mut writes, hashes) = block_writes(&block, &self.state.read().unwrap(), &stored);
         for (hash, outcome) in std::mem::take(&mut self.built_outcomes) {
             writes.push((outcome_key(&hash), Some(encode(&outcome))));
         }
         self.executed_round = block.header.round;
         if block.header.round == self.params.epoch_rounds {
-            let finished = event_prefix(self.consensus.epoch);
             let state = self.state.read().unwrap();
-            for (key, _) in state.storage().scan_prefix(&finished) {
-                writes.push((key, None));
-            }
+            writes.extend(finished_epoch_deletes(
+                state.storage(),
+                self.consensus.epoch,
+                &block,
+                &hashes,
+            ));
             drop(state);
             self.previous_committee = Some(self.consensus.committee().clone());
             self.consensus = AbftConsensus::new(
@@ -1236,17 +1270,17 @@ fn address_prefix(address: &Address) -> Vec<u8> {
 }
 
 /// Database writes that store a block: its body, certificate and the indexes
-/// that find its transactions by hash and by address.
-fn block_writes(block: &Block, state: &WorldState) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+/// that find its transactions by hash and by address. Also returns the
+/// encoding hashes of its transactions.
+fn block_writes(
+    block: &Block,
+    state: &WorldState,
+    stored: &[Option<Hash>],
+) -> (tx_store::Writes, Vec<Hash>) {
     let height = block.header.height;
-    let body = Block {
-        certificate: Vec::new(),
-        ..block.clone()
-    };
-    let mut writes = vec![
-        (block_key(height), Some(encode(&body))),
-        (certificate_key(height), Some(encode(&block.certificate))),
-    ];
+    let (mut writes, hashes) =
+        tx_store::block_writes(state.storage(), block_key(height), block, stored);
+    writes.push((certificate_key(height), Some(encode(&block.certificate))));
     for (index, tx) in block.transactions.iter().enumerate() {
         let index = index as u32;
         writes.push((tx_key(&tx.hash()), Some(encode(&(height, index)))));
@@ -1265,12 +1299,57 @@ fn block_writes(block: &Block, state: &WorldState) -> Vec<(Vec<u8>, Option<Vec<u
             writes.push((key, Some(Vec::new())));
         }
     }
-    writes
+    (writes, hashes)
+}
+
+/// Deletes for a finished epoch: its events, and the stored transactions
+/// they carried that no block holds (refused, or left over and proposed
+/// again later, when they are stored again). `last` is the epoch's final
+/// block, not stored yet, with the encoding hashes `last_hashes`.
+fn finished_epoch_deletes(
+    storage: &thunder_core::storage::Storage,
+    epoch: u64,
+    last: &Block,
+    last_hashes: &[Hash],
+) -> tx_store::Writes {
+    let events = storage.scan_prefix(&event_prefix(epoch));
+    let mut carried = HashSet::new();
+    for (_, bytes) in &events {
+        carried.extend(tx_store::event_payload(bytes).unwrap_or_default());
+    }
+    // What the epoch's blocks hold.
+    let mut kept: HashSet<Hash> = last_hashes.iter().copied().collect();
+    let mut height = last.header.height;
+    while height > 1 {
+        height -= 1;
+        match tx_store::load_block_record(storage, &block_key(height)) {
+            Some(record) if record.header.epoch == epoch => kept.extend(record.transactions),
+            _ => break,
+        }
+    }
+    let mut deletes: tx_store::Writes = events.into_iter().map(|(key, _)| (key, None)).collect();
+    for hash in carried.difference(&kept) {
+        // A copy of a transaction an earlier epoch's block holds (a replay)
+        // stays: that block refers to it.
+        let earlier = tx_store::load_tx(storage, hash).is_some_and(|tx| {
+            let at = storage
+                .get(&tx_key(&tx.hash()))
+                .and_then(|bytes| bincode::deserialize::<(u64, u32)>(&bytes).ok());
+            at.and_then(|(height, index)| {
+                let record = tx_store::load_block_record(storage, &block_key(height))?;
+                record.transactions.get(index as usize).copied()
+            }) == Some(*hash)
+        });
+        if !earlier {
+            deletes.push((tx_store::tx_data_key(hash), None));
+        }
+    }
+    deletes
 }
 
 /// A stored block without its certificate.
 fn load_block_body(storage: &thunder_core::storage::Storage, height: u64) -> Option<Block> {
-    bincode::deserialize(&storage.get(&block_key(height))?).ok()
+    tx_store::load_block(storage, &block_key(height))
 }
 
 /// A stored block with its certificate.
@@ -1563,7 +1642,7 @@ mod tests {
         // hash, so it must not ride on the checked original.
         let mut forged = tx.clone();
         forged.signature[0] ^= 1;
-        let block = node.build_block(1, 1_700_000_100, &[forged], &[]);
+        let block = node.build_block(1, 1_700_000_100, &[forged], None, &[]);
         assert!(block.is_none_or(|b| b.transactions.iter().all(|t| t.kind.is_system())));
         assert_eq!(
             node.next_nonce(&sender.address()),
@@ -1573,7 +1652,7 @@ mod tests {
 
         // The original goes in.
         let block = node
-            .build_block(2, 1_700_000_101, std::slice::from_ref(&tx), &[])
+            .build_block(2, 1_700_000_101, std::slice::from_ref(&tx), None, &[])
             .unwrap();
         assert!(block.transactions.iter().any(|t| t.hash() == tx.hash()));
     }
@@ -1666,6 +1745,68 @@ mod tests {
             blocks.extend(node.process_consensus());
         }
         panic!("not done after 2,000 events");
+    }
+
+    #[test]
+    fn test_transactions_are_stored_once_and_unused_ones_leave_with_their_epoch() {
+        let mut node = short_epoch_node();
+        let user = fund(&mut node, 10_000_000);
+        let stored = |node: &Node, tx: &Transaction| {
+            let state = node.state.read().unwrap();
+            state
+                .storage()
+                .contains(&tx_store::tx_data_key(&tx.encoding_hash()))
+        };
+        let ok = transfer(&user, 0, [9; 32], 500);
+        node.add_transaction(ok.clone()).unwrap();
+        // Signed, but its nonce is wrong: it rides in an event, no block
+        // takes it. (Put straight into the mempool, past its checks.)
+        let stale = transfer(&user, 7, [9; 32], 1);
+        node.mempool.push(stale.hash(), stale.clone());
+        let blocks = run_until(&mut node, |n| n.find_transaction(&ok.hash()).is_some());
+        assert!(stored(&node, &ok) && stored(&node, &stale));
+
+        // The block holds hashes, not a second copy.
+        let height = node.find_transaction(&ok.hash()).unwrap().1.height;
+        let record = node
+            .state
+            .read()
+            .unwrap()
+            .storage()
+            .get(&block_key(height))
+            .unwrap();
+        assert!(record.len() < bincode::serialized_size(&ok).unwrap() as usize);
+        assert!(node.get_block(height).unwrap().transactions.contains(&ok));
+        assert!(blocks.iter().any(|b| b.transactions.contains(&ok)));
+
+        // Idle, the node makes no events: keep it going to the epoch's end.
+        let to_epoch = |node: &mut Node, epoch| {
+            for _ in 0..200 {
+                if node.consensus.epoch == epoch {
+                    return;
+                }
+                node.create_event().unwrap();
+                node.process_consensus();
+            }
+            panic!("epoch {epoch} never came");
+        };
+        to_epoch(&mut node, 1);
+        assert!(!stored(&node, &stale), "unused, gone with its epoch");
+        let events = node
+            .state
+            .read()
+            .unwrap()
+            .storage()
+            .scan_prefix(&event_prefix(0));
+        assert!(events.is_empty());
+        // A replay of `ok` in the next epoch's events: refused again, but an
+        // earlier block refers to it, so it stays.
+        node.mempool.push(ok.hash(), ok.clone());
+        to_epoch(&mut node, 2);
+        assert!(stored(&node, &ok));
+        let (found, _) = node.find_transaction(&ok.hash()).unwrap();
+        assert_eq!(found, ok);
+        assert!(node.get_block(height).unwrap().transactions.contains(&ok));
     }
 
     #[test]
