@@ -14,12 +14,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
-use thunder_consensus::abft::{AbftConsensus, EventError};
+use thunder_consensus::abft::{AbftConsensus, EventDraft, EventError};
 use thunder_consensus::pos::ValidatorSet;
 use thunder_consensus::types::{Event, MAX_EVENT_TXS, MAX_EVIDENCE_PER_EVENT};
 use thunder_core::block::{tx_root, Block, BlockHeader, BlockSignature};
 use thunder_core::crypto::{self, Address, Hash, KeyPair, PublicKey};
-use thunder_core::evidence::{evidence_root, EquivocationProof};
+use thunder_core::evidence::{evidence_root, EquivocationProof, EventHeader};
 use thunder_core::state::{BlockContext, SignatureCheck, WorldState, MAX_TX_GAS, MIN_GAS_PRICE};
 use thunder_core::transaction::{
     verify_signatures, Transaction, TransactionKind, VerifiedTransaction,
@@ -28,6 +28,26 @@ use thunder_core::transaction::{
 use crate::genesis::{ChainParams, Genesis};
 use crate::mempool::Mempool;
 use crate::tx_store;
+
+/// Our own event, in the graph but not on disk yet (see `Node::add_own_event`).
+pub struct OwnEvent {
+    key: Vec<u8>,
+    payload: Vec<Hash>,
+    event: Event,
+}
+
+impl OwnEvent {
+    /// Store it, synced, and return it to be sent. Needs only the state, so
+    /// the node can serve others meanwhile. Writes reach the disk in order,
+    /// so the event never outlives its parents.
+    pub fn store(self, state: &RwLock<WorldState>) -> Event {
+        let state = state.read().unwrap();
+        let writes =
+            tx_store::event_writes(state.storage(), self.key, &self.event, &self.payload, true);
+        state.storage().write_batch(&writes);
+        self.event
+    }
+}
 
 /// Maximum number of pending transactions held in the mempool.
 pub const MAX_MEMPOOL_TXS: usize = 10_000;
@@ -150,6 +170,9 @@ pub struct Node {
     /// For each transaction of the block being built: its encoding hash if
     /// it is stored with its event already.
     built_hashes: Vec<Option<Hash>>,
+    /// Our latest event while it is in the graph but not on disk yet: it
+    /// must not be handed to anyone before then.
+    unstored_own: Option<Hash>,
     /// Committee of the last epoch, whose block signatures may still arrive.
     previous_committee: Option<ValidatorSet>,
     /// Signatures for blocks we have not derived yet.
@@ -202,12 +225,22 @@ impl Node {
             .with_epoch_rounds(genesis.params.epoch_rounds);
         consensus.set_previous_committee(meta.previous_committee.clone());
         let events = state.storage().scan_prefix(&event_prefix(meta.epoch));
-        let stored_events = events.len() as u64;
+        // Numbered by their keys: one may be missing (our own, signed but
+        // not stored before a crash, and so never sent), and the next
+        // number must not reuse a stored one.
+        let mut stored_events = 0;
         let mut event_index = HashMap::new();
-        for (seq, (_, bytes)) in events.into_iter().enumerate() {
+        for (key, bytes) in events {
+            let seq = key
+                .len()
+                .checked_sub(8)
+                .and_then(|at| key[at..].try_into().ok())
+                .map(u64::from_be_bytes)
+                .ok_or(NodeError::CorruptState)?;
+            stored_events = stored_events.max(seq + 1);
             let event =
                 tx_store::read_event(state.storage(), &bytes).ok_or(NodeError::CorruptState)?;
-            event_index.insert(event.hash, seq as u64);
+            event_index.insert(event.hash, seq);
             consensus
                 .add_event(event)
                 .map_err(|_| NodeError::CorruptState)?;
@@ -232,6 +265,7 @@ impl Node {
             has_new_events: true,
             built_outcomes: Vec::new(),
             built_hashes: Vec::new(),
+            unstored_own: None,
             previous_committee: meta.previous_committee,
             early_signatures: BTreeMap::new(),
             tombstoned: meta.tombstoned,
@@ -551,6 +585,16 @@ impl Node {
     /// Create this validator's next event, carrying pending transactions that
     /// are not in the graph yet.
     pub fn create_event(&mut self) -> Result<Event, EventError> {
+        let draft = self.draft_event();
+        let (event, header) = draft.sign(&self.key_pair, &self.network_id());
+        let event = self.add_own_event(event, header)?.store(&self.state);
+        self.own_event_stored();
+        Ok(event)
+    }
+
+    /// Our next event, all but the signature: chosen with the node held,
+    /// hashed and signed without (see `add_own_event`).
+    pub fn draft_event(&mut self) -> EventDraft {
         // What the round budget still allows; proofs first, if they fit.
         let budget = self.consensus.data_budget(&self.key_pair.address());
         let size = |value: &Vec<EquivocationProof>| {
@@ -588,50 +632,70 @@ impl Node {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let event = self.consensus.create_event_with_evidence(
-            &self.key_pair,
-            payload,
-            evidence,
-            timestamp,
-        )?;
+        self.consensus
+            .draft_event(&self.key_pair.address(), payload, evidence, timestamp)
+    }
+
+    /// Add our own event, signed from `draft_event` with `header`. It is
+    /// not stored yet: `OwnEvent::store` does that, and only then may it be
+    /// sent. Refused (`OutdatedDraft`) if another of ours came first.
+    pub fn add_own_event(
+        &mut self,
+        event: Event,
+        header: EventHeader,
+    ) -> Result<OwnEvent, EventError> {
+        let payload = header.payload.clone();
+        self.consensus.add_own_event(event.clone(), header)?;
         for proof in &event.evidence {
             self.reported_evidence.insert(proof.offender());
         }
-        self.store_event(&event, true);
+        let key = self.next_event_key(&event);
         self.collect_evidence();
-        Ok(event)
+        self.unstored_own = Some(event.hash);
+        Ok(OwnEvent {
+            key,
+            payload,
+            event,
+        })
+    }
+
+    /// `OwnEvent::store` is done: the event may be handed out now.
+    pub fn own_event_stored(&mut self) {
+        self.unstored_own = None;
     }
 
     /// Add an event received from another node.
     pub fn add_event(&mut self, event: Event) -> Result<(), EventError> {
         self.consensus.add_event(event.clone())?;
-        self.store_event(&event, false);
+        self.store_event(&event);
         self.collect_evidence();
         Ok(())
     }
 
-    /// Our own event must be on disk before it is sent anywhere (see `open`).
-    /// Events of others can be fetched again, so they need not wait for that;
-    /// writes reach the disk in order, so our event never outlives its parents.
-    fn store_event(&mut self, event: &Event, own: bool) {
-        self.has_new_events = true;
-        let key = event_key(event.epoch, self.stored_events);
-        self.event_index.insert(event.hash, self.stored_events);
-        self.stored_events += 1;
+    /// Store an event of another validator. Ours must be on disk before it
+    /// is sent anywhere (see `open`), and `OwnEvent::store` does that; these
+    /// can be fetched again, so they need not wait. Writes reach the disk in
+    /// order, so our event never outlives its parents.
+    fn store_event(&mut self, event: &Event) {
+        let key = self.next_event_key(event);
         // The header holds the encoding hashes; it is in the graph already.
         let payload = match self.consensus.dag.get(&event.hash) {
             Some(entry) => entry.header.payload.clone(),
             None => event.header().payload,
         };
         let state = self.state.read().unwrap();
-        let writes = tx_store::event_writes(state.storage(), key, event, &payload, own);
-        // Our own must survive a crash: signing another in its place would
-        // be equivocation. Anyone's can be fetched again.
-        if own {
-            state.storage().write_batch(&writes);
-        } else {
-            state.storage().write_batch_unsynced(&writes);
-        }
+        let writes = tx_store::event_writes(state.storage(), key, event, &payload, false);
+        // Unlike our own (`OwnEvent::store`), it can be fetched again.
+        state.storage().write_batch_unsynced(&writes);
+    }
+
+    /// Where the next event goes on disk.
+    fn next_event_key(&mut self, event: &Event) -> Vec<u8> {
+        self.has_new_events = true;
+        let key = event_key(event.epoch, self.stored_events);
+        self.event_index.insert(event.hash, self.stored_events);
+        self.stored_events += 1;
+        key
     }
 
     /// The full events of this epoch not in the past of `known`, oldest first,
@@ -641,6 +705,9 @@ impl Node {
         let state = self.state.read().unwrap();
         hashes
             .iter()
+            // Nothing can build on it before it is sent, so leaving it out
+            // leaves no gap.
+            .filter(|hash| Some(**hash) != self.unstored_own)
             .filter_map(|hash| {
                 let entry = self.consensus.dag.get(hash)?;
                 if !entry.released {
@@ -1572,6 +1639,65 @@ mod tests {
     }
 
     // ── Restart ────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_own_events_are_signed_apart_and_sent_only_once_stored() {
+        let keys: Vec<KeyPair> = (0..2).map(|_| KeyPair::generate()).collect();
+        let genesis = test_genesis(&keys.iter().collect::<Vec<_>>());
+        let (dir_a, dir_b) = (temp_dir(), temp_dir());
+        let mut a = open(&dir_a, &keys[0], &genesis).unwrap();
+        let mut b = open(&dir_b, &keys[1], &genesis).unwrap();
+        let first = a.create_event().unwrap();
+        b.add_event(first.clone()).unwrap();
+
+        // A draft overtaken by another event of ours is refused.
+        let stale = a.draft_event().sign(&keys[0], &a.network_id());
+        a.create_event().unwrap();
+        let events = a.consensus.dag.len();
+        assert!(matches!(
+            a.add_own_event(stale.0, stale.1),
+            Err(EventError::OutdatedDraft)
+        ));
+        assert_eq!(a.consensus.dag.len(), events);
+
+        // In the graph but not stored: not handed to peers yet.
+        let (event, header) = a.draft_event().sign(&keys[0], &a.network_id());
+        let own = a.add_own_event(event, header).unwrap();
+        let hash = own.event.hash;
+        let offered = |a: &Node| {
+            a.events_after(&[], usize::MAX)
+                .iter()
+                .any(|e| e.hash == hash)
+        };
+        assert!(!offered(&a));
+
+        // The machine dies before the write: a gap where it would have
+        // gone, and an event of the other validator after it.
+        drop(own);
+        let theirs = b.create_event().unwrap();
+        a.add_event(theirs.clone()).unwrap();
+        let stored = a.stored_events;
+        drop(a);
+        let mut a = open(&dir_a, &keys[0], &genesis).unwrap();
+        assert_eq!(a.stored_events, stored, "numbered after the gap");
+        assert!(a.consensus.dag.get(&hash).is_none(), "lost, and never sent");
+        assert!(a.consensus.dag.get(&theirs.hash).is_some());
+        // Its next event builds on the last one it stored: no fork.
+        let next = a.create_event().unwrap();
+        assert!(a
+            .events_after(&[], usize::MAX)
+            .iter()
+            .any(|e| e.hash == next.hash));
+        for event in a.events_after(&[], usize::MAX) {
+            if b.consensus.dag.get(&event.hash).is_none() {
+                b.add_event(event).unwrap();
+            }
+        }
+        assert!(b.consensus.dag.forkers().is_empty());
+        drop(a);
+        let a = open(&dir_a, &keys[0], &genesis).unwrap();
+        assert_eq!(a.stored_events, stored + 1, "nothing overwritten");
+    }
 
     #[test]
     fn test_restart_continues_the_chain() {

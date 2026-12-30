@@ -50,6 +50,32 @@ pub const MIN_MEMBER_BYTES: usize = thunder_core::limits::MAX_TX_BYTES;
 /// controls message timing cannot keep a vote tied forever.
 const COIN_FREQUENCY: u64 = 10;
 
+/// Our next event without its signature (see `AbftConsensus::draft_event`).
+pub struct EventDraft {
+    pub epoch: u64,
+    pub self_parent: Hash,
+    pub other_parent: Hash,
+    pub payload: Vec<Transaction>,
+    pub evidence: Vec<EquivocationProof>,
+    pub timestamp: u64,
+}
+
+impl EventDraft {
+    /// Hash and sign it: the slow part, which needs nothing of the node.
+    pub fn sign(self, key_pair: &KeyPair, network_id: &Hash) -> (Event, EventHeader) {
+        Event::new_signed_with_header(
+            key_pair,
+            network_id,
+            self.epoch,
+            self.self_parent,
+            self.other_parent,
+            self.payload,
+            self.evidence,
+            self.timestamp,
+        )
+    }
+}
+
 /// The aBFT consensus engine for one epoch.
 pub struct AbftConsensus {
     pub dag: Dag,
@@ -207,7 +233,22 @@ impl AbftConsensus {
         evidence: Vec<EquivocationProof>,
         timestamp: u64,
     ) -> Result<Event, EventError> {
-        let me = key_pair.address();
+        let draft = self.draft_event(&key_pair.address(), payload, evidence, timestamp);
+        let (event, header) = draft.sign(key_pair, &self.network_id);
+        self.add_own_event(event.clone(), header)?;
+        Ok(event)
+    }
+
+    /// Our next event, all but its signature: the slow part (hashing the
+    /// payload, signing) can then run without holding the node.
+    pub fn draft_event(
+        &self,
+        me: &Address,
+        payload: Vec<Transaction>,
+        evidence: Vec<EquivocationProof>,
+        timestamp: u64,
+    ) -> EventDraft {
+        let me = *me;
         let own = self.dag.latest_event(&me);
         let self_parent = own.map_or([0u8; 32], |e| e.event.hash);
         // Never step behind our own previous event.
@@ -221,21 +262,31 @@ impl AbftConsensus {
             .filter(|e| e.event.creator != me && !self.dag.is_ancestor(&e.event.hash, &self_parent))
             .max_by_key(|e| (e.generation, e.event.hash))
             .map_or([0u8; 32], |e| e.event.hash);
-        let (event, header) = Event::new_signed_with_header(
-            key_pair,
-            &self.network_id,
-            self.epoch,
+        EventDraft {
+            epoch: self.epoch,
             self_parent,
             other_parent,
             payload,
             evidence,
             timestamp,
-        );
-        // Our own event: its hash and signature were just made from this
-        // header, so they need no checking; every other rule still applies.
+        }
+    }
+
+    /// Add our own event, signed from a draft with `header`. Refused if our
+    /// chain moved on since the draft was made: signing a second event on
+    /// the same parent would be equivocation, so the draft must be dropped.
+    pub fn add_own_event(&mut self, event: Event, header: EventHeader) -> Result<(), EventError> {
+        let latest = self
+            .dag
+            .latest_event(&event.creator)
+            .map_or([0u8; 32], |e| e.event.hash);
+        if latest != event.self_parent {
+            return Err(EventError::OutdatedDraft);
+        }
+        // Its hash and signature were just made from this header, so they
+        // need no checking; every other rule still applies.
         self.check_event(&event)?;
-        self.admit_event(event.clone(), header)?;
-        Ok(event)
+        self.admit_event(event, header)
     }
 
     /// Verify an event and add it to the graph. Events come from the network,
@@ -575,6 +626,8 @@ pub enum EventError {
     InvalidSignature,
     #[error("event reports an equivocation that cannot be proven")]
     InvalidEvidence,
+    #[error("our chain moved on since this event was drafted")]
+    OutdatedDraft,
     #[error(transparent)]
     Dag(#[from] DagError),
 }

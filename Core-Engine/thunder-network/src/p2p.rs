@@ -182,21 +182,41 @@ impl P2p {
     /// decided blocks, and tell the peers. Call this about every 50 ms.
     pub fn drive(&self) -> Vec<Block> {
         let mut outgoing = Vec::new();
-        let blocks = {
+        // The node is held only to choose the event and to add it: hashing,
+        // signing and the synced write happen while it serves others.
+        let (draft, state) = {
             let mut node = self.node.write().expect("node lock");
             outgoing.extend(tx_batches(node.take_new_transactions()));
-            if node.needs_event()
+            let due = node.needs_event()
                 && self.may_sign(&node)
-                && Instant::now() >= *self.next_event_at.lock().unwrap()
-            {
-                match node.create_event() {
-                    Ok(event) => outgoing.push(NetworkMessage::Event(Box::new(event))),
-                    Err(e) => tracing::error!("Cannot create event: {}", e),
-                }
+                && Instant::now() >= *self.next_event_at.lock().unwrap();
+            let draft = due.then(|| {
                 *self.next_event_at.lock().unwrap() = Instant::now() + event_delay(&node);
-            }
-            node.process_consensus()
+                node.draft_event()
+            });
+            (draft, node.state.clone())
         };
+        if let Some(draft) = draft {
+            let (event, header) = draft.sign(&self.key_pair, &self.network_id);
+            let added = self
+                .node
+                .write()
+                .expect("node lock")
+                .add_own_event(event, header);
+            match added {
+                // On disk before anyone sees it.
+                Ok(own) => {
+                    let event = own.store(&state);
+                    self.node.write().expect("node lock").own_event_stored();
+                    outgoing.push(NetworkMessage::Event(Box::new(event)));
+                }
+                // Another of ours came first (e.g. synced back after a
+                // restart): this one is dropped unsent.
+                Err(EventError::OutdatedDraft) => {}
+                Err(e) => tracing::error!("Cannot create event: {}", e),
+            }
+        }
+        let blocks = self.node.write().expect("node lock").process_consensus();
         for block in &blocks {
             for signature in &block.certificate {
                 outgoing.push(NetworkMessage::BlockSignature {

@@ -180,11 +180,8 @@ impl Event {
             timestamp: self.timestamp,
             // The full encoding: `tx.hash()` leaves out the signature, so two
             // nodes could hold different bodies under one event hash.
-            payload: self
-                .payload
-                .iter()
-                .map(Transaction::encoding_hash)
-                .collect(),
+            // Megabytes of transactions: hashed on all cores.
+            payload: thunder_core::parallel::map(&self.payload, 64, Transaction::encoding_hash),
             evidence: self.evidence.iter().map(EquivocationProof::id).collect(),
             signature: self.signature.clone(),
         }
