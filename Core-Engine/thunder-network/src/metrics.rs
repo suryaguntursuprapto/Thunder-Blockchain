@@ -67,13 +67,17 @@ pub static OWN_EVENT: Stage = Stage::new("own_event", "events");
 pub static PEER_EVENT_ADD: Stage = Stage::new("peer_event_add", "events");
 pub static EVENTS_FETCHED: Stage = Stage::new("events_fetched", "requests");
 pub static CONSENSUS_ORDER: Stage = Stage::new("consensus_order", "rounds");
+/// Transactions in decided events; more than run when several events
+/// carry the same one.
+pub static ORDERED_TXS: Stage = Stage::new("ordered_txs", "txs");
 
 // Execution and storage.
+/// Transactions that ran, not counting system ones.
 pub static BLOCK_EXECUTE: Stage = Stage::new("block_execute", "txs");
 pub static BLOCK_STORE: Stage = Stage::new("block_store", "blocks");
 pub static MEMPOOL_REVALIDATE: Stage = Stage::new("mempool_revalidate", "blocks");
 
-pub static ALL: [&Stage; 15] = [
+pub static ALL: [&Stage; 16] = [
     &P2P_BYTES_IN,
     &P2P_BYTES_OUT,
     &NODE_LOCK_WAIT,
@@ -86,6 +90,7 @@ pub static ALL: [&Stage; 15] = [
     &PEER_EVENT_ADD,
     &EVENTS_FETCHED,
     &CONSENSUS_ORDER,
+    &ORDERED_TXS,
     &BLOCK_EXECUTE,
     &BLOCK_STORE,
     &MEMPOOL_REVALIDATE,

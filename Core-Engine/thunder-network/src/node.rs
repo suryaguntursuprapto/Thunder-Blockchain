@@ -753,7 +753,14 @@ impl Node {
                 Some(&output.payload_hashes),
                 &output.evidence,
             );
-            crate::metrics::BLOCK_EXECUTE.record(output.transactions.len() as u64, since);
+            let ran = block.as_ref().map_or(0, |b| {
+                b.transactions
+                    .iter()
+                    .filter(|tx| !tx.kind.is_system())
+                    .count()
+            });
+            crate::metrics::BLOCK_EXECUTE.record(ran as u64, since);
+            crate::metrics::ORDERED_TXS.add(output.transactions.len() as u64);
             if let Some(mut block) = block {
                 if self.is_validator() {
                     block.sign(&self.key_pair);
