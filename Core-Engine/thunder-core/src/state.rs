@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::crypto::{self, Address, Hash, PublicKey};
 use crate::state_hash::StateHash;
@@ -151,7 +151,7 @@ impl Default for Account {
 
 /// The entire world state: a collection of all accounts.
 pub struct WorldState {
-    storage: Storage,
+    storage: Arc<Storage>,
     /// In-memory cache of modified accounts (flushed on commit).
     cache: HashMap<Address, Account>,
     /// Dynamically tracked system contracts (e.g. StakingPool)
@@ -182,7 +182,7 @@ const STATE_HASH_KEY: &[u8] = b"state_hash";
 impl WorldState {
     /// Open or create the world state backed by LevelDB at the given path.
     pub fn new(db_path: &str) -> Self {
-        let storage = Storage::new(db_path);
+        let storage = Arc::new(Storage::new(db_path));
         let system_contracts = match storage.get(SYSTEM_CONTRACTS_KEY) {
             Some(bytes) => bincode::deserialize(&bytes).unwrap_or_default(),
             None => BTreeMap::new(),
@@ -824,6 +824,12 @@ impl WorldState {
     /// The database, for node data that must stay in step with the state.
     pub fn storage(&self) -> &Storage {
         &self.storage
+    }
+
+    /// The database, to read finalised data without holding the state's
+    /// lock. RocksDB takes reads while it writes.
+    pub fn shared_storage(&self) -> Arc<Storage> {
+        self.storage.clone()
     }
 
     // ── Internal helpers ───────────────────────────────────────────────

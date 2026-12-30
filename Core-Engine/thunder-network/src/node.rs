@@ -380,8 +380,7 @@ impl Node {
     /// How a finalised transaction ran. `None` for block rewards and for
     /// transactions finalised before nodes kept outcomes.
     pub fn transaction_outcome(&self, hash: &Hash) -> Option<TxOutcome> {
-        let state = self.state.read().unwrap();
-        bincode::deserialize(&state.storage().get(&outcome_key(hash))?).ok()
+        stored_outcome(self.state.read().unwrap().storage(), hash)
     }
 
     /// The newest finalised transactions sent from or to `address` (or that
@@ -1504,6 +1503,17 @@ fn load_block_body(storage: &thunder_core::storage::Storage, height: u64) -> Opt
 }
 
 /// A stored block with its certificate.
+/// A finalised block, read from `storage` (see `WorldState::shared_storage`).
+/// Not the latest: its certificate may still grow, see `Node::get_block`.
+pub fn stored_block(storage: &thunder_core::storage::Storage, height: u64) -> Option<Block> {
+    load_block(storage, height)
+}
+
+/// `Node::transaction_outcome`, read from `storage`.
+pub fn stored_outcome(storage: &thunder_core::storage::Storage, hash: &Hash) -> Option<TxOutcome> {
+    bincode::deserialize(&storage.get(&outcome_key(hash))?).ok()
+}
+
 fn load_block(storage: &thunder_core::storage::Storage, height: u64) -> Option<Block> {
     let mut block = load_block_body(storage, height)?;
     block.certificate = bincode::deserialize(&storage.get(&certificate_key(height))?).ok()?;

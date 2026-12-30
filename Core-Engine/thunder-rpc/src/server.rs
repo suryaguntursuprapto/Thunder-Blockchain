@@ -721,49 +721,68 @@ impl RpcHandler {
                         "\"height\" must be a number",
                     );
                 };
-                let node = context.node.read().unwrap();
-                let Some(block) = node.get_block(height) else {
-                    return JsonRpcResponse::error(request.id, -32602, "block not found");
+                // Only what tells where the block is, under the node's lock:
+                // reading and listing thousands of transactions there held
+                // up consensus for milliseconds at every poll.
+                let (latest, storage) = {
+                    let node = context.node.read().unwrap();
+                    if height > node.height() {
+                        return JsonRpcResponse::error(request.id, -32602, "block not found");
+                    }
+                    let latest = (height == node.height()).then(|| node.latest_block().clone());
+                    let storage = node.state.read().unwrap().shared_storage();
+                    (latest, storage)
                 };
-                let header = &block.header;
-                let mut gas_used = Some(0u64);
-                let txs: Vec<serde_json::Value> = block
-                    .transactions
-                    .iter()
-                    .map(|tx| {
-                        let outcome = node.transaction_outcome(&tx.hash());
-                        if !tx.kind.is_system() {
-                            gas_used = match (&outcome, gas_used) {
-                                (Some(o), Some(sum)) => Some(sum + o.gas_used),
-                                _ => None,
-                            };
-                        }
-                        tx_json(tx, Some(header), outcome.as_ref())
-                    })
-                    .collect();
-                JsonRpcResponse::success(
-                    request.id,
-                    serde_json::json!({
-                        "height": header.height,
-                        "hash": hash_hex(&block.hash()),
-                        "prev_hash": hash_hex(&header.prev_hash),
-                        "state_root": hash_hex(&header.state_root),
-                        "timestamp": header.timestamp,
-                        "epoch": header.epoch,
-                        "round": header.round,
-                        "validator": thunder_core::crypto::address_to_hex(&header.validator),
-                        "transactions": txs,
-                        "txn_count": block.transactions.len(),
-                        // Unknown for blocks stored before nodes kept outcomes.
-                        "gas_used": gas_used,
-                        "gas_limit": thunder_network::node::BLOCK_GAS_LIMIT,
-                        "base_fee": header.base_fee,
-                        "reward": header.reward.to_string(),
-                        "signatures": block.certificate.len(),
-                        "evidence": block.evidence.len(),
-                        "size": thunder_core::codec::encode(&block).len(),
-                    }),
-                )
+                let id = request.id;
+                tokio::task::spawn_blocking(move || {
+                    let Some(block) =
+                        latest.or_else(|| thunder_network::node::stored_block(&storage, height))
+                    else {
+                        return JsonRpcResponse::error(id, -32602, "block not found");
+                    };
+                    let header = &block.header;
+                    let mut gas_used = Some(0u64);
+                    let txs: Vec<serde_json::Value> = block
+                        .transactions
+                        .iter()
+                        .map(|tx| {
+                            let outcome =
+                                thunder_network::node::stored_outcome(&storage, &tx.hash());
+                            if !tx.kind.is_system() {
+                                gas_used = match (&outcome, gas_used) {
+                                    (Some(o), Some(sum)) => Some(sum + o.gas_used),
+                                    _ => None,
+                                };
+                            }
+                            tx_json(tx, Some(header), outcome.as_ref())
+                        })
+                        .collect();
+                    JsonRpcResponse::success(
+                        id,
+                        serde_json::json!({
+                            "height": header.height,
+                            "hash": hash_hex(&block.hash()),
+                            "prev_hash": hash_hex(&header.prev_hash),
+                            "state_root": hash_hex(&header.state_root),
+                            "timestamp": header.timestamp,
+                            "epoch": header.epoch,
+                            "round": header.round,
+                            "validator": thunder_core::crypto::address_to_hex(&header.validator),
+                            "transactions": txs,
+                            "txn_count": block.transactions.len(),
+                            // Unknown for blocks stored before nodes kept outcomes.
+                            "gas_used": gas_used,
+                            "gas_limit": thunder_network::node::BLOCK_GAS_LIMIT,
+                            "base_fee": header.base_fee,
+                            "reward": header.reward.to_string(),
+                            "signatures": block.certificate.len(),
+                            "evidence": block.evidence.len(),
+                            "size": thunder_core::codec::encode(&block).len(),
+                        }),
+                    )
+                })
+                .await
+                .unwrap_or_else(|_| JsonRpcResponse::error(id, -32603, "Internal error"))
             }
 
             "thunder_getTransactionByHash" => {
@@ -1533,6 +1552,22 @@ mod tests {
         assert_eq!(block["size"], thunder_core::codec::encode(&stored).len());
         assert_eq!(block["reward"], stored.header.reward.to_string());
         assert!(block["gas_used"].as_u64().unwrap() > 21_000);
+
+        // An older block comes from storage, read outside the node's lock;
+        // one not made yet is not found.
+        let latest = ctx.read().await.node.read().unwrap().height();
+        assert!(latest >= 1);
+        let older = ctx.read().await.node.read().unwrap().get_block(0).unwrap();
+        let req = make_request("thunder_getBlock", serde_json::json!({ "height": 0 }));
+        let block = RpcHandler::handle(&req, ctx.clone()).await.result.unwrap();
+        assert_eq!(block["hash"].as_str().unwrap(), hash_hex(&older.hash()));
+        assert_eq!(block["height"], 0);
+        let req = make_request(
+            "thunder_getBlock",
+            serde_json::json!({ "height": latest + 1 }),
+        );
+        let missing = RpcHandler::handle(&req, ctx.clone()).await;
+        assert!(missing.result.is_none());
 
         let req = make_request(
             "thunder_getTransactionsByAddress",
