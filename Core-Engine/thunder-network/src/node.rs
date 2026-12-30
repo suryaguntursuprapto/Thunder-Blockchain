@@ -147,7 +147,7 @@ pub struct Node {
     /// have consecutive nonces starting at the account's nonce.
     pub mempool: Mempool,
     /// Accepted since the last call to `take_new_transactions`.
-    new_transactions: Vec<Transaction>,
+    new_transactions: Vec<(Hash, Transaction)>,
     /// Consensus engine of the current epoch.
     pub consensus: AbftConsensus,
     /// All stakers as of the latest block. The next epoch's committee is taken
@@ -546,14 +546,15 @@ impl Node {
         }
 
         if relay {
-            self.new_transactions.push(tx.clone());
+            self.new_transactions.push((tx_hash, tx.clone()));
         }
         self.mempool.push(tx_hash, tx);
         Ok(())
     }
 
-    /// Transactions accepted since the last call, to be sent to peers.
-    pub fn take_new_transactions(&mut self) -> Vec<Transaction> {
+    /// Transactions accepted since the last call, to be sent to peers, with
+    /// their hashes.
+    pub fn take_new_transactions(&mut self) -> Vec<(Hash, Transaction)> {
         std::mem::take(&mut self.new_transactions)
     }
 
@@ -1723,7 +1724,7 @@ mod tests {
             let sent: Vec<Hash> = node
                 .take_new_transactions()
                 .iter()
-                .map(|t| t.hash())
+                .map(|(hash, _)| *hash)
                 .collect();
             if node.is_validator() {
                 // Its events carry the gossiped one to every node.

@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
-use thunder_consensus::types::Event;
+use thunder_consensus::types::{Event, MAX_EVENT_TXS};
 use thunder_core::block::{Block, BlockSignature};
 use thunder_core::crypto::Hash;
 use thunder_core::transaction::Transaction;
@@ -61,6 +61,96 @@ pub enum NetworkMessage {
     /// New pending transactions, many in one message: at most
     /// `MAX_TX_BATCH` of them. (Last, so earlier variants keep their tags.)
     Transactions(Vec<Transaction>),
+
+    /// `Event` without the transactions the receiver already has.
+    CompactEvent(Box<CompactEvent>),
+}
+
+/// An event whose payload holds only the transactions the receiver may
+/// lack. The others are named by their place in the full payload and their
+/// `Transaction::hash`, and taken from the receiver's mempool. The event's
+/// hash and signature cover the full payload, so a wrong copy is noticed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactEvent {
+    pub event: Event,
+    /// Places in the full payload, rising, with the hash of what goes there.
+    pub left_out: Vec<(u32, Hash)>,
+}
+
+/// Why a `CompactEvent` could not be made whole.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Restore {
+    /// Places out of order or out of range: the sender's fault.
+    Malformed,
+    /// A transaction we do not hold (any more): fetch the event whole.
+    Missing,
+}
+
+impl CompactEvent {
+    /// `event` without the transactions `has` says the peer holds; `hashes`
+    /// are those of its payload, in order. None if none can be left out.
+    pub fn new(event: &Event, hashes: &[Hash], has: impl Fn(&Hash) -> bool) -> Option<Self> {
+        if hashes.len() != event.payload.len() {
+            return None;
+        }
+        let mut left_out = Vec::new();
+        let mut payload = Vec::new();
+        for (place, (tx, hash)) in event.payload.iter().zip(hashes).enumerate() {
+            if has(hash) {
+                left_out.push((place as u32, *hash));
+            } else {
+                payload.push(tx.clone());
+            }
+        }
+        if left_out.is_empty() {
+            return None;
+        }
+        let event = Event {
+            hash: event.hash,
+            creator: event.creator,
+            epoch: event.epoch,
+            self_parent: event.self_parent,
+            other_parent: event.other_parent,
+            payload,
+            evidence: event.evidence.clone(),
+            timestamp: event.timestamp,
+            signature: event.signature.clone(),
+        };
+        Some(Self { event, left_out })
+    }
+
+    /// The full event, its left-out transactions found with `find`.
+    pub fn restore(
+        self,
+        mut find: impl FnMut(&Hash) -> Option<Transaction>,
+    ) -> Result<Event, Restore> {
+        let Self {
+            mut event,
+            left_out,
+        } = self;
+        let total = event.payload.len() + left_out.len();
+        if total > MAX_EVENT_TXS
+            || left_out.windows(2).any(|w| w[0].0 >= w[1].0)
+            || left_out
+                .last()
+                .is_some_and(|(place, _)| *place as usize >= total)
+        {
+            return Err(Restore::Malformed);
+        }
+        let mut sent = std::mem::take(&mut event.payload).into_iter();
+        let mut left_out = left_out.into_iter().peekable();
+        let mut payload = Vec::with_capacity(total);
+        for place in 0..total {
+            if left_out.peek().is_some_and(|(p, _)| *p as usize == place) {
+                let (_, hash) = left_out.next().expect("peeked");
+                payload.push(find(&hash).ok_or(Restore::Missing)?);
+            } else {
+                payload.push(sent.next().ok_or(Restore::Malformed)?);
+            }
+        }
+        event.payload = payload;
+        Ok(event)
+    }
 }
 
 /// Most transactions in one `Transactions` message.
@@ -81,6 +171,7 @@ impl NetworkMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use thunder_core::block::BlockHeader;
     use thunder_core::crypto::hash_sha3_256;
     use thunder_core::evidence::{EquivocationProof, EventHeader};
@@ -160,6 +251,74 @@ mod tests {
     /// The encodings are part of consensus: event and transaction hashes and
     /// every signature cover them. These digests must never change, also not
     /// when the serialisation library is replaced.
+    /// `event()` with five distinct transactions.
+    fn event_of_five() -> (Event, Vec<Hash>) {
+        let mut event = event();
+        event.payload = (0..5)
+            .map(|nonce| Transaction {
+                nonce,
+                ..transaction()
+            })
+            .collect();
+        let hashes = event.payload.iter().map(Transaction::hash).collect();
+        (event, hashes)
+    }
+
+    fn encoded(event: &Event) -> Vec<u8> {
+        NetworkMessage::Event(Box::new(event.clone())).to_bytes()
+    }
+
+    #[test]
+    fn test_compact_event_leaves_out_what_the_peer_holds() {
+        let (event, hashes) = event_of_five();
+        let held = [hashes[0], hashes[3], hashes[4]];
+        let compact = CompactEvent::new(&event, &hashes, |h| held.contains(h)).unwrap();
+        assert_eq!(
+            compact.event.payload,
+            vec![event.payload[1].clone(), event.payload[2].clone()]
+        );
+        assert_eq!(
+            compact.left_out,
+            vec![(0, hashes[0]), (3, hashes[3]), (4, hashes[4])]
+        );
+        let mempool: HashMap<Hash, Transaction> = hashes
+            .iter()
+            .copied()
+            .zip(event.payload.iter().cloned())
+            .collect();
+        let restored = compact.restore(|h| mempool.get(h).cloned()).unwrap();
+        assert_eq!(encoded(&restored), encoded(&event));
+
+        // Nothing held: the plain event goes.
+        assert!(CompactEvent::new(&event, &hashes, |_| false).is_none());
+        // Hashes that do not fit the payload: likewise.
+        assert!(CompactEvent::new(&event, &hashes[..4], |_| true).is_none());
+    }
+
+    #[test]
+    fn test_compact_event_refuses_what_it_cannot_restore() {
+        let (event, hashes) = event_of_five();
+        let compact = CompactEvent::new(&event, &hashes, |h| *h == hashes[2]).unwrap();
+        assert_eq!(
+            compact.clone().restore(|_| None).unwrap_err(),
+            Restore::Missing
+        );
+
+        let all = |c: CompactEvent| c.restore(|_| Some(transaction()));
+        let mut swapped = compact.clone();
+        swapped.left_out = vec![(3, hashes[3]), (1, hashes[1])];
+        assert_eq!(all(swapped).unwrap_err(), Restore::Malformed);
+        let mut repeated = compact.clone();
+        repeated.left_out = vec![(1, hashes[1]), (1, hashes[1])];
+        assert_eq!(all(repeated).unwrap_err(), Restore::Malformed);
+        let mut beyond = compact.clone();
+        beyond.left_out = vec![(5, hashes[2])];
+        assert_eq!(all(beyond).unwrap_err(), Restore::Malformed);
+        let mut huge = compact;
+        huge.left_out = (0..=MAX_EVENT_TXS as u32).map(|i| (i, [0; 32])).collect();
+        assert_eq!(all(huge).unwrap_err(), Restore::Malformed);
+    }
+
     #[test]
     fn test_wire_format_is_unchanged() {
         let digest = |bytes: Vec<u8>| hex::encode(hash_sha3_256(&bytes));

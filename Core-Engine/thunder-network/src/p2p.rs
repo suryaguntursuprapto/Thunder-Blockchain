@@ -12,7 +12,7 @@
 //  every connection has a message budget, a bounded send queue and a timeout.
 // ---------------------------------------------------------------------------
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -36,7 +36,7 @@ use crate::pq_transport::{
     ClientHello, FrameOpener, FrameSealer, HandshakeInitiator, HandshakeResponder, SecureSession,
     ServerHello,
 };
-use crate::protocol::{NetworkMessage, MAX_TX_BATCH};
+use crate::protocol::{CompactEvent, NetworkMessage, Restore, MAX_TX_BATCH};
 
 /// Largest encrypted frame: a full block plus its certificate.
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -86,6 +86,14 @@ const BUDGET_MAX: f64 = 10_000.0;
 const TX_COST: f64 = 0.2;
 /// Bytes of transactions in one `Transactions` message.
 const MAX_TX_BATCH_BYTES: usize = 2 * 1024 * 1024;
+/// How long an unanswered request for events blocks the next one to the
+/// same peer. One answer brings everything we lack, and can be large: a
+/// request per arriving event (every 20 ms from each validator while one
+/// is missing) would fetch the same events many times over.
+const EVENTS_ANSWER_WAIT: Duration = Duration::from_millis(500);
+/// Transactions remembered per peer as held by it. Forgetting one only
+/// means sending it whole once more.
+const KNOWN_TXS: usize = 1 << 16;
 
 /// Addresses kept for finding peers, in all and per IP address. The per-IP
 /// limit keeps one machine from filling the book (and so from surrounding us
@@ -118,7 +126,47 @@ struct Peer {
     remote: SocketAddr,
     /// The side that opened the connection.
     initiator: Address,
-    sender: mpsc::Sender<Arc<NetworkMessage>>,
+    sender: mpsc::Sender<Arc<Outgoing>>,
+    /// Transactions it holds, shared with the connection's writer.
+    known: Arc<Mutex<KnownTxs>>,
+}
+
+/// A message queued for a peer, with the hashes of the transactions it
+/// carries (those of a `Transactions` batch or of an event's payload), so
+/// they are hashed once and not once per peer.
+struct Outgoing {
+    message: NetworkMessage,
+    txs: Vec<Hash>,
+}
+
+/// A new connection's id, its send queue, and what its peer holds.
+type Registered = (u64, mpsc::Receiver<Arc<Outgoing>>, Arc<Mutex<KnownTxs>>);
+
+/// Transactions a peer holds as far as we know: we sent them, or it did.
+/// The oldest are forgotten first.
+#[derive(Default)]
+struct KnownTxs {
+    set: HashSet<Hash>,
+    order: VecDeque<Hash>,
+}
+
+impl KnownTxs {
+    fn contains(&self, hash: &Hash) -> bool {
+        self.set.contains(hash)
+    }
+
+    fn extend<'a>(&mut self, hashes: impl IntoIterator<Item = &'a Hash>) {
+        for hash in hashes {
+            if self.set.insert(*hash) {
+                self.order.push_back(*hash);
+            }
+        }
+        while self.order.len() > KNOWN_TXS {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+    }
 }
 
 /// The node's connections. Create with [`P2p::start`].
@@ -131,6 +179,12 @@ pub struct P2p {
     next_connection: AtomicU64,
     /// Peers dropped because their send queue was full.
     slow_drops: AtomicU64,
+    /// Compact events made whole from the mempool, and ones fetched whole
+    /// because something was missing.
+    restored_events: AtomicU64,
+    refetched_events: AtomicU64,
+    /// Peers asked for events and not answered yet, with when.
+    asked_for_events: Mutex<HashMap<Address, Instant>>,
     handshakes: Semaphore,
     next_event_at: Mutex<Instant>,
     first_peer_at: OnceLock<Instant>,
@@ -169,6 +223,9 @@ impl P2p {
             peers: Mutex::new(HashMap::new()),
             next_connection: AtomicU64::new(0),
             slow_drops: AtomicU64::new(0),
+            restored_events: AtomicU64::new(0),
+            refetched_events: AtomicU64::new(0),
+            asked_for_events: Mutex::new(HashMap::new()),
             handshakes: Semaphore::new(MAX_HANDSHAKES),
             next_event_at: Mutex::new(Instant::now()),
             first_peer_at: OnceLock::new(),
@@ -219,7 +276,8 @@ impl P2p {
                 Ok(own) => {
                     let event = own.store(&state);
                     self.node.write().expect("node lock").own_event_stored();
-                    outgoing.push(NetworkMessage::Event(Box::new(event)));
+                    let txs = thunder_core::parallel::map(&event.payload, 64, Transaction::hash);
+                    outgoing.push((NetworkMessage::Event(Box::new(event)), txs));
                 }
                 // Another of ours came first (e.g. synced back after a
                 // restart): this one is dropped unsent.
@@ -230,14 +288,15 @@ impl P2p {
         let blocks = self.node.write().expect("node lock").process_consensus();
         for block in &blocks {
             for signature in &block.certificate {
-                outgoing.push(NetworkMessage::BlockSignature {
+                let message = NetworkMessage::BlockSignature {
                     height: block.header.height,
                     signature: signature.clone(),
-                });
+                };
+                outgoing.push((message, Vec::new()));
             }
         }
-        for message in outgoing {
-            self.broadcast(message, None);
+        for (message, txs) in outgoing {
+            self.broadcast_with(message, txs, None);
         }
         blocks
     }
@@ -335,7 +394,7 @@ impl P2p {
         remote: SocketAddr,
     ) {
         let id = crypto::address_from_public_key(&session.peer_identity_pk);
-        let Some((connection, queue)) = self.register(id, outgoing, remote) else {
+        let Some((connection, queue, known)) = self.register(id, outgoing, remote) else {
             return;
         };
         let name = crypto::address_to_hex(&id)[..10].to_string();
@@ -346,7 +405,7 @@ impl P2p {
 
         self.greet(id);
         let result = tokio::select! {
-            result = write_loop(writer, sealer, queue) => result,
+            result = write_loop(writer, sealer, queue, known) => result,
             result = self.read_loop(id, reader, opener) => result,
         };
         let reason = result.map_or_else(|e| e.to_string(), |_| "closed".to_string());
@@ -354,16 +413,12 @@ impl P2p {
         let mut peers = self.peers.lock().unwrap();
         if peers.get(&id).is_some_and(|p| p.connection == connection) {
             peers.remove(&id);
+            self.asked_for_events.lock().unwrap().remove(&id);
         }
     }
 
     /// Add a connection to the table, or refuse it.
-    fn register(
-        &self,
-        id: Address,
-        outgoing: bool,
-        remote: SocketAddr,
-    ) -> Option<(u64, mpsc::Receiver<Arc<NetworkMessage>>)> {
+    fn register(&self, id: Address, outgoing: bool, remote: SocketAddr) -> Option<Registered> {
         let me = self.key_pair.address();
         if id == me {
             return None;
@@ -403,6 +458,7 @@ impl P2p {
         self.first_peer_at.get_or_init(Instant::now);
         let connection = self.next_connection.fetch_add(1, Ordering::Relaxed);
         let (sender, queue) = mpsc::channel(SEND_QUEUE);
+        let known = Arc::new(Mutex::new(KnownTxs::default()));
         // Replacing an entry drops its sender, which ends the old connection.
         peers.insert(
             id,
@@ -411,9 +467,10 @@ impl P2p {
                 remote,
                 initiator,
                 sender,
+                known: known.clone(),
             },
         );
-        Some((connection, queue))
+        Some((connection, queue, known))
     }
 
     async fn read_loop(
@@ -471,30 +528,38 @@ impl P2p {
                     let height = node.height() + 1;
                     self.send(&from, NetworkMessage::GetBlock { height });
                 } else if epoch == node.consensus.epoch && events_digest != digest(&node) {
-                    self.send(&from, get_events(&node));
+                    self.ask_for_events(&from, &node);
                 }
             }
-            NetworkMessage::Transaction(tx) => self.take_transactions(vec![*tx])?,
+            NetworkMessage::Transaction(tx) => self.take_transactions(&from, vec![*tx])?,
             NetworkMessage::Transactions(txs) => {
                 if txs.len() > MAX_TX_BATCH {
                     return Err("too many transactions in one message".into());
                 }
-                self.take_transactions(txs)?;
+                self.take_transactions(&from, txs)?;
             }
-            NetworkMessage::Event(event) => {
-                let mut node = self.write_node()?;
-                // Forks travel only as ancestors of honest events: a cheater
-                // could otherwise flood the network with them.
-                if node.consensus.dag.forkers().contains_key(&event.creator) {
-                    return Ok(());
-                }
-                match node.add_event((*event).clone()) {
-                    Ok(()) => {
-                        drop(node);
-                        self.broadcast(NetworkMessage::Event(event), Some(&from));
+            NetworkMessage::Event(event) => self.take_event(&from, *event, false)?,
+            NetworkMessage::CompactEvent(compact) => {
+                let restored = {
+                    let node = self.read_node()?;
+                    if node.consensus.dag.get(&compact.event.hash).is_some() {
+                        return Ok(());
                     }
-                    Err(e) if is_missing_parent(&e) => self.send(&from, get_events(&node)),
-                    Err(e) => check_event_error(e)?,
+                    // Pending, or already in a block (an event can come late).
+                    compact.restore(|hash| {
+                        node.mempool
+                            .get(hash)
+                            .cloned()
+                            .or_else(|| node.find_transaction(hash).map(|(tx, _)| tx))
+                    })
+                };
+                match restored {
+                    Ok(event) => {
+                        self.restored_events.fetch_add(1, Ordering::Relaxed);
+                        self.take_event(&from, event, true)?
+                    }
+                    Err(Restore::Missing) => self.refetch(&from)?,
+                    Err(Restore::Malformed) => return Err("malformed compact event".into()),
                 }
             }
             NetworkMessage::GetEvents { epoch, known } => {
@@ -507,6 +572,7 @@ impl P2p {
                 }
             }
             NetworkMessage::Events(events) => {
+                self.asked_for_events.lock().unwrap().remove(&from);
                 let mut node = self.write_node()?;
                 let needed = without_unused_forks(&node, &events);
                 for event in events {
@@ -576,8 +642,14 @@ impl P2p {
         self.send(&id, NetworkMessage::GetPeers);
         let Ok(node) = self.read_node() else { return };
         self.send(&id, status(&node));
-        for batch in tx_batches(node.mempool.iter().cloned().collect()) {
-            self.send(&id, batch);
+        let pending = node
+            .mempool
+            .entries()
+            .map(|(h, tx)| (*h, tx.clone()))
+            .collect();
+        drop(node);
+        for (batch, txs) in tx_batches(pending) {
+            self.send_with(&id, batch, txs);
         }
     }
 
@@ -726,10 +798,16 @@ impl P2p {
     }
 
     fn send(&self, to: &Address, message: NetworkMessage) {
+        self.send_with(to, message, Vec::new());
+    }
+
+    /// `send` of a message carrying the transactions `txs` hashes to.
+    fn send_with(&self, to: &Address, message: NetworkMessage, txs: Vec<Hash>) {
+        let message = Arc::new(Outgoing { message, txs });
         let mut peers = self.peers.lock().unwrap();
         let sent = peers
             .get(to)
-            .is_none_or(|p| p.sender.try_send(Arc::new(message)).is_ok());
+            .is_none_or(|p| p.sender.try_send(message).is_ok());
         if !sent {
             peers.remove(to); // too slow: ends the connection
             self.slow_drops.fetch_add(1, Ordering::Relaxed);
@@ -737,7 +815,12 @@ impl P2p {
     }
 
     fn broadcast(&self, message: NetworkMessage, except: Option<&Address>) {
-        let message = Arc::new(message);
+        self.broadcast_with(message, Vec::new(), except);
+    }
+
+    /// `broadcast` of a message carrying the transactions `txs` hashes to.
+    fn broadcast_with(&self, message: NetworkMessage, txs: Vec<Hash>, except: Option<&Address>) {
+        let message = Arc::new(Outgoing { message, txs });
         self.peers.lock().unwrap().retain(|id, peer| {
             let kept = Some(id) == except || peer.sender.try_send(message.clone()).is_ok();
             if !kept {
@@ -750,12 +833,15 @@ impl P2p {
     /// Admit transactions from a peer. Signatures are checked on all cores
     /// before taking the node's lock, and only for ones not pending already:
     /// every peer passes each transaction on.
-    fn take_transactions(&self, txs: Vec<Transaction>) -> NetResult<()> {
+    fn take_transactions(&self, from: &Address, txs: Vec<Transaction>) -> NetResult<()> {
+        let hashes: Vec<Hash> = txs.iter().map(Transaction::hash).collect();
+        self.peer_holds(from, &hashes);
         let (fresh, keys): (Vec<Transaction>, Vec<_>) = {
             let node = self.read_node()?;
             txs.into_iter()
-                .filter(|tx| node.mempool.get(&tx.hash()) != Some(tx))
-                .map(|tx| {
+                .zip(&hashes)
+                .filter(|(tx, hash)| node.mempool.get(hash) != Some(tx))
+                .map(|(tx, _)| {
                     let key = node.recorded_key(&tx);
                     (tx, key)
                 })
@@ -776,6 +862,71 @@ impl P2p {
             return Err("transaction with an invalid signature".into());
         }
         Ok(())
+    }
+
+    /// Add an event from a peer and pass it on. One `restored` from a
+    /// `CompactEvent` that turns out wrong (we hold another copy of one of
+    /// its transactions, e.g. one with its key) is fetched whole instead.
+    fn take_event(&self, from: &Address, event: Event, restored: bool) -> NetResult<()> {
+        let mut node = self.write_node()?;
+        // Forks travel only as ancestors of honest events: a cheater
+        // could otherwise flood the network with them.
+        if node.consensus.dag.forkers().contains_key(&event.creator) {
+            return Ok(());
+        }
+        match node.add_event(event.clone()) {
+            Ok(()) => {
+                drop(node);
+                let txs = thunder_core::parallel::map(&event.payload, 64, Transaction::hash);
+                self.peer_holds(from, &txs);
+                self.broadcast_with(NetworkMessage::Event(Box::new(event)), txs, Some(from));
+            }
+            Err(e) if is_missing_parent(&e) => self.ask_for_events(from, &node),
+            Err(EventError::WrongHash) if restored => {
+                drop(node);
+                self.refetch(from)?
+            }
+            Err(e) => check_event_error(e)?,
+        }
+        Ok(())
+    }
+
+    /// Ask `from` for the events we lack, whole, after a compact one could
+    /// not be made whole.
+    fn refetch(&self, from: &Address) -> NetResult<()> {
+        self.refetched_events.fetch_add(1, Ordering::Relaxed);
+        self.ask_for_events(from, &*self.read_node()?);
+        Ok(())
+    }
+
+    /// Ask `from` for the events we lack, unless an earlier request is
+    /// still unanswered (see `EVENTS_ANSWER_WAIT`).
+    fn ask_for_events(&self, from: &Address, node: &Node) {
+        {
+            let mut asked = self.asked_for_events.lock().unwrap();
+            let now = Instant::now();
+            if asked
+                .get(from)
+                .is_some_and(|t| now < *t + EVENTS_ANSWER_WAIT)
+            {
+                return;
+            }
+            asked.insert(*from, now);
+        }
+        self.send(from, get_events(node));
+    }
+
+    /// `from` holds these transactions: events need not carry them to it.
+    fn peer_holds(&self, from: &Address, txs: &[Hash]) {
+        let known = self
+            .peers
+            .lock()
+            .unwrap()
+            .get(from)
+            .map(|p| p.known.clone());
+        if let Some(known) = known {
+            known.lock().unwrap().extend(txs);
+        }
     }
 
     fn read_node(&self) -> NetResult<std::sync::RwLockReadGuard<'_, Node>> {
@@ -803,20 +954,23 @@ fn latest_hashes(node: &Node) -> Vec<Hash> {
 }
 
 /// `txs` as `Transactions` messages, each within the count and byte limits.
-fn tx_batches(txs: Vec<Transaction>) -> Vec<NetworkMessage> {
+/// With the hashes of each batch's transactions.
+fn tx_batches(txs: Vec<(Hash, Transaction)>) -> Vec<(NetworkMessage, Vec<Hash>)> {
     let mut batches = Vec::new();
-    let (mut batch, mut bytes) = (Vec::new(), 0);
-    for tx in txs {
+    let (mut batch, mut hashes, mut bytes) = (Vec::new(), Vec::new(), 0);
+    for (hash, tx) in txs {
         let size = bincode::serialized_size(&tx).unwrap_or(u64::MAX) as usize;
         if !batch.is_empty() && (batch.len() == MAX_TX_BATCH || bytes + size > MAX_TX_BATCH_BYTES) {
-            batches.push(NetworkMessage::Transactions(std::mem::take(&mut batch)));
+            let full = NetworkMessage::Transactions(std::mem::take(&mut batch));
+            batches.push((full, std::mem::take(&mut hashes)));
             bytes = 0;
         }
         bytes += size;
         batch.push(tx);
+        hashes.push(hash);
     }
     if !batch.is_empty() {
-        batches.push(NetworkMessage::Transactions(batch));
+        batches.push((NetworkMessage::Transactions(batch), hashes));
     }
     batches
 }
@@ -918,13 +1072,31 @@ async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Ne
     Ok(writer.flush().await?)
 }
 
+/// Sends the queue in order. An event goes without the transactions the
+/// peer holds; what is sent, the peer holds from then on. In order on one
+/// connection, so a batch reaches the peer before an event built on it.
 async fn write_loop(
     mut writer: impl AsyncWrite + Unpin,
     mut sealer: FrameSealer,
-    mut queue: mpsc::Receiver<Arc<NetworkMessage>>,
+    mut queue: mpsc::Receiver<Arc<Outgoing>>,
+    known: Arc<Mutex<KnownTxs>>,
 ) -> NetResult<()> {
-    while let Some(message) = queue.recv().await {
-        let bytes = sealer.seal(&message)?;
+    while let Some(outgoing) = queue.recv().await {
+        let compact = {
+            let mut known = known.lock().unwrap();
+            let compact = match &outgoing.message {
+                NetworkMessage::Event(event) => {
+                    CompactEvent::new(event, &outgoing.txs, |hash| known.contains(hash))
+                }
+                _ => None,
+            };
+            known.extend(&outgoing.txs);
+            compact
+        };
+        let bytes = match compact {
+            Some(compact) => sealer.seal(&NetworkMessage::CompactEvent(Box::new(compact)))?,
+            None => sealer.seal(&outgoing.message)?,
+        };
         timeout(IDLE_TIMEOUT, write_frame(&mut writer, &bytes)).await??;
     }
     Ok(())
@@ -1037,6 +1209,80 @@ mod tests {
                 assert_eq!(a[..shared], b[..shared], "nodes disagree");
             }
         }
+    }
+
+    /// Two validators, and a funded sender, connected.
+    async fn pair_with_sender() -> (TestNode, TestNode, KeyPair, [KeyPair; 2]) {
+        let keys = [KeyPair::generate(), KeyPair::generate()];
+        let sender = KeyPair::generate();
+        let mut genesis = genesis(&keys);
+        genesis.accounts = vec![crate::genesis::GenesisAccount {
+            address: crypto::address_to_hex(&sender.address()),
+            balance: 1_000_000_000,
+        }];
+        let a = start(&keys[0], &genesis, &[]).await;
+        let b = start(&keys[1], &genesis, &[a.address]).await;
+        until("connected", || {
+            a.p2p.peer_count() == 1 && b.p2p.peer_count() == 1
+        })
+        .await;
+        (a, b, sender, keys)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_events_leave_out_transactions_the_peer_holds() {
+        let (a, b, sender, _) = pair_with_sender().await;
+        for amount in 1..=5 {
+            pay(&a, &sender, [9; 32], amount);
+        }
+        until("every transfer runs on both", || {
+            [&a, &b].iter().all(|n| balance(n, &[9; 32]) == 15)
+        })
+        .await;
+        let restored = |n: &TestNode| n.p2p.restored_events.load(Ordering::Relaxed);
+        assert!(restored(&b) > 0, "b had every transaction before a's event");
+        assert_same_chain(&[&a, &b]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_a_compact_event_missing_a_transaction_is_fetched_whole() {
+        let (a, b, sender, keys) = pair_with_sender().await;
+        // a makes its event by hand, carrying a transaction b never got.
+        a.driver.abort();
+        let mut tx =
+            Transaction::new_transfer(DEFAULT_CHAIN_ID, 0, sender.address(), [9; 32], 7, 21_000, 1);
+        tx.sign(&sender);
+        let event = {
+            let mut node = a.node.write().unwrap();
+            let checked = VerifiedTransaction::check(tx.clone(), None).unwrap();
+            node.add_gossiped_transaction(checked).unwrap();
+            node.create_event().unwrap()
+        };
+        assert_eq!(event.payload, vec![tx]);
+        let hashes: Vec<Hash> = event.payload.iter().map(Transaction::hash).collect();
+        let compact = CompactEvent::new(&event, &hashes, |_| true).unwrap();
+        assert!(compact.event.payload.is_empty());
+
+        b.p2p
+            .handle(
+                keys[0].address(),
+                NetworkMessage::CompactEvent(Box::new(compact)),
+            )
+            .unwrap();
+        assert_eq!(b.p2p.refetched_events.load(Ordering::Relaxed), 1);
+        assert_eq!(b.p2p.restored_events.load(Ordering::Relaxed), 0);
+        // Asked for at once; the status sync every second would also bring
+        // it, so this does not tell the two apart.
+        until("b has the event, whole", || {
+            b.node
+                .read()
+                .unwrap()
+                .consensus
+                .dag
+                .get(&event.hash)
+                .is_some()
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
