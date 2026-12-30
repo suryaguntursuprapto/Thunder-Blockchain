@@ -88,7 +88,7 @@ fn record_traffic(keys: &[KeyPair], genesis: &Genesis) -> (Traffic, Vec<String>)
         NetworkMessage::Status {
             height,
             epoch: 0,
-            events_digest: [1; 32],
+            latest: vec![[1; 32]],
         },
         NetworkMessage::Hello { listen_port: 7000 },
         NetworkMessage::GetPeers,

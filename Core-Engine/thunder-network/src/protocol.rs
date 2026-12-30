@@ -20,8 +20,9 @@ pub enum NetworkMessage {
     Status {
         height: u64,
         epoch: u64,
-        /// Hash of its latest events; differs if one side misses some.
-        events_digest: Hash,
+        /// The sender's latest event of each creator. One the receiver does
+        /// not know, also a second later, means it misses events.
+        latest: Vec<Hash>,
     },
 
     /// Sent once after connecting: the port the sender accepts peers on.

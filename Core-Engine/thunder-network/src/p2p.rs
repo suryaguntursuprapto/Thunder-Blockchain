@@ -185,6 +185,8 @@ pub struct P2p {
     refetched_events: AtomicU64,
     /// Peers asked for events and not answered yet, with when.
     asked_for_events: Mutex<HashMap<Address, Instant>>,
+    /// Per peer, the events in its last status that we did not know.
+    unknown_latest: Mutex<HashMap<Address, HashSet<Hash>>>,
     handshakes: Semaphore,
     next_event_at: Mutex<Instant>,
     first_peer_at: OnceLock<Instant>,
@@ -226,6 +228,7 @@ impl P2p {
             restored_events: AtomicU64::new(0),
             refetched_events: AtomicU64::new(0),
             asked_for_events: Mutex::new(HashMap::new()),
+            unknown_latest: Mutex::new(HashMap::new()),
             handshakes: Semaphore::new(MAX_HANDSHAKES),
             next_event_at: Mutex::new(Instant::now()),
             first_peer_at: OnceLock::new(),
@@ -414,6 +417,7 @@ impl P2p {
         if peers.get(&id).is_some_and(|p| p.connection == connection) {
             peers.remove(&id);
             self.asked_for_events.lock().unwrap().remove(&id);
+            self.unknown_latest.lock().unwrap().remove(&id);
         }
     }
 
@@ -521,14 +525,24 @@ impl P2p {
             NetworkMessage::Status {
                 height,
                 epoch,
-                events_digest,
+                latest,
             } => {
                 let node = self.read_node()?;
                 if epoch > node.consensus.epoch && height > node.height() {
                     let height = node.height() + 1;
                     self.send(&from, NetworkMessage::GetBlock { height });
-                } else if epoch == node.consensus.epoch && events_digest != digest(&node) {
-                    self.ask_for_events(&from, &node);
+                } else if epoch == node.consensus.epoch {
+                    // Under load the newest events are usually still on their
+                    // way, so only one still unknown a status later shows a gap.
+                    let dag = &node.consensus.dag;
+                    let unknown: HashSet<Hash> = latest
+                        .into_iter()
+                        .filter(|hash| dag.get(hash).is_none())
+                        .collect();
+                    let before = self.unknown_latest.lock().unwrap().insert(from, unknown);
+                    if before.is_some_and(|before| before.iter().any(|h| dag.get(h).is_none())) {
+                        self.ask_for_events(&from, &node);
+                    }
                 }
             }
             NetworkMessage::Transaction(tx) => self.take_transactions(&from, vec![*tx])?,
@@ -944,7 +958,7 @@ fn status(node: &Node) -> NetworkMessage {
     NetworkMessage::Status {
         height: node.height(),
         epoch: node.consensus.epoch,
-        events_digest: digest(node),
+        latest: latest_hashes(node),
     }
 }
 
@@ -973,10 +987,6 @@ fn tx_batches(txs: Vec<(Hash, Transaction)>) -> Vec<(NetworkMessage, Vec<Hash>)>
         batches.push((NetworkMessage::Transactions(batch), hashes));
     }
     batches
-}
-
-fn digest(node: &Node) -> Hash {
-    crypto::hash_sha3_256(&latest_hashes(node).concat())
 }
 
 fn get_events(node: &Node) -> NetworkMessage {
@@ -1283,6 +1293,45 @@ mod tests {
                 .is_some()
         })
         .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_a_status_asks_for_events_only_when_one_stays_unknown() {
+        let (a, b, _, _) = pair_with_sender().await;
+        a.driver.abort();
+        let tip = |n: &TestNode, who: &Address| {
+            let node = n.node.read().unwrap();
+            node.consensus.dag.latest_event(who).map(|e| e.event.hash)
+        };
+        let a_id = a.node.read().unwrap().key_pair.address();
+        let a_tip = tip(&a, &a_id);
+        until("b has a's events so far", || tip(&b, &a_id) == a_tip).await;
+        let event = a.node.write().unwrap().create_event().unwrap();
+
+        // Statuses from a stranger, so no real one gets in between.
+        let peer = KeyPair::generate().address();
+        let epoch = b.node.read().unwrap().consensus.epoch;
+        let status = |latest: Vec<Hash>| {
+            let message = NetworkMessage::Status {
+                height: 0,
+                epoch,
+                latest,
+            };
+            b.p2p.handle(peer, message).unwrap();
+        };
+        let asked = || b.p2p.asked_for_events.lock().unwrap().contains_key(&peer);
+
+        // Still on its way at one status, here by the next: nothing to ask.
+        status(vec![event.hash]);
+        b.node.write().unwrap().add_event(event).unwrap();
+        status(Vec::new());
+        assert!(!asked());
+
+        // Still missing a status later: a gap, so ask.
+        status(vec![[5; 32]]);
+        assert!(!asked());
+        status(Vec::new());
+        assert!(asked());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
