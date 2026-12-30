@@ -519,43 +519,47 @@ impl RpcHandler {
                         .map_err(|_| "Deserialization failed")
                     });
 
-                match parse_res {
-                    Ok(tx) => {
-                        let chain_id = context.node.read().unwrap().chain_id;
-                        if tx.chain_id != chain_id {
-                            return JsonRpcResponse::error(
-                                request.id,
-                                -32000,
-                                &format!(
-                                    "Invalid Chain ID. Expected {}, got {}",
-                                    chain_id, tx.chain_id
-                                ),
-                            );
-                        }
-
-                        let hash = thunder_core::crypto::hash_to_hex(&tx.hash());
-                        // The signature check is the slow part: done before
-                        // the node's lock, so requests check theirs at once.
-                        let key = context.node.read().unwrap().recorded_key(&tx);
-                        let Some(tx) =
-                            thunder_core::transaction::VerifiedTransaction::check(tx, key.as_ref())
-                        else {
-                            return JsonRpcResponse::error(
-                                request.id,
-                                -32001,
-                                "invalid transaction signature",
-                            );
-                        };
-                        match context.node.write().unwrap().add_verified_transaction(tx) {
-                            Ok(_) => JsonRpcResponse::success(
-                                request.id,
-                                serde_json::json!({ "tx_hash": format!("0x{}", hash) }),
+                let tx = match parse_res {
+                    Ok(tx) => tx,
+                    Err(e) => return JsonRpcResponse::error(request.id, -32602, e),
+                };
+                // Checking the signature is CPU work and the node's lock can
+                // be held while a block runs: neither may hold up the async
+                // threads, which also carry the peer connections.
+                let node = context.node.clone();
+                let id = request.id;
+                tokio::task::spawn_blocking(move || {
+                    let chain_id = node.read().unwrap().chain_id;
+                    if tx.chain_id != chain_id {
+                        return JsonRpcResponse::error(
+                            id,
+                            -32000,
+                            &format!(
+                                "Invalid Chain ID. Expected {}, got {}",
+                                chain_id, tx.chain_id
                             ),
-                            Err(e) => JsonRpcResponse::error(request.id, -32001, &e),
-                        }
+                        );
                     }
-                    Err(e) => JsonRpcResponse::error(request.id, -32602, e),
-                }
+
+                    let hash = thunder_core::crypto::hash_to_hex(&tx.hash());
+                    // The signature check is the slow part: done before
+                    // the node's lock, so requests check theirs at once.
+                    let key = node.read().unwrap().recorded_key(&tx);
+                    let Some(tx) =
+                        thunder_core::transaction::VerifiedTransaction::check(tx, key.as_ref())
+                    else {
+                        return JsonRpcResponse::error(id, -32001, "invalid transaction signature");
+                    };
+                    match node.write().unwrap().add_verified_transaction(tx) {
+                        Ok(_) => JsonRpcResponse::success(
+                            id,
+                            serde_json::json!({ "tx_hash": format!("0x{}", hash) }),
+                        ),
+                        Err(e) => JsonRpcResponse::error(id, -32001, &e),
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| JsonRpcResponse::error(id, -32603, "Internal error"))
             }
 
             "thunder_requestFaucet" => {
