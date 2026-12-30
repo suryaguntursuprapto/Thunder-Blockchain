@@ -1,0 +1,6 @@
+# chacha20 0.9 takes its NEON backend on 64-bit ARM (Apple silicon, AWS
+# Graviton) only when told to; otherwise P2P encryption runs in plain
+# software there, about a fifth slower. x86 detects AVX2 by itself.
+# A RUSTFLAGS environment variable replaces this list.
+[target.'cfg(target_arch = "aarch64")']
+rustflags = ["--cfg", "chacha20_force_neon"]

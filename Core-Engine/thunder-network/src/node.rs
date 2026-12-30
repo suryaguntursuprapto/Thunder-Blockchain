@@ -435,18 +435,27 @@ impl Node {
 
     /// Add a transaction to the mempool.
     pub fn add_transaction(&mut self, tx: Transaction) -> Result<(), String> {
-        self.admit(tx, false)
+        self.admit(tx, false, true)
     }
 
     /// `add_transaction` for one whose signature was checked already, e.g.
     /// by the RPC or P2P layer before taking the node's lock.
     pub fn add_verified_transaction(&mut self, tx: VerifiedTransaction) -> Result<(), String> {
-        self.admit(tx.into_inner(), true)
+        self.admit(tx.into_inner(), true, true)
+    }
+
+    /// `add_verified_transaction` for one a peer sent. Every peer sends on
+    /// what it accepts, so each copy came over several links. A validator
+    /// sends none on: its events carry the transaction to every node. Other
+    /// nodes cannot, so they still pass it on.
+    pub fn add_gossiped_transaction(&mut self, tx: VerifiedTransaction) -> Result<(), String> {
+        let relay = !self.is_validator();
+        self.admit(tx.into_inner(), true, relay)
     }
 
     /// Every transaction in the mempool has a checked signature: blocks
     /// rely on that to skip checking it again.
-    fn admit(&mut self, tx: Transaction, checked: bool) -> Result<(), String> {
+    fn admit(&mut self, tx: Transaction, checked: bool, relay: bool) -> Result<(), String> {
         // SystemReward transactions are created by the block producer only and
         // must never enter through the mempool.
         if tx.kind.is_system() {
@@ -536,7 +545,9 @@ impl Node {
             ));
         }
 
-        self.new_transactions.push(tx.clone());
+        if relay {
+            self.new_transactions.push(tx.clone());
+        }
         self.mempool.push(tx_hash, tx);
         Ok(())
     }
@@ -1693,6 +1704,35 @@ mod tests {
         drop(a);
         let a = open(&dir_a, &keys[0], &genesis).unwrap();
         assert_eq!(a.stored_events, stored + 1, "nothing overwritten");
+    }
+
+    #[test]
+    fn test_only_nodes_outside_the_committee_pass_gossip_on() {
+        let validator = KeyPair::generate();
+        let genesis = test_genesis(&[&validator]);
+        let mut ours = open(&temp_dir(), &validator, &genesis).unwrap();
+        let mut full = open(&temp_dir(), &KeyPair::generate(), &genesis).unwrap();
+        for node in [&mut ours, &mut full] {
+            let sender = fund(node, 1_000_000_000);
+            let gossiped = transfer(&sender, 0, [9; 32], 1);
+            let submitted = transfer(&sender, 1, [9; 32], 1);
+            let checked = |tx: &Transaction| VerifiedTransaction::check(tx.clone(), None).unwrap();
+            node.add_gossiped_transaction(checked(&gossiped)).unwrap();
+            node.add_verified_transaction(checked(&submitted)).unwrap();
+            assert_eq!(node.mempool.len(), 2);
+            let sent: Vec<Hash> = node
+                .take_new_transactions()
+                .iter()
+                .map(|t| t.hash())
+                .collect();
+            if node.is_validator() {
+                // Its events carry the gossiped one to every node.
+                assert_eq!(sent, vec![submitted.hash()]);
+            } else {
+                assert_eq!(sent, vec![gossiped.hash(), submitted.hash()]);
+            }
+        }
+        assert!(ours.is_validator() && !full.is_validator());
     }
 
     #[test]

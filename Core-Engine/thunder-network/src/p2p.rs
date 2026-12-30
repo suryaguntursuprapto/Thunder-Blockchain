@@ -770,7 +770,7 @@ impl P2p {
         for tx in checked.into_iter().flatten() {
             // Other reasons to refuse one are normal, e.g. a used nonce.
             // Accepted ones are passed on by `drive`.
-            let _ = node.add_verified_transaction(tx);
+            let _ = node.add_gossiped_transaction(tx);
         }
         if forged {
             return Err("transaction with an invalid signature".into());
