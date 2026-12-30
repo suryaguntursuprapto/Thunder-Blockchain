@@ -31,8 +31,7 @@ use crate::mempool::Mempool;
 /// Maximum number of pending transactions held in the mempool.
 pub const MAX_MEMPOOL_TXS: usize = 10_000;
 
-/// Maximum size of a transaction's data payload (contract bytecode / call data).
-pub const MAX_TX_DATA_BYTES: usize = 256 * 1024;
+pub use thunder_core::limits::{MAX_BLOCK_BYTES, MAX_TX_DATA_BYTES};
 
 /// Total gas limit of the transactions in one block. Bounds how long any node
 /// needs to execute a block.
@@ -41,9 +40,6 @@ pub const BLOCK_GAS_LIMIT: u64 = 100_000_000;
 /// Largest number of validators in an epoch's committee. Messages and
 /// signature checks grow with it.
 pub const MAX_COMMITTEE: usize = 100;
-
-/// Total size of the transactions in one block, so it fits a network message.
-pub const MAX_BLOCK_BYTES: usize = 8 * 1024 * 1024;
 
 /// How far ahead of our chain block signatures are remembered.
 const MAX_EARLY_SIGNATURE_BLOCKS: u64 = 64;
@@ -274,7 +270,6 @@ impl Node {
             .values()
             .filter(|p| !self.reported_evidence.contains(&p.offender()))
             .filter(|p| self.consensus.verify_evidence(p))
-            .take(MAX_EVIDENCE_PER_EVENT)
     }
 
     fn initialise(state: &mut WorldState, genesis: &Genesis) -> Result<(), NodeError> {
@@ -541,11 +536,18 @@ impl Node {
         let size = |value: &Vec<EquivocationProof>| {
             bincode::serialized_size(value).unwrap_or(u64::MAX) as usize
         };
-        let mut evidence: Vec<EquivocationProof> = self.unreported_evidence().cloned().collect();
-        if size(&evidence) > budget {
-            evidence.clear();
+        // One by one, so a proof too big for this event leaves room for the
+        // others; it goes in a later one, with a fresh budget.
+        let mut evidence: Vec<EquivocationProof> = Vec::new();
+        let mut used = size(&evidence);
+        for proof in self.unreported_evidence() {
+            let bytes = bincode::serialized_size(proof).unwrap_or(u64::MAX) as usize;
+            if evidence.len() < MAX_EVIDENCE_PER_EVENT && used.saturating_add(bytes) <= budget {
+                used += bytes;
+                evidence.push(proof.clone());
+            }
         }
-        let room = budget.saturating_sub(size(&evidence));
+        let room = budget.saturating_sub(used);
 
         let undecided = self.consensus.undecided_transactions();
         let (mut bytes, mut gas) = (0usize, 0u64);

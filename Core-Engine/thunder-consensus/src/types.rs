@@ -53,9 +53,10 @@ impl Validator {
 
 // ── DAG Event ──────────────────────────────────────────────────────────────
 
-pub use thunder_core::evidence::{MAX_EVENT_TXS, MAX_EVIDENCE_PER_EVENT};
-/// Largest total size of the transactions in one event.
-pub const MAX_EVENT_BYTES: usize = 1024 * 1024;
+pub use thunder_core::limits::{MAX_EVENT_TXS, MAX_EVIDENCE_PER_EVENT};
+/// Largest data an event can carry: one member's round budget, which is all
+/// of `MAX_ROUND_BYTES` in a committee of one.
+pub const MAX_EVENT_BYTES: usize = crate::abft::MAX_ROUND_BYTES;
 
 /// A signed node of the aBFT hashgraph.
 ///

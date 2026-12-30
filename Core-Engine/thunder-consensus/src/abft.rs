@@ -23,7 +23,7 @@ use thunder_core::transaction::Transaction;
 
 use crate::dag::{Dag, DagError};
 use crate::pos::ValidatorSet;
-use crate::types::{Event, RoundOutput, MAX_EVENT_BYTES, MAX_EVENT_TXS, MAX_EVIDENCE_PER_EVENT};
+use crate::types::{Event, RoundOutput, MAX_EVENT_TXS, MAX_EVIDENCE_PER_EVENT};
 use thunder_core::evidence::{EquivocationProof, EventHeader};
 
 /// Rounds in an epoch unless the genesis says otherwise. Changes to the
@@ -38,8 +38,13 @@ pub const MAX_EVENTS_PER_ROUND: u64 = 1_000;
 
 /// Transaction and proof bytes the whole committee may add in one round: the
 /// most one block can take. Each member gets an equal share, but never less
-/// than one full event.
-pub const MAX_ROUND_BYTES: usize = 8 * 1024 * 1024;
+/// than room for the largest transaction.
+pub const MAX_ROUND_BYTES: usize = thunder_core::limits::MAX_BLOCK_BYTES;
+
+/// The smallest share of a round: the largest transaction must still fit.
+/// Committees of more than `MAX_ROUND_BYTES / MIN_MEMBER_BYTES` (32)
+/// members get this.
+pub const MIN_MEMBER_BYTES: usize = thunder_core::limits::MAX_TX_BYTES;
 
 /// Every n-th voting round uses a pseudo-random coin, so an adversary that
 /// controls message timing cannot keep a vote tied forever.
@@ -148,9 +153,10 @@ impl AbftConsensus {
         self.last_decided_round >= self.epoch_rounds
     }
 
-    /// Bytes each committee member may add in one round.
+    /// Bytes each committee member may add in one round, and so the most one
+    /// event may carry.
     pub fn round_budget(&self) -> usize {
-        (MAX_ROUND_BYTES / self.committee.count().max(1)).max(MAX_EVENT_BYTES)
+        (MAX_ROUND_BYTES / self.committee.count().max(1)).max(MIN_MEMBER_BYTES)
     }
 
     /// Bytes `creator`'s next event can carry for sure without breaking the
@@ -160,9 +166,7 @@ impl AbftConsensus {
             .dag
             .latest_event(creator)
             .map_or(0, |e| e.bytes_in_round);
-        self.round_budget()
-            .saturating_sub(used)
-            .min(MAX_EVENT_BYTES)
+        self.round_budget().saturating_sub(used)
     }
 
     /// Whether some transaction is in the graph but not final yet. Validators
@@ -267,9 +271,11 @@ impl AbftConsensus {
             .ok_or(EventError::NotAValidator)?
             .public_key
             .clone();
+        // Also an event that starts a new round, and so escapes the check of
+        // the round's total, stays within one member's share.
         if event.payload.len() > MAX_EVENT_TXS
-            || event.payload_bytes() > MAX_EVENT_BYTES
             || event.evidence.len() > MAX_EVIDENCE_PER_EVENT
+            || event.data_bytes() > self.round_budget()
         {
             return Err(EventError::TooLarge);
         }
@@ -945,6 +951,33 @@ mod tests {
                 engine.create_event(kp, vec![], ts).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn test_event_size_follows_the_committee() {
+        // Alone, a validator may fill a whole block with one event.
+        let (_, set) = committee(&[1]);
+        assert_eq!(
+            AbftConsensus::new(NET, 0, set).round_budget(),
+            MAX_ROUND_BYTES
+        );
+
+        // In a large committee every share is small, so a round still
+        // carries about one block, but the largest transaction always fits.
+        let (keys, set) = committee(&[1; 40]);
+        let mut engine = AbftConsensus::new(NET, 0, set);
+        assert_eq!(engine.round_budget(), MIN_MEMBER_BYTES);
+        let largest = thunder_core::limits::MAX_TX_DATA_BYTES;
+        engine
+            .create_event(&keys[0], vec![big_tx(1, largest)], 1)
+            .unwrap();
+        // A first event checks no round total; its own size still counts.
+        let two = vec![
+            big_tx(2, largest / 2 + 8_192),
+            big_tx(3, largest / 2 + 8_192),
+        ];
+        let event = Event::new_signed(&keys[1], &NET, 0, [0; 32], [0; 32], two, 2);
+        assert_eq!(engine.add_event(event), Err(EventError::TooLarge));
     }
 
     #[test]

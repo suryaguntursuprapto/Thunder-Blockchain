@@ -45,6 +45,15 @@ const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
 /// Events sent in answer to one request.
 const MAX_SYNC_BYTES: usize = 4 * 1024 * 1024;
 
+/// Room in a frame for what the size limits leave out: an event's header and
+/// payload hashes, a block's header, reward, evidence and certificate.
+const FRAME_OVERHEAD: usize = 2 * 1024 * 1024;
+// A sync answer may run one event past its limit; a block arrives whole.
+const _: () = assert!(
+    MAX_SYNC_BYTES + thunder_consensus::types::MAX_EVENT_BYTES + FRAME_OVERHEAD <= MAX_FRAME_BYTES
+);
+const _: () = assert!(crate::node::MAX_BLOCK_BYTES + FRAME_OVERHEAD <= MAX_FRAME_BYTES);
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Peers send a status every second, so silence means a dead connection.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);

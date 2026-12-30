@@ -10,10 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::crypto::{self, Address, Hash, PublicKey, Signature};
 
-/// Most transactions one event may carry.
-pub const MAX_EVENT_TXS: usize = 500;
-/// Most equivocation proofs one event may carry.
-pub const MAX_EVIDENCE_PER_EVENT: usize = 4;
+pub use crate::limits::{MAX_EVENT_TXS, MAX_EVIDENCE_PER_EVENT};
 
 /// What a validator signs for a consensus event: everything but the bodies of
 /// its transactions and proofs, which are represented by their hashes.
