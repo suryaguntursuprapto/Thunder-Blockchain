@@ -430,10 +430,11 @@ fn four(options: &Options, work: &Load) {
     let took = started.elapsed();
     let heights: Vec<u64> = nodes.iter().map(Node::height).collect();
     println!(
-        "   all four, one core     {}   ({events} events, height {heights:?})",
+        "   all four, in turn      {}   ({events} events, height {heights:?})",
         rate(n, took)
     );
-    // Every validator does the same work; on four machines it runs at once.
+    // The validators take turns, each using the whole machine; on four
+    // machines they would run at once.
     println!(
         "   one machine each (est.){}",
         rate(n, took / VALIDATORS as u32)
@@ -450,11 +451,19 @@ fn exchange(
 ) -> (usize, usize) {
     let validators = nodes.len();
     let n = txs.len();
-    // Each sender's transfers go to one validator, as a wallet would send them.
-    for (i, tx) in txs.iter().enumerate() {
-        nodes[(i / per_sender) % validators]
-            .add_transaction(tx.clone())
-            .unwrap();
+    // Each sender's transfers go to one validator, as a wallet would send
+    // them; it checks them as RPC and P2P do, on all cores before its lock.
+    for (v, node) in nodes.iter_mut().enumerate() {
+        let mine: Vec<Transaction> = txs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| (i / per_sender) % validators == v)
+            .map(|(_, tx)| tx.clone())
+            .collect();
+        let keys: Vec<_> = mine.iter().map(|tx| node.recorded_key(tx)).collect();
+        for tx in VerifiedTransaction::check_all(mine, &keys) {
+            node.add_verified_transaction(tx.unwrap()).unwrap();
+        }
     }
     // Every event goes to every other validator, in the order it was made,
     // so parents always arrive first.
