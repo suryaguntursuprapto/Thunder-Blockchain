@@ -199,10 +199,21 @@ impl Event {
             .fold(0, usize::saturating_add)
     }
 
-    /// What the event's transactions and proofs take up, for budgets.
+    /// What the event's transactions and proofs take up, for budgets. Like
+    /// the payload, proofs count one by one, without the list around them:
+    /// an event carrying neither is free, so a validator whose budget is
+    /// spent can still create the events that end the round.
     pub fn data_bytes(&self) -> usize {
-        let evidence = bincode::serialized_size(&self.evidence).unwrap_or(u64::MAX) as usize;
-        self.payload_bytes().saturating_add(evidence)
+        self.payload_bytes()
+            .saturating_add(Self::evidence_bytes(&self.evidence))
+    }
+
+    /// The budget `proofs` take up in an event.
+    pub fn evidence_bytes(proofs: &[EquivocationProof]) -> usize {
+        proofs
+            .iter()
+            .map(|p| bincode::serialized_size(p).unwrap_or(u64::MAX) as usize)
+            .fold(0, usize::saturating_add)
     }
 }
 

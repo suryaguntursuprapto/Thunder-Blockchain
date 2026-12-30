@@ -597,15 +597,12 @@ impl Node {
     pub fn draft_event(&mut self) -> EventDraft {
         // What the round budget still allows; proofs first, if they fit.
         let budget = self.consensus.data_budget(&self.key_pair.address());
-        let size = |value: &Vec<EquivocationProof>| {
-            bincode::serialized_size(value).unwrap_or(u64::MAX) as usize
-        };
         // One by one, so a proof too big for this event leaves room for the
         // others; it goes in a later one, with a fresh budget.
         let mut evidence: Vec<EquivocationProof> = Vec::new();
-        let mut used = size(&evidence);
+        let mut used = 0usize;
         for proof in self.unreported_evidence() {
-            let bytes = bincode::serialized_size(proof).unwrap_or(u64::MAX) as usize;
+            let bytes = Event::evidence_bytes(std::slice::from_ref(proof));
             if evidence.len() < MAX_EVIDENCE_PER_EVENT && used.saturating_add(bytes) <= budget {
                 used += bytes;
                 evidence.push(proof.clone());
@@ -613,12 +610,11 @@ impl Node {
         }
         let room = budget.saturating_sub(used);
 
-        let undecided = self.consensus.undecided_transactions();
         let (mut bytes, mut gas) = (0usize, 0u64);
         let payload: Vec<Transaction> = self
             .mempool
             .entries()
-            .filter(|(hash, _)| !undecided.contains(*hash))
+            .filter(|(hash, _)| !self.consensus.is_undecided(hash))
             .map(|(_, tx)| tx)
             .take_while(|tx| {
                 bytes += bincode::serialized_size(tx).unwrap_or(u64::MAX) as usize;

@@ -920,8 +920,7 @@ fn main() {
                 let peer_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let peers_seen = peer_count.clone();
                 let forger = rt.spawn(async move {
-                    let mut interval =
-                        tokio::time::interval(tokio::time::Duration::from_millis(50));
+                    let mut interval = tokio::time::interval(thunder_network::p2p::DRIVE_INTERVAL);
                     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
                         interval.tick().await;

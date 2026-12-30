@@ -92,6 +92,10 @@ pub struct AbftConsensus {
     witnesses: BTreeMap<u64, Vec<Hash>>,
     /// Events that are not final yet, in insertion order.
     unordered: Vec<Hash>,
+    /// For each transaction in `unordered` events, how many carry it.
+    undecided: HashMap<Hash, u32>,
+    /// The transaction hashes of each `unordered` event, hashed once.
+    unordered_txs: HashMap<Hash, Vec<Hash>>,
     last_decided_round: u64,
     epoch_rounds: u64,
 }
@@ -108,6 +112,8 @@ impl AbftConsensus {
             decided: Vec::new(),
             witnesses: BTreeMap::new(),
             unordered: Vec::new(),
+            undecided: HashMap::new(),
+            unordered_txs: HashMap::new(),
             last_decided_round: 0,
             epoch_rounds: EPOCH_ROUNDS,
         }
@@ -204,13 +210,9 @@ impl AbftConsensus {
             .any(|e| !e.event.payload.is_empty() || !e.event.evidence.is_empty())
     }
 
-    /// Hashes of all transactions in the graph that are not final yet.
-    pub fn undecided_transactions(&self) -> HashSet<Hash> {
-        self.unordered
-            .iter()
-            .filter_map(|h| self.dag.get(h))
-            .flat_map(|e| e.event.payload.iter().map(|tx| tx.hash()))
-            .collect()
+    /// Whether a transaction is in the graph but not final yet.
+    pub fn is_undecided(&self, tx: &Hash) -> bool {
+        self.undecided.contains_key(tx)
     }
 
     // ── Adding events ──────────────────────────────────────────────────
@@ -363,9 +365,16 @@ impl AbftConsensus {
         }
 
         let hash = event.hash;
+        let txs: Vec<Hash> = thunder_core::parallel::map(&event.payload, 64, Transaction::hash);
         self.dag.insert_with_header(event, header)?;
         self.assign_round(&hash);
         self.unordered.push(hash);
+        for tx in &txs {
+            *self.undecided.entry(*tx).or_default() += 1;
+        }
+        if !txs.is_empty() {
+            self.unordered_txs.insert(hash, txs);
+        }
         Ok(())
     }
 
@@ -516,6 +525,16 @@ impl AbftConsensus {
             .into_iter()
             .partition(|x| famous.iter().all(|w| self.dag.is_ancestor(x, w)));
         self.unordered = rest;
+        for event in &received {
+            for hash in self.unordered_txs.remove(event).unwrap_or_default() {
+                if let Some(n) = self.undecided.get_mut(&hash) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.undecided.remove(&hash);
+                    }
+                }
+            }
+        }
         self.decided.extend(received.iter().copied());
 
         // Ties are broken with a value nobody knows when creating the event.
@@ -688,12 +707,56 @@ mod tests {
         engine.create_event(&keys[0], vec![tx(1)], 5).unwrap();
         assert!(engine.process().is_empty());
         assert!(engine.has_undecided_transactions());
-        engine.create_event(&keys[0], vec![], 6).unwrap();
+        assert!(engine.is_undecided(&tx(1).hash()));
+        // Carried twice: undecided until both events are ordered.
+        engine.create_event(&keys[0], vec![tx(1)], 6).unwrap();
         engine.create_event(&keys[0], vec![], 7).unwrap();
         let out = engine.process();
         assert_eq!(out[0].transactions.len(), 1);
         assert_eq!(out[0].timestamp, 5);
+        assert!(engine.is_undecided(&tx(1).hash()));
+        for ts in 8..12 {
+            engine.create_event(&keys[0], vec![], ts).unwrap();
+        }
+        engine.process();
         assert!(!engine.has_undecided_transactions());
+        assert!(!engine.is_undecided(&tx(1).hash()));
+        assert!(engine.undecided.is_empty() && engine.unordered_txs.is_empty());
+    }
+
+    #[test]
+    fn test_a_spent_budget_still_allows_empty_events() {
+        // Two validators, one of them silent: the round cannot end, and the
+        // other fills its share to 4 bytes short of the budget.
+        let (keys, set) = committee(&[10, 10]);
+        let mut engine = AbftConsensus::new(NET, 0, set);
+        let me = keys[0].address();
+        let base = bincode::serialized_size(&tx(0)).unwrap() as usize;
+        let largest = base + thunder_core::limits::MAX_TX_DATA_BYTES;
+        let mut left = engine.round_budget() - 4;
+        let mut ts = 1;
+        while left > 0 {
+            let size = if left > 2 * largest {
+                largest
+            } else if left > largest {
+                left / 2
+            } else {
+                left
+            };
+            let mut big = tx(ts);
+            big.data = vec![0; size - base];
+            engine.create_event(&keys[0], vec![big], ts).unwrap();
+            left -= size;
+            ts += 1;
+        }
+        assert_eq!(engine.data_budget(&me), 4);
+        assert_eq!(
+            engine.create_event(&keys[0], vec![tx(ts)], ts).err(),
+            Some(EventError::RoundBudgetExceeded)
+        );
+        // Nothing to carry costs nothing: it can still help end the round.
+        engine.create_event(&keys[0], vec![], ts).unwrap();
+        engine.create_event(&keys[0], vec![], ts + 1).unwrap();
     }
 
     #[test]

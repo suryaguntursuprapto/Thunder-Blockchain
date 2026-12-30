@@ -58,6 +58,17 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Peers send a status every second, so silence means a dead connection.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
+/// How often `drive` should be called.
+pub const DRIVE_INTERVAL: Duration = MIN_EVENT_INTERVAL;
+/// Shortest gap between our events, while transactions wait to be ordered:
+/// a round takes a few events, so this sets how soon a transaction is final.
+const MIN_EVENT_INTERVAL: Duration = Duration::from_millis(20);
+/// The busy gap per validator. Every node checks every validator's events,
+/// so a large committee keeps the slow pace: at most 200 events a second
+/// to verify below ten validators, and no more than before above.
+const EVENT_INTERVAL_PER_VALIDATOR: Duration = Duration::from_millis(5);
+/// Gap while only an epoch is awaited, which is in no hurry: fewer events
+/// to store.
 const EVENT_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_EVENT_INTERVAL: Duration = Duration::from_secs(30);
 /// How long to sync with the first peer before creating our first event of an
@@ -823,6 +834,9 @@ fn get_events(node: &Node) -> NetworkMessage {
 
 /// Events are created quickly while rounds make progress. If they do not (too
 /// much stake is offline), slow down instead of piling up useless events.
+/// A round that is merely slow (a busy machine) must not count as stuck, so
+/// how long one may take is the same at either pace: about 3 s at full
+/// speed, then the gap doubles about every 0.4 s of events.
 fn event_delay(node: &Node) -> Duration {
     let me = node.key_pair.address();
     let in_round = node
@@ -830,8 +844,15 @@ fn event_delay(node: &Node) -> Duration {
         .dag
         .latest_event(&me)
         .map_or(0, |e| e.index_in_round);
-    let doublings = (in_round.saturating_sub(64) / 8).min(16) as u32;
-    (EVENT_INTERVAL * 2u32.pow(doublings)).min(MAX_EVENT_INTERVAL)
+    let base = if node.has_work_to_order() {
+        let members = node.consensus.committee().count() as u32;
+        (EVENT_INTERVAL_PER_VALIDATOR * members).clamp(MIN_EVENT_INTERVAL, EVENT_INTERVAL)
+    } else {
+        EVENT_INTERVAL
+    };
+    let per_slow = (EVENT_INTERVAL.as_millis() / base.as_millis()) as u64;
+    let doublings = (in_round.saturating_sub(64 * per_slow) / (8 * per_slow)).min(16) as u32;
+    (base * 2u32.pow(doublings)).min(MAX_EVENT_INTERVAL)
 }
 
 fn is_missing_parent(error: &EventError) -> bool {

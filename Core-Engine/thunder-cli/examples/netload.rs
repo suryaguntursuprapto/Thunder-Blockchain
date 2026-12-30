@@ -181,14 +181,9 @@ fn submit(rpcs: &[Rpc], txs: &[Vec<Transaction>]) -> usize {
 /// User transactions in blocks after `from`, read from `rpc` until `count`
 /// are final or `limit` passes. Returns when the last one was seen and the
 /// height reached.
-fn wait_final(
-    rpc: &Rpc,
-    from: u64,
-    count: usize,
-    started: Instant,
-    limit: Duration,
-) -> (Option<Duration>, u64) {
+fn wait_final(rpc: &Rpc, from: u64, count: usize, started: Instant, limit: Duration) -> Final {
     let (mut seen, mut next) = (0usize, from + 1);
+    let mut blocks = Vec::new();
     while started.elapsed() < limit {
         let height = rpc.height();
         while next <= height {
@@ -197,15 +192,30 @@ fn wait_final(
                 txs.iter().filter(|tx| tx["kind"] == "Transfer").count()
             });
             seen += user;
+            blocks.push(Seen {
+                round: block["round"].as_u64().unwrap_or(0),
+                transfers: user,
+                at: started.elapsed(),
+            });
             next += 1;
         }
         if seen >= count {
-            return (Some(started.elapsed()), next - 1);
+            return (Some(started.elapsed()), next - 1, blocks);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(10));
     }
-    (None, next - 1)
+    (None, next - 1, blocks)
 }
+
+/// A block as node 0 showed it: its round, its transfers, and when.
+struct Seen {
+    round: u64,
+    transfers: usize,
+    at: Duration,
+}
+
+/// When all were final (if they were), the height then, and the blocks.
+type Final = (Option<Duration>, u64, Vec<Seen>);
 
 fn run(rpcs: &[Rpc], senders: usize) {
     let keys: Vec<KeyPair> = (0..senders).map(|i| key("sender", i)).collect();
@@ -221,7 +231,7 @@ fn run(rpcs: &[Rpc], senders: usize) {
     let started = Instant::now();
     let refused = submit(rpcs, &first);
     assert_eq!(refused, 0, "warm-up transfers refused");
-    let (done, warm_height) =
+    let (done, warm_height, _) =
         wait_final(&rpcs[0], start, senders, started, Duration::from_secs(120));
     let warm = done.expect("warm-up transfers never became final");
     println!(
@@ -259,7 +269,7 @@ fn run(rpcs: &[Rpc], senders: usize) {
         );
         watcher.join().unwrap()
     });
-    let (Some(final_after), height) = watcher else {
+    let (Some(final_after), height, blocks) = watcher else {
         panic!("not all transfers became final within 300 s");
     };
     println!(
@@ -268,6 +278,22 @@ fn run(rpcs: &[Rpc], senders: usize) {
         final_after.as_secs_f64(),
         height - warm_height
     );
+    let rounds = blocks.last().map_or(0, |b| b.round) - blocks.first().map_or(0, |b| b.round);
+    let span = blocks.last().map_or(0.0, |b| b.at.as_secs_f64())
+        - blocks.first().map_or(0.0, |b| b.at.as_secs_f64());
+    println!(
+        "   rounds                 {:>8.1} /s    ({rounds} decided in {span:.2} s after the first block at {:.2} s)",
+        rounds as f64 / span.max(f64::EPSILON),
+        blocks.first().map_or(0.0, |b| b.at.as_secs_f64())
+    );
+    for b in &blocks {
+        println!(
+            "     round {:>4}  {:>5} transfers  at {:.2} s",
+            b.round,
+            b.transfers,
+            b.at.as_secs_f64()
+        );
+    }
 
     // Every node holds the same chain, and every transfer ran.
     let hash_at = |rpc: &Rpc| {
