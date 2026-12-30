@@ -87,6 +87,16 @@ fn rate(count: usize, took: Duration) -> String {
     )
 }
 
+/// The rate of what is left of `total` without `part`. Two nearly equal
+/// timings leave only noise, so below 2% of `total` no rate is shown.
+fn rate_without(count: usize, total: Duration, part: Duration) -> String {
+    let rest = total.saturating_sub(part);
+    if rest.as_secs_f64() < total.as_secs_f64() * 0.02 {
+        return format!("{:>27}", "within measurement noise");
+    }
+    rate(count, rest)
+}
+
 /// Transactions of a block that users sent (not rewards or stake releases).
 fn user_txs(block: &thunder_core::block::Block) -> usize {
     block
@@ -202,7 +212,7 @@ fn steps(options: &Options, work: &Load) {
     println!("   apply transfer         {}", rate(n, apply));
     println!(
         "     minus the signature  {}   (apply − verify: the execution itself)",
-        rate(n, apply.saturating_sub(verify))
+        rate_without(n, apply, verify)
     );
     let started = Instant::now();
     let _ = state.compute_state_root();
@@ -261,13 +271,16 @@ fn steps(options: &Options, work: &Load) {
     }
     let took = started.elapsed();
     let per_verify = verify.as_secs_f64() / n as f64;
-    let execution = took.saturating_sub(Duration::from_secs_f64(per_verify * calls.len() as f64));
+    let verifying = Duration::from_secs_f64(per_verify * calls.len() as f64);
     println!(
         "   apply contract call    {}   ({} gas each)",
         rate(calls.len(), took),
         gas / calls.len() as u64
     );
-    println!("     minus the signature  {}", rate(calls.len(), execution));
+    println!(
+        "     minus the signature  {}",
+        rate_without(calls.len(), took, verifying)
+    );
 }
 
 // ── 2. One validator ───────────────────────────────────────────────────────

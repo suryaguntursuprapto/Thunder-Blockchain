@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
 
 use crate::crypto::{self, Address, Hash};
 use crate::state_hash::StateHash;
@@ -160,7 +161,13 @@ pub struct WorldState {
     journal: Option<HashMap<Address, Option<Account>>>,
     /// Running hash of everything committed so far.
     committed_hash: StateHash,
+    /// The writes and hash `compute_state_root` last saw, so committing the
+    /// same changes right after (a block's usual path) skips hashing again.
+    last_root: Mutex<Option<(PendingWrites, StateHash)>>,
 }
+
+/// Uncommitted changes: key, then the value stored now and the new value.
+type PendingWrites = BTreeMap<Vec<u8>, (Option<Vec<u8>>, Vec<u8>)>;
 
 const SYSTEM_CONTRACTS_KEY: &[u8] = b"system_contracts";
 const STATE_HASH_KEY: &[u8] = b"state_hash";
@@ -183,6 +190,7 @@ impl WorldState {
             system_contracts,
             journal: None,
             committed_hash,
+            last_root: Mutex::new(None),
         }
     }
 
@@ -687,7 +695,7 @@ impl WorldState {
     }
 
     /// Uncommitted changes as raw key-value writes; unchanged values left out.
-    fn pending_writes(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    fn pending_writes(&self) -> PendingWrites {
         let accounts = self.cache.iter().map(|(address, account)| {
             let value = bincode::serialize(account).expect("serialize account");
             (Self::account_key(address), value)
@@ -698,33 +706,50 @@ impl WorldState {
         );
         accounts
             .chain([system_contracts])
-            .filter(|(key, value)| self.storage.get(key).as_ref() != Some(value))
+            .filter_map(|(key, value)| {
+                let previous = self.storage.get(&key);
+                (previous.as_ref() != Some(&value)).then_some((key, (previous, value)))
+            })
             .collect()
     }
 
-    fn hash_with(&self, writes: &BTreeMap<Vec<u8>, Vec<u8>>) -> StateHash {
+    fn hash_with(&self, writes: &PendingWrites) -> StateHash {
         let mut hash = self.committed_hash.clone();
-        for (key, value) in writes {
-            if let Some(previous) = self.storage.get(key) {
-                hash.remove(key, &previous);
+        for (key, (previous, value)) in writes {
+            if let Some(previous) = previous {
+                hash.remove(key, previous);
             }
             hash.add(key, value);
         }
         hash
     }
 
+    /// The hash after `writes`, reusing the last `compute_state_root` when it
+    /// saw exactly these writes.
+    fn hash_after(&self, writes: &PendingWrites) -> StateHash {
+        let last = self.last_root.lock().unwrap().take();
+        match last {
+            Some((seen, hash)) if &seen == writes => hash,
+            _ => self.hash_with(writes),
+        }
+    }
+
     /// Hash of the *entire* state including uncommitted changes. Any
     /// difference in any account changes it.
     pub fn compute_state_root(&self) -> Hash {
-        self.hash_with(&self.pending_writes()).root()
+        let writes = self.pending_writes();
+        let hash = self.hash_after(&writes);
+        let root = hash.root();
+        *self.last_root.lock().unwrap() = Some((writes, hash));
+        root
     }
 
     /// Persist all changes together with `extra` entries (such as the block
     /// that caused them) in one atomic write.
     pub fn commit_with(&mut self, extra: Vec<(Vec<u8>, Option<Vec<u8>>)>) {
         let writes = self.pending_writes();
-        self.committed_hash = self.hash_with(&writes);
-        let mut batch: Vec<_> = writes.into_iter().map(|(k, v)| (k, Some(v))).collect();
+        self.committed_hash = self.hash_after(&writes);
+        let mut batch: Vec<_> = writes.into_iter().map(|(k, (_, v))| (k, Some(v))).collect();
         batch.push((
             STATE_HASH_KEY.to_vec(),
             Some(self.committed_hash.to_bytes()),
@@ -1393,6 +1418,32 @@ mod tests {
         three.commit();
         three.set_account(&b, Account::with_balance(7));
         assert_ne!(three.compute_state_root(), uncommitted);
+    }
+
+    #[test]
+    fn test_remembered_root_is_only_reused_for_the_same_changes() {
+        let a = [1u8; 32];
+        let fresh = |balance| {
+            let mut state = temp_state();
+            state.set_account(&a, Account::with_balance(balance));
+            state.commit();
+            state.compute_state_root()
+        };
+        // A change after the root was taken must not be committed with it.
+        let mut state = temp_state();
+        state.set_account(&a, Account::with_balance(5));
+        let stale = state.compute_state_root();
+        state.set_account(&a, Account::with_balance(6));
+        state.commit();
+        assert_ne!(state.compute_state_root(), stale);
+        assert_eq!(state.compute_state_root(), fresh(6));
+
+        // Unchanged in between: the remembered hash is the one committed.
+        state.set_account(&a, Account::with_balance(9));
+        let root = state.compute_state_root();
+        state.commit();
+        assert_eq!(state.compute_state_root(), root);
+        assert_eq!(root, fresh(9));
     }
 
     #[test]
