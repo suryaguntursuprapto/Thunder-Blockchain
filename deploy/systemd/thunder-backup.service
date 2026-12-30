@@ -1,0 +1,7 @@
+# One backup of the chain data; started by thunder-backup.timer.
+[Unit]
+Description=Back up Thunder Network chain data
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/thunder-backup

@@ -1,0 +1,232 @@
+# Deploying Thunder Network on VPS hosts
+
+A testnet of four validators, each on its own VPS, plus an optional fifth
+host that serves the public JSON-RPC (wallet, explorer, faucet) over HTTPS.
+The node runs as a hardened systemd service; nothing here needs Docker.
+
+| File | Installed as | Purpose |
+| --- | --- | --- |
+| `install.sh` | — | Installs the binary, user, units, journald limit, backup script |
+| `systemd/thunder-node.service` | `/etc/systemd/system/` | The node, sandboxed; keystore passed as a systemd credential |
+| `thunder-node.env.example` | `/etc/thunder/node.env` | Network id, ports, bootnodes, extra flags |
+| `firewall.sh` | — | ufw: SSH (rate limited), P2P, and 80/443 on the RPC host only |
+| `nginx/thunder-rpc.conf` | `/etc/nginx/sites-available/thunder-rpc` | Public RPC with TLS and per-client rate limits |
+| `backup.sh`, `systemd/thunder-backup.*` | `/usr/local/sbin/thunder-backup`, timer | Daily archive of the chain data |
+| `journald-thunder.conf` | `/etc/systemd/journald.conf.d/thunder.conf` | Caps the logs at 1 GB / 30 days |
+| `monitoring/` | `/etc/prometheus/` | Scrape config and alert rules |
+
+## Rules that keep a validator safe
+
+- **Never run one keystore on two machines**, not even for a minute while
+  moving hosts. Both would sign events for the same validator; that is
+  equivocation, punished by burning `slash_percent` of the stake (10% by
+  default) and barring the address from ever validating again.
+- **Never take two of four validators down at once.** The chain needs more
+  than 2/3 of the stake to make blocks: with four equal validators, one may
+  be down, two stop the chain. Upgrade, back up and reboot one host at a time.
+- **Start a restored or wiped validator only while its peers are reachable.**
+  On start a validator syncs for 3 s with the first peer to recover its own
+  earlier events; if it reaches nobody, it may sign a new event beside an old
+  one, which is equivocation.
+- **Keep the keystore and its password apart.** The keystore is encrypted
+  (scrypt + XChaCha20-Poly1305); keep a copy offline and the password in a
+  password manager. Backups of the chain data contain neither.
+
+## Hosts
+
+- 4 validator VPS hosts (the smallest network that survives one failure),
+  in different data centres if possible; 1 more for the public RPC is
+  optional but keeps the validators off the internet's request load.
+- Debian 12 or Ubuntu 22.04 or newer (systemd 249+), x86_64 or arm64.
+- A full virtual machine (KVM, Xen, Hyper-V or bare metal), not a
+  container-type VPS (OpenVZ, LXC). The service reads its key through
+  systemd credentials, and those need a kernel with tmpfs ACLs, which
+  container hosts often lack.
+- Rough size per host for a testnet: 4 vCPU, 8 GB RAM, 100 GB SSD. A node
+  keeps a 256 MB block cache and up to 64 MB of parsed keys; under load,
+  signature checks use most of the CPU and every transfer adds about 3.5 KB
+  of chain data. Measure your own load before sizing a mainnet.
+- Each host needs a public (or private-network) address the others can reach
+  on the P2P port (default 30303/tcp).
+
+## 1. Build the binary
+
+On a host of the same OS and architecture as the VPS hosts (one VPS can build
+for all of them; building RocksDB needs about 4 GB of RAM):
+
+```bash
+sudo apt install -y build-essential pkg-config cmake clang libclang-dev git curl
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+. "$HOME/.cargo/env"
+git clone https://github.com/suryaguntursuprapto/Thunder-Blockchain.git
+cd Thunder-Blockchain
+cargo build --release --locked -p thunder-cli   # rust-toolchain.toml picks Rust 1.101
+```
+
+If the build stops with `Killed signal terminated program cc1plus`, the
+compiler ran out of memory (RocksDB's C++ files are large; 8 parallel jobs
+in 4 GB of RAM were killed): build with fewer jobs, `cargo build --release --locked -j 2 -p thunder-cli`,
+or add swap.
+
+The binary is `target/release/thunder-cli`. Copy it with the `deploy/`
+directory to every host (`scp -r target/release/thunder-cli deploy/ root@host:/root/thunder/`).
+
+## 2. Install (every host)
+
+```bash
+cd /root/thunder/deploy
+./install.sh /root/thunder/thunder-cli
+```
+
+## 3. Create the node key (every host)
+
+```bash
+umask 077
+read -rs -p 'Keystore password (10+ characters): ' pw; echo
+printf '%s' "$pw" > /etc/thunder/keystore.password; unset pw
+thunder-cli node keystore --out /etc/thunder/node.keystore \
+    --password-file /etc/thunder/keystore.password
+```
+
+It prints the node's **address** and **public key**. Both files stay
+root-only (0600); systemd hands them to the service. Copy
+`/etc/thunder/node.keystore` somewhere offline now.
+
+## 4. Create the genesis (once, on any one machine)
+
+Collect the four validators' public keys, choose a chain id of your own
+(100 is the Thunder testnet the browser wallet signs for), and fund the
+faucet's address if the RPC host runs one:
+
+```bash
+thunder-cli node genesis --chain-id 4242 --out genesis.json \
+    --validator <public-key-1> --validator <public-key-2> \
+    --validator <public-key-3> --validator <public-key-4> \
+    --account <rpc-host-address>=1000000
+```
+
+It prints the **network id**. Copy `genesis.json` to every host:
+
+```bash
+install -m 0640 -o root -g thunder genesis.json /etc/thunder/genesis.json
+```
+
+## 5. Configure (every host)
+
+Edit `/etc/thunder/node.env`:
+
+- `THUNDER_GENESIS_HASH`: the network id from step 4.
+- `THUNDER_EXTRA_ARGS`: a `--bootnode IP:30303` for every other host. On the
+  RPC host also `--faucet` and `--rpc-cors-origin https://your-site`.
+
+## 6. Firewall (every host)
+
+```bash
+apt install -y ufw
+P2P_PORT=30303 SSH_PORT=22 PUBLIC_RPC=no ./firewall.sh    # validators
+P2P_PORT=30303 SSH_PORT=22 PUBLIC_RPC=yes ./firewall.sh   # RPC host
+```
+
+It refuses to run if `SSH_PORT` is not the port of your current SSH session.
+
+## 7. Start
+
+Start the validators first, then the RPC host:
+
+```bash
+systemctl enable --now thunder-node
+journalctl -u thunder-node -f              # follow the log
+curl -s http://127.0.0.1:8080/health       # height, epoch, round, peers
+```
+
+Each validator should report 3 or more peers and `"is_validator": true`.
+An idle network makes no blocks; send a transaction to see the height move.
+
+If the log says `Cannot read keystore /run/credentials/...: Permission
+denied`, the kernel has no tmpfs ACL support
+(`grep TMPFS_POSIX_ACL /boot/config-$(uname -r)` shows it unset), so the
+`thunder` user cannot open its credentials. Move to a full virtual machine;
+do not loosen the keystore's permissions to work around it.
+
+## 8. Public RPC with HTTPS (RPC host)
+
+Point a DNS name (say `rpc.example.com`) at the RPC host, then:
+
+```bash
+apt install -y nginx certbot python3-certbot-nginx
+install -m 0644 nginx/thunder-rpc.conf /etc/nginx/sites-available/thunder-rpc
+sed -i 's/rpc.example.com/rpc.your-domain/' /etc/nginx/sites-available/thunder-rpc
+ln -s /etc/nginx/sites-available/thunder-rpc /etc/nginx/sites-enabled/
+nginx -t && systemctl reload nginx
+certbot --nginx -d rpc.your-domain        # adds TLS and the HTTPS redirect
+curl -s https://rpc.your-domain/health
+```
+
+Each client address gets 20 requests a second (bursts of 40) and 16 open
+connections; `/metrics` and all other paths answer 404. Keep the validators'
+RPC private: they need no nginx.
+
+## 9. Backups
+
+```bash
+systemctl edit thunder-backup.timer   # a different hour on every validator:
+#   [Timer]
+#   OnCalendar=
+#   OnCalendar=*-*-* 04:00:00 UTC
+systemctl enable --now thunder-backup.timer
+systemctl start thunder-backup.service    # one backup now, to test it
+ls -lh /var/backups/thunder
+```
+
+The node stops for the copy (seconds to minutes, growing with the chain) and
+starts again. Seven archives are kept (`KEEP=` in the service to change).
+Copy them off the host as well (rsync, object storage).
+
+**Restore** (only this host, and with its peers up):
+
+```bash
+systemctl stop thunder-node
+mv /var/lib/thunder/data /var/lib/thunder/data.broken
+tar -C /var/lib/thunder -xzf /var/backups/thunder/data-<stamp>.tar.gz
+chown -R thunder:thunder /var/lib/thunder/data
+systemctl start thunder-node
+```
+
+A node with no data at all also catches up from its peers; a backup only
+makes that faster.
+
+## 10. Monitoring
+
+```bash
+apt install -y prometheus prometheus-node-exporter
+install -m 0644 monitoring/prometheus.yml /etc/prometheus/prometheus.yml
+install -m 0644 monitoring/thunder-alerts.yml /etc/prometheus/thunder-alerts.yml
+promtool check config /etc/prometheus/prometheus.yml
+systemctl restart prometheus
+```
+
+Set `role: rpc` in `prometheus.yml` on the RPC host. The alerts cover a down
+node, a chain that stalls while transactions wait, too few peers, a validator
+leaving the committee, any slashing, RPC internal errors and a filling disk.
+Route them with Alertmanager to wherever you will see them.
+
+## Upgrading
+
+One host at a time, validators last:
+
+```bash
+./install.sh /root/thunder/thunder-cli    # new binary; settings are kept
+systemctl restart thunder-node
+curl -s http://127.0.0.1:8080/health      # wait for its peers and height
+```
+
+Move to the next host only when this one is back with its peers. A version
+that changes the genesis or data format says so in its release notes and
+needs a new network.
+
+## Moving a validator to a new host
+
+1. Install the new host (steps 1, 2, 5, 6) without starting it.
+2. Stop the old one and make sure it stays stopped: `systemctl disable --now thunder-node`.
+3. Copy `/etc/thunder/node.keystore`, `keystore.password` and `genesis.json` to the new host.
+4. Start it; update the other hosts' `--bootnode` lists to the new address.

@@ -1,0 +1,74 @@
+# Thunder Network node. Installed by deploy/install.sh; settings live in
+# /etc/thunder/node.env. Needs systemd 249 or newer (Debian 12, Ubuntu 22.04+)
+# for the %d credentials directory.
+[Unit]
+Description=Thunder Network node
+Documentation=https://github.com/suryaguntursuprapto/Thunder-Blockchain/tree/main/deploy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=thunder
+Group=thunder
+EnvironmentFile=/etc/thunder/node.env
+
+# The encrypted keystore and its password, both root-only files on disk.
+# systemd hands them to the service in a private directory (%d), so neither
+# appears on the command line or in the environment.
+LoadCredential=keystore:/etc/thunder/node.keystore
+LoadCredential=keystore-password:/etc/thunder/keystore.password
+
+# RPC binds to localhost only: reach it through the reverse proxy
+# (deploy/nginx) or an SSH tunnel. Unbraced $THUNDER_EXTRA_ARGS splits into
+# separate arguments (bootnodes, --faucet, ...).
+ExecStart=/usr/local/bin/thunder-cli node start \
+    --data-dir /var/lib/thunder/data \
+    --genesis /etc/thunder/genesis.json \
+    --genesis-hash ${THUNDER_GENESIS_HASH} \
+    --keystore %d/keystore \
+    --password-file %d/keystore-password \
+    --port ${THUNDER_P2P_PORT} \
+    --p2p-host ${THUNDER_P2P_HOST} \
+    --rpc-port ${THUNDER_RPC_PORT} \
+    --rpc-host 127.0.0.1 \
+    $THUNDER_EXTRA_ARGS
+
+Restart=on-failure
+RestartSec=5
+# Give RocksDB time to close its files.
+TimeoutStopSec=60
+# RocksDB keeps many table files open.
+LimitNOFILE=65536
+
+# Created as /var/lib/thunder, owned by the thunder user; the only writable
+# place, so it is also the working directory.
+StateDirectory=thunder
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/thunder
+
+# Hardening: the node needs its data directory and the network, nothing else.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

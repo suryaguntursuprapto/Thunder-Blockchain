@@ -1,0 +1,23 @@
+# Prometheus on the node's own host (apt install prometheus
+# prometheus-node-exporter). The node's /metrics listens on 127.0.0.1 only;
+# to watch several hosts from one place, federate these servers over a
+# private network or a VPN, never by opening port 8080.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/thunder-alerts.yml
+
+scrape_configs:
+  - job_name: thunder
+    static_configs:
+      - targets: ["127.0.0.1:8080"]
+        labels:
+          # validator, or rpc for a node that only serves the public RPC.
+          role: validator
+
+  # Disk, memory and CPU of the host (prometheus-node-exporter).
+  - job_name: node
+    static_configs:
+      - targets: ["127.0.0.1:9100"]

@@ -1,0 +1,68 @@
+# Alert rules for a Thunder node. Install as /etc/prometheus/thunder-alerts.yml
+# and check with: promtool check rules thunder-alerts.yml
+groups:
+  - name: thunder
+    rules:
+      - alert: ThunderNodeDown
+        expr: up{job="thunder"} == 0 or thunder_up == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Thunder node {{ $labels.instance }} is down or its state is unusable"
+          description: "Check: systemctl status thunder-node; journalctl -u thunder-node -n 100"
+
+      # An idle network rests (no transactions, no blocks), so a flat height
+      # alone is no fault; a flat height while transactions wait is.
+      - alert: ThunderChainStalled
+        expr: thunder_mempool_transactions > 0 and changes(thunder_block_height[5m]) == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No new block for 5 minutes while {{ $value }} transactions wait"
+          description: "More than 1/3 of the stake may be offline. Check thunder_peers on every validator."
+
+      - alert: ThunderFewPeers
+        expr: thunder_peers < 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Thunder node {{ $labels.instance }} has {{ $value }} peers"
+          description: "Check the firewall (P2P port) and the --bootnode list in /etc/thunder/node.env."
+
+      - alert: ThunderNotValidator
+        expr: thunder_is_validator{role="validator"} == 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} is no longer in the validator committee"
+          description: "Its key may have been slashed or unstaked. Check thunder_getValidators."
+
+      - alert: ThunderValidatorSlashed
+        expr: delta(thunder_slashed_validators[15m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "A validator was slashed for signing conflicting events"
+          description: "Make sure no keystore runs on two machines at once."
+
+      - alert: ThunderRpcInternalErrors
+        expr: increase(thunder_rpc_internal_errors_total[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} JSON-RPC internal errors in 10 minutes"
+
+      - alert: ThunderDiskFilling
+        expr: |
+          node_filesystem_avail_bytes{mountpoint="/", fstype!="tmpfs"}
+            / node_filesystem_size_bytes{mountpoint="/", fstype!="tmpfs"} < 0.15
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Less than 15% disk left on {{ $labels.instance }}"
+          description: "Chain data lives in /var/lib/thunder/data, backups in /var/backups/thunder."

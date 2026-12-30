@@ -195,6 +195,9 @@ thunder-cli node start --genesis genesis.json --genesis-hash <network-id> \
   name the VM their contracts are compiled for (`"vm": 2`, the 256-bit VM); files of
   the 64-bit VM (v2.3.0 and earlier) are refused.
 
+To run such a network on VPS hosts, as hardened systemd services with an HTTPS
+RPC, firewall, backups and alerts, follow [deploy/README.md](deploy/README.md).
+
 ### Sending Transactions with the CLI
 `wallet`, `tx` and `contract` talk to the node at `--rpc-url` (or `THUNDER_RPC_URL`;
 default `http://127.0.0.1:8080`). They sign for the chain id that node reports; pass

@@ -1,0 +1,12 @@
+# Daily backup. Give every validator a different hour (systemctl edit
+# thunder-backup.timer): a backup stops the node, and two validators down at
+# once stop a 4-validator chain.
+[Unit]
+Description=Daily backup of Thunder Network chain data
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
