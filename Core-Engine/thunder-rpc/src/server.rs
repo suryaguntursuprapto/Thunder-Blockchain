@@ -389,16 +389,12 @@ impl RpcHandler {
                     .unwrap_or("0x0");
 
                 if let Ok(addr) = thunder_core::crypto::address_from_hex(address_str) {
-                    let account = context
-                        .node
-                        .read()
-                        .unwrap()
-                        .state
-                        .read()
-                        .unwrap()
-                        .get_account(&addr);
-
-                    let is_contract = !account.code.is_empty();
+                    let (account, code_length) = {
+                        let node = context.node.read().unwrap();
+                        let state = node.state.read().unwrap();
+                        (state.get_account(&addr), state.code(&addr).len())
+                    };
+                    let is_contract = account.is_contract();
 
                     JsonRpcResponse::success(
                         request.id,
@@ -407,7 +403,7 @@ impl RpcHandler {
                             "balance": account.balance.to_string(),
                             "nonce": account.nonce,
                             "is_contract": is_contract,
-                            "code_length": account.code.len()
+                            "code_length": code_length
                         }),
                     )
                 } else {
@@ -437,20 +433,20 @@ impl RpcHandler {
                     .unwrap_or("");
 
                 if let Ok(addr) = thunder_core::crypto::address_from_hex(address_str) {
-                    let account = context
+                    let code = context
                         .node
                         .read()
                         .unwrap()
                         .state
                         .read()
                         .unwrap()
-                        .get_account(&addr);
+                        .code(&addr);
 
-                    if account.code.is_empty() {
+                    if code.is_empty() {
                         JsonRpcResponse::error(request.id, -32002, "Account has no contract code")
                     } else if let Ok(compiled) = thunder_lang::compile_source(source_code) {
                         if let Ok(bytecode) = bincode::serialize(&compiled) {
-                            let verified = bytecode == account.code;
+                            let verified = bytecode == code;
                             JsonRpcResponse::success(
                                 request.id,
                                 serde_json::json!({
@@ -497,11 +493,21 @@ impl RpcHandler {
 
             "thunder_gasPrice" => {
                 let node = context.node.read().unwrap();
-                // A suggestion, in nano-THDR per gas: the minimum, plus 5 for
-                // every pending transaction so a busy mempool is outbid.
-                let suggested = thunder_core::state::MIN_GAS_PRICE
-                    .saturating_add((node.mempool.len() as u64).saturating_mul(5));
-                JsonRpcResponse::success(request.id, serde_json::json!({ "gas_price": suggested }))
+                // In nano-THDR per gas. The next block takes nothing below its
+                // base fee; a full mempool takes only offers above its
+                // cheapest. Paying more than needed buys only an earlier place.
+                let base_fee = node.next_base_fee();
+                let floor = (node.mempool.len() >= thunder_network::node::MAX_MEMPOOL_TXS)
+                    .then(|| node.mempool.cheapest_last())
+                    .flatten()
+                    .map_or(0, |(_, price)| price.saturating_add(1));
+                JsonRpcResponse::success(
+                    request.id,
+                    serde_json::json!({
+                        "gas_price": base_fee.max(floor),
+                        "base_fee": base_fee,
+                    }),
+                )
             }
 
             "thunder_getMetrics" => {
@@ -741,19 +747,12 @@ impl RpcHandler {
                         return JsonRpcResponse::error(id, -32602, "block not found");
                     };
                     let header = &block.header;
-                    let mut gas_used = Some(0u64);
                     let txs: Vec<serde_json::Value> = block
                         .transactions
                         .iter()
                         .map(|tx| {
                             let outcome =
                                 thunder_network::node::stored_outcome(&storage, &tx.hash());
-                            if !tx.kind.is_system() {
-                                gas_used = match (&outcome, gas_used) {
-                                    (Some(o), Some(sum)) => Some(sum + o.gas_used),
-                                    _ => None,
-                                };
-                            }
                             tx_json(tx, Some(header), outcome.as_ref())
                         })
                         .collect();
@@ -770,10 +769,11 @@ impl RpcHandler {
                             "validator": thunder_core::crypto::address_to_hex(&header.validator),
                             "transactions": txs,
                             "txn_count": block.transactions.len(),
-                            // Unknown for blocks stored before nodes kept outcomes.
-                            "gas_used": gas_used,
+                            "gas_used": header.gas_used,
                             "gas_limit": thunder_network::node::BLOCK_GAS_LIMIT,
+                            "tx_bytes": header.tx_bytes,
                             "base_fee": header.base_fee,
+                            "next_base_fee": thunder_core::fees::next_base_fee(header),
                             "reward": header.reward.to_string(),
                             "signatures": block.certificate.len(),
                             "evidence": block.evidence.len(),
@@ -905,8 +905,7 @@ impl RpcHandler {
                     .state
                     .read()
                     .unwrap()
-                    .get_account(&address)
-                    .code;
+                    .code(&address);
                 JsonRpcResponse::success(
                     request.id,
                     serde_json::json!({ "address": address_str, "code": format!("0x{}", hex::encode(code)) }),
@@ -963,25 +962,63 @@ impl RpcHandler {
                     );
                 }
 
-                // Copy what execution needs, then release the node locks.
-                let (account, height, timestamp) = {
+                let args = match request.params.get("args") {
+                    None => Vec::new(),
+                    Some(serde_json::Value::Array(values)) => {
+                        match values.iter().map(parse_word).collect::<Option<Vec<_>>>() {
+                            Some(args) if args.len() <= thunder_vm::abi::MAX_CALL_ARGS => args,
+                            _ => {
+                                return JsonRpcResponse::error(
+                                    request.id,
+                                    -32602,
+                                    "'args' must be numbers or decimal / 0x-hex strings \
+                                     of at most 256 bits",
+                                )
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        return JsonRpcResponse::error(
+                            request.id,
+                            -32602,
+                            "'args' must be an array",
+                        )
+                    }
+                };
+
+                // Read finalised state from the database: no node lock is
+                // held while the contract runs.
+                let (storage, height, timestamp) = {
                     let node = context.node.read().unwrap();
-                    let account = node.state.read().unwrap().get_account(&to_addr);
+                    let storage = node.state.read().unwrap().shared_storage();
                     let header = &node.latest_block().header;
-                    (account, header.height, header.timestamp)
+                    (storage, header.height, header.timestamp)
                 };
 
                 let outcome = tokio::task::spawn_blocking(move || {
-                    if account.code.is_empty() {
+                    let host = thunder_core::state::CommittedHost(storage);
+                    let code = host.code(&to_addr);
+                    if code.is_empty() {
                         return Err("Address is not a contract".to_string());
                     }
                     let compiled: thunder_lang::compiler::CompiledContract =
-                        bincode::deserialize(&account.code)
+                        bincode::deserialize(&code)
                             .map_err(|_| "Failed to deserialize contract code".to_string())?;
                     let start_pc = *compiled
                         .function_table
                         .get(&function)
                         .ok_or_else(|| format!("Function '{}' not found", function))?;
+                    let params = compiled
+                        .function_params
+                        .get(&function)
+                        .copied()
+                        .unwrap_or(0);
+                    if args.len() != params {
+                        return Err(format!(
+                            "Function '{function}' takes {params} arguments, not {}",
+                            args.len()
+                        ));
+                    }
                     let ctx = thunder_vm::vm::ExecutionContext {
                         caller: [0u8; 32],
                         contract_address: to_addr,
@@ -990,14 +1027,16 @@ impl RpcHandler {
                         block_height: height,
                     };
                     let mut vm = thunder_vm::vm::ThunderVm::new(
-                        compiled.instructions,
+                        compiled.instructions.as_slice(),
                         ctx,
                         VIEW_CALL_GAS,
                         1,
-                        account.storage,
-                    );
-                    vm.set_contract_balance(account.balance);
+                        std::collections::BTreeMap::new(),
+                    )
+                    .with_host(&host);
+                    vm.set_contract_balance(thunder_vm::Host::balance(&host, &to_addr));
                     vm.set_pc(start_pc);
+                    vm.set_args(&args);
                     vm.execute().map_err(|e| format!("VM Error: {}", e))
                 })
                 .await;
@@ -1025,6 +1064,15 @@ impl RpcHandler {
                 &format!("method '{}' not found", request.method),
             ),
         }
+    }
+}
+
+/// A call argument: a JSON number, or a decimal or 0x-hex string.
+fn parse_word(value: &serde_json::Value) -> Option<thunder_vm::Word> {
+    match value {
+        serde_json::Value::Number(n) => n.as_u64().map(thunder_vm::Word::from),
+        serde_json::Value::String(s) => s.parse().ok(),
+        _ => None,
     }
 }
 
@@ -1471,15 +1519,32 @@ mod tests {
     async fn test_view_call_runs_the_requested_function() {
         let ctx = get_ctx().await;
         let source = "contract V { fn one() -> u64 { return 1; } fn two() -> u64 { return 2; } \
-            fn big() -> u256 { return 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF; } }";
+            fn big() -> u256 { return 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF; } \
+            fn sub2(a: u256, b: u256) -> u256 { return a - b; } }";
         let code = bincode::serialize(&thunder_lang::compile_source(source).unwrap()).unwrap();
         let addr = [5u8; 32];
         {
             let c = ctx.read().await;
             let node = c.node.read().unwrap();
-            let mut account = thunder_core::state::Account::new();
-            account.code = code;
-            node.state.write().unwrap().set_account(&addr, account);
+            let mut state = node.state.write().unwrap();
+            state.set_code(&addr, code);
+            state.commit();
+        }
+        let with_args = |args: serde_json::Value| {
+            make_request(
+                "thunder_call",
+                serde_json::json!({ "to": thunder_core::crypto::address_to_hex(&addr), "function": "sub2", "args": args }),
+            )
+        };
+        let res = RpcHandler::handle(&with_args(serde_json::json!([9, "0x4"])), ctx.clone()).await;
+        assert_eq!(res.result.unwrap()["return_value"], "5");
+        for wrong in [
+            serde_json::json!([9]),
+            serde_json::json!(["x", 1]),
+            serde_json::json!(7),
+        ] {
+            let res = RpcHandler::handle(&with_args(wrong.clone()), ctx.clone()).await;
+            assert!(res.error.is_some(), "{wrong}");
         }
         let call = |function: &str| {
             make_request(
@@ -1649,9 +1714,10 @@ mod tests {
         {
             let c = ctx.read().await;
             let node = c.node.read().unwrap();
-            let mut account = thunder_core::state::Account::new();
-            account.code = vec![0xde, 0xad];
-            node.state.write().unwrap().set_account(&addr, account);
+            node.state
+                .write()
+                .unwrap()
+                .set_code(&addr, vec![0xde, 0xad]);
         }
         let req = make_request(
             "thunder_getCode",

@@ -13,6 +13,10 @@ pub const MAX_TX_DATA_BYTES: usize = 256 * 1024;
 /// fields and the hybrid signature and key (about 5.5 KB).
 pub const MAX_TX_BYTES: usize = MAX_TX_DATA_BYTES + 8 * 1024;
 
+/// Total gas limit of the transactions in one block. Bounds how long any node
+/// needs to execute a block.
+pub const BLOCK_GAS_LIMIT: u64 = 100_000_000;
+
 /// Total size of the transactions in one block. The whole committee may add
 /// this much to one round of the graph, since a round's events end up in one
 /// block.

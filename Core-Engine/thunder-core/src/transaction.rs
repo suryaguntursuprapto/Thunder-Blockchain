@@ -321,16 +321,37 @@ impl Transaction {
     /// Gas charged before any execution (signature checks, storage of the
     /// payload). A transaction whose gas_limit is below this is invalid.
     pub fn intrinsic_gas(&self) -> u64 {
+        let data = self.data.len() as u64;
         match self.kind {
-            TransactionKind::Transfer
-            | TransactionKind::ContractCall
-            | TransactionKind::Stake
-            | TransactionKind::Unstake => 21_000,
+            TransactionKind::Transfer | TransactionKind::Stake | TransactionKind::Unstake => 21_000,
+            // Call data travels in every copy of the chain.
+            TransactionKind::ContractCall => {
+                21_000u64.saturating_add(data.saturating_mul(CALL_DATA_GAS_PER_BYTE))
+            }
+            // Code is kept in the state as well.
             TransactionKind::ContractDeploy => {
-                53_000u64.saturating_add((self.data.len() as u64).saturating_mul(200))
+                53_000u64.saturating_add(data.saturating_mul(CODE_GAS_PER_BYTE))
             }
             TransactionKind::SystemReward | TransactionKind::StakeRelease => 0,
         }
+    }
+
+    /// Calls and deploys pay for their data by the byte. Other kinds carry
+    /// none, beyond the few bytes a stake or unstake has always had (a lock
+    /// duration, a function name): more would be stored for free.
+    pub fn check_data(&self) -> Result<(), String> {
+        let most = match self.kind {
+            TransactionKind::ContractCall | TransactionKind::ContractDeploy => return Ok(()),
+            TransactionKind::Stake | TransactionKind::Unstake => MAX_STAKE_DATA_BYTES,
+            _ => 0,
+        };
+        if self.data.len() > most {
+            return Err(format!(
+                "a {:?} transaction carries at most {most} bytes of data",
+                self.kind
+            ));
+        }
+        Ok(())
     }
 
     /// Total fee the sender is willing to pay = gas_limit × gas_price.
@@ -340,6 +361,12 @@ impl Transaction {
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
+
+/// Intrinsic gas per byte of call data, and per byte of deployed code.
+pub const CALL_DATA_GAS_PER_BYTE: u64 = 16;
+pub const CODE_GAS_PER_BYTE: u64 = 200;
+/// Most data a stake or unstake may carry.
+pub const MAX_STAKE_DATA_BYTES: usize = 32;
 
 /// A transaction whose signature has been checked. Only `check` makes one,
 /// so code holding it can skip the check (and do it before taking a lock).

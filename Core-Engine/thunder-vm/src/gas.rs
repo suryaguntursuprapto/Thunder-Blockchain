@@ -35,8 +35,10 @@ pub fn gas_cost(opcode: OpCode) -> u64 {
         OpCode::LoadLocal | OpCode::StoreLocal | OpCode::MLoad | OpCode::MStore => 3,
 
         // Persistent storage — expensive (disk I/O).
-        OpCode::SLoad => 200,
-        OpCode::SStore => 5_000,
+        // Plus `COLD_ACCESS_GAS` on the first read of a slot; SStore is
+        // charged by what it changes (see `vm::SSTORE_NEW_GAS`).
+        OpCode::SLoad => 100,
+        OpCode::SStore => 0,
 
         // Blockchain context — moderate.
         OpCode::Caller
@@ -44,13 +46,15 @@ pub fn gas_cost(opcode: OpCode) -> u64 {
         | OpCode::BlockHeight
         | OpCode::SelfAddress
         | OpCode::CallValue => 2,
-        OpCode::Balance => 100,
+        OpCode::Balance => 100, // plus `COLD_ACCESS_GAS` for another account
         OpCode::Transfer => 9_000,
 
         // Data & Cryptography.
         OpCode::PushBytes => 3,
         OpCode::Hash | OpCode::Keccak256 | OpCode::MapKey => 30,
-        OpCode::VerifySig => 3_000,
+        // A hybrid Ed25519 + ML-DSA-65 check takes about 120 µs, as long
+        // as the signature check of a 21,000-gas transfer and more.
+        OpCode::VerifySig => 30_000,
 
         // Events.
         OpCode::Log => 375,
@@ -115,50 +119,6 @@ impl GasMeter {
     }
 }
 
-/// Dynamic Gas Market (EIP-1559 Style)
-#[derive(Debug, Clone)]
-pub struct GasMarket {
-    pub current_base_fee: u64,
-    pub target_gas_per_block: u64,
-    pub max_gas_per_block: u64,
-    pub base_fee_max_change_denominator: u64,
-}
-
-impl GasMarket {
-    pub fn new(initial_base_fee: u64) -> Self {
-        Self {
-            current_base_fee: initial_base_fee,
-            target_gas_per_block: 15_000_000,
-            max_gas_per_block: 30_000_000,
-            base_fee_max_change_denominator: 8, // Max 12.5% change per block
-        }
-    }
-
-    /// Calculate the next block's base fee based on the gas used in the current block.
-    pub fn next_base_fee(&self, block_gas_used: u64) -> u64 {
-        if block_gas_used == self.target_gas_per_block {
-            return self.current_base_fee;
-        }
-
-        if block_gas_used > self.target_gas_per_block {
-            let gas_used_delta = block_gas_used - self.target_gas_per_block;
-            let fee_delta = std::cmp::max(
-                (self.current_base_fee * gas_used_delta)
-                    / self.target_gas_per_block
-                    / self.base_fee_max_change_denominator,
-                1,
-            );
-            self.current_base_fee + fee_delta
-        } else {
-            let gas_used_delta = self.target_gas_per_block - block_gas_used;
-            let fee_delta = (self.current_base_fee * gas_used_delta)
-                / self.target_gas_per_block
-                / self.base_fee_max_change_denominator;
-            self.current_base_fee.saturating_sub(fee_delta)
-        }
-    }
-}
-
 /// Out-of-gas error.
 #[derive(Debug, thiserror::Error)]
 pub enum GasError {
@@ -196,7 +156,7 @@ mod tests {
 
     #[test]
     fn test_opcode_gas_cost() {
-        assert!(gas_cost(OpCode::SStore) > gas_cost(OpCode::Add));
+        assert!(gas_cost(OpCode::SLoad) > gas_cost(OpCode::Add));
         assert!(gas_cost(OpCode::Transfer) > gas_cost(OpCode::Caller));
     }
 
@@ -207,16 +167,5 @@ mod tests {
         assert!(meter.consume_opcode(OpCode::Push).is_ok()); // 4
         assert!(meter.consume_opcode(OpCode::Add).is_ok()); // 7
         assert_eq!(meter.used(), 7);
-    }
-
-    #[test]
-    fn test_gas_market() {
-        let market = GasMarket::new(100);
-        // If gas used == target, base fee is unchanged.
-        assert_eq!(market.next_base_fee(15_000_000), 100);
-        // If gas used > target, base fee increases.
-        assert!(market.next_base_fee(20_000_000) > 100);
-        // If gas used < target, base fee decreases.
-        assert!(market.next_base_fee(10_000_000) < 100);
     }
 }

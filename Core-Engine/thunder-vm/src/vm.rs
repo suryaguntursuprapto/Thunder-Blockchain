@@ -10,6 +10,7 @@
 //  byte order when it is written out.
 // ---------------------------------------------------------------------------
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use sha3::{Digest, Sha3_256};
@@ -32,6 +33,19 @@ pub const MAX_MEMORY_BYTES: usize = 1024 * 1024;
 pub const HASH_GAS_PER_WORD: u64 = 6;
 /// Extra gas per 32-byte word copied into memory (PushBytes).
 pub const COPY_GAS_PER_WORD: u64 = 3;
+/// Gas per 32-byte word linear memory grows by (MStore, PushBytes), and per
+/// local-variable slot added: growing either costs the node memory.
+pub const MEMORY_GAS_PER_WORD: u64 = 3;
+/// Extra gas the first time an execution reads a storage slot or another
+/// account's balance: it comes from the database. Later reads are warm.
+pub const COLD_ACCESS_GAS: u64 = 2_000;
+/// Gas for an SStore that gives a slot holding 0 another value: the slot
+/// becomes a new entry of the state, kept by every node.
+pub const SSTORE_NEW_GAS: u64 = 20_000;
+/// Gas for an SStore that changes or clears a value.
+pub const SSTORE_UPDATE_GAS: u64 = 5_000;
+/// Gas for an SStore that writes the value the slot already holds.
+pub const SSTORE_SAME_GAS: u64 = 100;
 /// Maximum topics per log entry.
 pub const MAX_LOG_TOPICS: usize = 16;
 /// Bytes in a word.
@@ -103,6 +117,29 @@ fn index(word: Word) -> usize {
     usize::try_from(word).unwrap_or(usize::MAX)
 }
 
+// ── Host ───────────────────────────────────────────────────────────────────
+
+/// What a contract may read of the chain while it runs. Reads are charged
+/// as cold the first time (`COLD_ACCESS_GAS`), so they may go to disk.
+pub trait Host {
+    /// The value stored at `key` in `contract`'s storage; 0 if none.
+    fn storage(&self, contract: &Address, key: &[u8; WORD_BYTES]) -> Word;
+    /// The coin balance of `account` before this execution.
+    fn balance(&self, account: &Address) -> u64;
+}
+
+/// A chain with nothing on it: every slot and balance is 0.
+pub struct EmptyHost;
+
+impl Host for EmptyHost {
+    fn storage(&self, _: &Address, _: &[u8; WORD_BYTES]) -> Word {
+        Word::ZERO
+    }
+    fn balance(&self, _: &Address) -> u64 {
+        0
+    }
+}
+
 // ── Execution Context ──────────────────────────────────────────────────────
 
 /// Blockchain context injected into the VM at execution time.
@@ -145,9 +182,16 @@ pub struct LogEntry {
 // ── VM ─────────────────────────────────────────────────────────────────────
 
 /// The Thunder Virtual Machine.
-pub struct ThunderVm {
-    /// The program (list of instructions).
-    program: Vec<Instruction>,
+pub struct ThunderVm<'a> {
+    /// The program (list of instructions), borrowed when it is cached.
+    program: Cow<'a, [Instruction]>,
+    /// The chain the contract reads from.
+    host: &'a dyn Host,
+    /// Values given to `new`, read before the host.
+    initial: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// Slots read from the host during this execution, so later reads are
+    /// warm.
+    loaded: BTreeMap<[u8; WORD_BYTES], Word>,
     /// Instruction pointer.
     pc: usize,
     /// Operand stack.
@@ -160,7 +204,8 @@ pub struct ThunderVm {
     gas: GasMeter,
     /// Blockchain context.
     ctx: ExecutionContext,
-    /// Persistent contract storage (32-byte key → 32-byte value).
+    /// Slots written by this execution (32-byte key → 32-byte value; a
+    /// value of 0 clears the slot).
     pub storage: BTreeMap<Vec<u8>, Vec<u8>>,
     /// Emitted logs.
     pub logs: Vec<LogEntry>,
@@ -174,17 +219,18 @@ pub struct ThunderVm {
     pub revert_reason: Option<String>,
     /// Return value (top of stack upon Halt).
     pub return_value: Option<Word>,
-    /// Balances known to this execution (the contract's own balance plus
-    /// anything it transferred out during this run).
+    /// Balances this execution has seen, as they are after its transfers.
     pub balances: BTreeMap<Address, u64>,
     /// Transfers requested by the contract, in order.
     pub transfers: Vec<VmTransfer>,
 }
 
-impl ThunderVm {
-    /// Create a new VM loaded with a program.
+impl<'a> ThunderVm<'a> {
+    /// Create a new VM loaded with a program. `storage` holds slot values
+    /// the contract starts with; the rest it reads from the host
+    /// (`with_host`), by default an empty chain.
     pub fn new(
-        program: Vec<Instruction>,
+        program: impl Into<Cow<'a, [Instruction]>>,
         ctx: ExecutionContext,
         gas_limit: u64,
         base_fee: u64,
@@ -194,14 +240,17 @@ impl ThunderVm {
         balances.insert(ctx.contract_address, 0);
 
         Self {
-            program,
+            program: program.into(),
+            host: &EmptyHost,
+            initial: storage,
+            loaded: BTreeMap::new(),
             pc: 0,
             stack: Vec::with_capacity(1024),
             locals: vec![Word::ZERO; 256],
             call_stack: Vec::new(),
             gas: GasMeter::new(gas_limit, base_fee),
             ctx,
-            storage,
+            storage: BTreeMap::new(),
             logs: Vec::new(),
             halted: false,
             reverted: false,
@@ -211,6 +260,18 @@ impl ThunderVm {
             transfers: Vec::new(),
             memory: Vec::new(),
         }
+    }
+
+    /// Read storage and balances from `host`.
+    pub fn with_host(mut self, host: &'a dyn Host) -> Self {
+        self.host = host;
+        self
+    }
+
+    /// Put `args` where a function's parameters are taken from: the first
+    /// argument on top of the stack.
+    pub fn set_args(&mut self, args: &[Word]) {
+        self.stack.extend(args.iter().rev());
     }
 
     /// Set the contract's spendable balance (call value already included).
@@ -338,6 +399,7 @@ impl ThunderVm {
                 if self.locals.len() + 16 > MAX_LOCALS {
                     return Err(VmError::LimitExceeded("local variables"));
                 }
+                self.charge(16 * MEMORY_GAS_PER_WORD)?;
                 let frame = CallFrame {
                     return_pc: self.pc + 1,
                     locals_base: self.locals.len(),
@@ -388,6 +450,8 @@ impl ThunderVm {
                     .filter(|s| *s < MAX_LOCALS)
                     .ok_or(VmError::LimitExceeded("local variables"))?;
                 if slot >= self.locals.len() {
+                    let added = (slot + 1 - self.locals.len()) as u64;
+                    self.charge(added.saturating_mul(MEMORY_GAS_PER_WORD))?;
                     self.locals.resize(slot + 1, Word::ZERO);
                 }
                 self.locals[slot] = val;
@@ -396,12 +460,21 @@ impl ThunderVm {
             // ── Contract Storage ───────────────────────────────────────
             OpCode::SLoad => {
                 let key = self.pop()?;
-                let val = storage_value(self.storage.get(&storage_key(key)).map(Vec::as_slice));
+                let val = self.load(key)?;
                 self.stack.push(val);
             }
             OpCode::SStore => {
                 let val = self.pop()?;
                 let key = self.pop()?;
+                let current = self.load(key)?;
+                let cost = if val == current {
+                    SSTORE_SAME_GAS
+                } else if current.is_zero() {
+                    SSTORE_NEW_GAS
+                } else {
+                    SSTORE_UPDATE_GAS
+                };
+                self.charge(cost)?;
                 self.storage
                     .insert(storage_key(key), word_bytes(val).to_vec());
             }
@@ -421,6 +494,7 @@ impl ThunderVm {
                     .filter(|e| *e <= MAX_MEMORY_BYTES)
                     .ok_or(VmError::LimitExceeded("memory"))?;
                 if end > self.memory.len() {
+                    self.charge_words(end - self.memory.len(), MEMORY_GAS_PER_WORD)?;
                     self.memory.resize(end, 0);
                 }
                 self.memory[ptr..end].copy_from_slice(&word_bytes(val));
@@ -432,7 +506,7 @@ impl ThunderVm {
             }
             OpCode::Balance => {
                 let account = address_of(self.pop()?);
-                let balance = self.balances.get(&account).copied().unwrap_or(0);
+                let balance = self.balance_of(&account)?;
                 self.stack.push(Word::from(balance));
             }
             OpCode::Transfer => {
@@ -447,9 +521,9 @@ impl ThunderVm {
                     .filter(|a| *a <= contract_bal)
                     .ok_or(VmError::InsufficientBalance)?;
                 if to != me && amount > 0 {
+                    let target = self.balance_of(&to)?;
                     self.balances.insert(me, contract_bal - amount);
-                    let target = self.balances.entry(to).or_insert(0);
-                    *target = target.saturating_add(amount);
+                    self.balances.insert(to, target.saturating_add(amount));
                     self.transfers.push(VmTransfer { to, amount });
                 }
                 self.stack.push(flag(true));
@@ -473,7 +547,7 @@ impl ThunderVm {
                 if self.memory.len() + data_len > MAX_MEMORY_BYTES {
                     return Err(VmError::LimitExceeded("memory"));
                 }
-                self.charge_words(data_len, COPY_GAS_PER_WORD)?;
+                self.charge_words(data_len, COPY_GAS_PER_WORD + MEMORY_GAS_PER_WORD)?;
                 let offset = self.memory.len();
                 self.memory.extend_from_slice(&self.program[self.pc].data);
                 self.stack.push(Word::from(data_len as u64));
@@ -564,6 +638,42 @@ impl ThunderVm {
     }
 
     // ── Helpers ────────────────────────────────────────────────────────
+
+    fn charge(&mut self, gas: u64) -> Result<(), VmError> {
+        self.gas
+            .consume(gas)
+            .map_err(|e| VmError::OutOfGas(e.to_string()))
+    }
+
+    /// The value of storage slot `key`: written by this execution, read
+    /// before (warm), or read now from the host (cold).
+    fn load(&mut self, key: Word) -> Result<Word, VmError> {
+        let bytes = word_bytes(key);
+        if let Some(value) = self.storage.get(bytes.as_slice()) {
+            return Ok(storage_value(Some(value)));
+        }
+        if let Some(value) = self.loaded.get(&bytes) {
+            return Ok(*value);
+        }
+        self.charge(COLD_ACCESS_GAS)?;
+        let value = match self.initial.get(bytes.as_slice()) {
+            Some(value) => storage_value(Some(value)),
+            None => self.host.storage(&self.ctx.contract_address, &bytes),
+        };
+        self.loaded.insert(bytes, value);
+        Ok(value)
+    }
+
+    /// The balance of `account` as this execution sees it.
+    fn balance_of(&mut self, account: &Address) -> Result<u64, VmError> {
+        if let Some(balance) = self.balances.get(account) {
+            return Ok(*balance);
+        }
+        self.charge(COLD_ACCESS_GAS)?;
+        let balance = self.host.balance(account);
+        self.balances.insert(*account, balance);
+        Ok(balance)
+    }
 
     /// Charge gas proportional to the bytes an opcode processes.
     fn charge_words(&mut self, bytes: usize, gas_per_word: u64) -> Result<(), VmError> {
@@ -931,7 +1041,10 @@ mod tests {
             run(program).unwrap().gas_used
         };
         let extra = hash_gas(32 * 1000) - hash_gas(0);
-        assert_eq!(extra, 1000 * (HASH_GAS_PER_WORD + COPY_GAS_PER_WORD));
+        assert_eq!(
+            extra,
+            1000 * (HASH_GAS_PER_WORD + COPY_GAS_PER_WORD + MEMORY_GAS_PER_WORD)
+        );
     }
 
     #[test]
@@ -991,6 +1104,129 @@ mod tests {
             run(program),
             Err(VmError::LimitExceeded("log topics"))
         ));
+    }
+
+    /// A chain holding slot 5 = 50 in the default contract and 70 coins in
+    /// account [9; 32].
+    struct TestHost;
+
+    impl Host for TestHost {
+        fn storage(&self, contract: &Address, key: &[u8; WORD_BYTES]) -> Word {
+            if *contract == default_ctx().contract_address && *key == word_bytes(w(5)) {
+                w(50)
+            } else {
+                Word::ZERO
+            }
+        }
+        fn balance(&self, account: &Address) -> u64 {
+            if *account == [9; 32] {
+                70
+            } else {
+                0
+            }
+        }
+    }
+
+    fn run_on_host(program: Vec<Instruction>) -> VmResult {
+        let mut program = program;
+        program.push(Instruction::new(OpCode::Halt));
+        ThunderVm::new(program, default_ctx(), 10_000_000, 1, BTreeMap::new())
+            .with_host(&TestHost)
+            .execute()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_storage_is_read_from_the_host_cold_then_warm() {
+        let sload = |key| vec![push(w(key)), Instruction::new(OpCode::SLoad)];
+        let once = run_on_host(sload(5));
+        assert_eq!(once.return_value, Some(w(50)));
+        let twice = run_on_host([sload(5), vec![Instruction::new(OpCode::Pop)], sload(5)].concat());
+        assert_eq!(twice.return_value, Some(w(50)));
+        // The second read of the slot is warm.
+        let warm = twice.gas_used - once.gas_used;
+        assert_eq!(warm, 2 + 2 + 100, "pop, push, warm sload");
+        assert_eq!(once.gas_used, 2 + 100 + COLD_ACCESS_GAS);
+        // Reading leaves nothing to write.
+        assert!(once.storage.is_empty());
+    }
+
+    #[test]
+    fn test_sstore_is_charged_by_what_it_changes() {
+        let store = |key, value| {
+            vec![
+                push(w(key)),
+                push(w(value)),
+                Instruction::new(OpCode::SStore),
+            ]
+        };
+        let gas = |key, value| run_on_host(store(key, value)).gas_used - 4 - COLD_ACCESS_GAS;
+        assert_eq!(gas(1, 7), SSTORE_NEW_GAS, "0 -> 7 makes a new entry");
+        assert_eq!(gas(5, 7), SSTORE_UPDATE_GAS, "50 -> 7");
+        assert_eq!(gas(5, 0), SSTORE_UPDATE_GAS, "50 -> 0 clears it");
+        assert_eq!(gas(5, 50), SSTORE_SAME_GAS, "50 -> 50");
+        let cleared = run_on_host(store(5, 0));
+        assert_eq!(
+            cleared.storage[&storage_key(w(5))],
+            word_bytes(Word::ZERO).to_vec()
+        );
+    }
+
+    #[test]
+    fn test_balances_of_other_accounts_come_from_the_host() {
+        let other = address_word(&[9; 32]);
+        let read = run_on_host(vec![push(other), Instruction::new(OpCode::Balance)]);
+        assert_eq!(read.return_value, Some(w(70)));
+        // A transfer to it adds to what it held.
+        let program = vec![
+            push(other),
+            push(w(30)),
+            Instruction::new(OpCode::Transfer),
+            Instruction::new(OpCode::Pop),
+            push(other),
+            Instruction::new(OpCode::Balance),
+            Instruction::new(OpCode::Halt),
+        ];
+        let mut vm = ThunderVm::new(program, default_ctx(), 1_000_000, 1, BTreeMap::new())
+            .with_host(&TestHost);
+        vm.set_contract_balance(100);
+        assert_eq!(vm.execute().unwrap().return_value, Some(w(100)));
+    }
+
+    #[test]
+    fn test_memory_and_locals_are_charged_as_they_grow() {
+        let top = (MAX_MEMORY_BYTES - WORD_BYTES) as u64;
+        let grow = run(vec![
+            push(w(top)),
+            push(w(1)),
+            Instruction::new(OpCode::MStore),
+        ]);
+        let words = (MAX_MEMORY_BYTES / WORD_BYTES) as u64;
+        assert_eq!(
+            grow.unwrap().gas_used,
+            2 + 2 + 3 + words * MEMORY_GAS_PER_WORD
+        );
+        let locals = run(vec![
+            push(w(1)),
+            Instruction::with_operand(OpCode::StoreLocal, 1_255),
+        ]);
+        // 256 slots exist from the start.
+        assert_eq!(
+            locals.unwrap().gas_used,
+            2 + 3 + 1_000 * MEMORY_GAS_PER_WORD
+        );
+    }
+
+    #[test]
+    fn test_arguments_arrive_first_on_top() {
+        let program = vec![
+            Instruction::new(OpCode::Sub),
+            Instruction::new(OpCode::Halt),
+        ];
+        let mut vm = ThunderVm::new(program, default_ctx(), 1_000, 1, BTreeMap::new());
+        vm.set_args(&[w(3), w(10)]);
+        // Sub pops b (top) = first argument, then a.
+        assert_eq!(vm.execute().unwrap().return_value, Some(w(7)));
     }
 
     fn default_ctx() -> ExecutionContext {

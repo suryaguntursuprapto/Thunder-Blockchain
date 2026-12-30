@@ -2,6 +2,7 @@
 //  Thunder Blockchain — Virtual Machine Library
 // ---------------------------------------------------------------------------
 
+pub mod abi;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
 pub mod gas;
@@ -10,8 +11,8 @@ pub mod vm;
 
 pub use opcode::{Instruction, OpCode};
 pub use vm::{
-    address_of, address_word, map_storage_key, storage_key, storage_value, word_bytes,
-    ExecutionContext, ThunderVm, VmError, VmTransfer,
+    address_of, address_word, map_storage_key, storage_key, storage_value, word_bytes, EmptyHost,
+    ExecutionContext, Host, ThunderVm, VmError, VmTransfer,
 };
 
 /// The 256-bit word ThunderVM computes with: stack values, locals, operands,
@@ -33,4 +34,6 @@ pub struct CompiledContract {
     /// State variable name → storage slot index (the slot's storage key is
     /// the index as a word).
     pub state_slots: BTreeMap<String, u64>,
+    /// Function name → number of parameters, which a call must pass.
+    pub function_params: BTreeMap<String, usize>,
 }

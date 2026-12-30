@@ -244,6 +244,8 @@ mod tests {
                 validator: [15; 32],
                 validator_pubkey: vec![16; 2],
                 base_fee: 1,
+                gas_used: 21_000,
+                tx_bytes: 3_500,
                 reward: 5,
                 epoch: 1,
                 round: 9,
@@ -355,7 +357,8 @@ mod tests {
             (
                 "block",
                 digest(thunder_core::codec::encode(&block())),
-                "7983058547e712321d9821d7a4283787a7ec199451d2fe2c4046f45d5f2f3fdb",
+                // Changed with ThunderVM v3: headers carry gas_used and tx_bytes.
+                "79be6382885bcdb7aab41649d2bafda3d938ab2669f3540e251d658327354f54",
             ),
             (
                 "message",

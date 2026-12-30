@@ -18,18 +18,9 @@ contract StakingPool {
         emit Deposit(sender, amount);
     }
     
-    fn withdraw(amount: u256) {
-        let sender = caller();
-        let current = self.stakes[sender];
-        
-        require(current >= amount, "Insufficient staked balance");
-        
-        self.stakes[sender] = current - amount;
-        self.total_staked = self.total_staked - amount;
-        
-        emit Withdraw(sender, amount);
-    }
-
+    // Unstake takes the whole stake (withdraw_all); there is no partial
+    // withdrawal. The node runs these functions: transactions cannot call a
+    // system contract directly.
     fn withdraw_all() {
         let sender = caller();
         let current = self.stakes[sender];

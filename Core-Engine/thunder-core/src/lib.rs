@@ -11,6 +11,7 @@ pub mod block;
 pub mod codec;
 pub mod crypto;
 pub mod evidence;
+pub mod fees;
 pub mod limits;
 pub mod merkle;
 pub mod parallel;

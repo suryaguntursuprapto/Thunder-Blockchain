@@ -33,6 +33,9 @@ use thunder_network::node::{Node, NodeConfig};
 
 const CHAIN: u64 = DEFAULT_CHAIN_ID;
 const TRANSFER_GAS: u64 = 21_000;
+/// Well above the base fee, which rises while the benchmark fills blocks:
+/// a fixed price of 1 is refused once it does.
+const GAS_PRICE: u64 = 1_000;
 const CALL_GAS: u64 = 200_000;
 /// The mempool takes at most this many pending transactions per sender.
 const PER_SENDER: usize = 5;
@@ -143,7 +146,7 @@ fn load(count: usize) -> Load {
         .collect();
     let transfer = |kp: &KeyPair, nonce| {
         let to: Address = rand::random();
-        Transaction::new_transfer(CHAIN, nonce, kp.address(), to, 1, TRANSFER_GAS, 1)
+        Transaction::new_transfer(CHAIN, nonce, kp.address(), to, 1, TRANSFER_GAS, GAS_PRICE)
     };
     let first = senders
         .iter()
@@ -265,6 +268,7 @@ fn steps(options: &Options, work: &Load) {
         height: 1,
         timestamp: 1_700_000_001,
         features: thunder_core::upgrades::FeatureSet::NONE,
+        base_fee: thunder_core::fees::MIN_BASE_FEE,
     };
     for tx in &work.first {
         assert!(state.apply_transaction(tx, &block).unwrap().success);

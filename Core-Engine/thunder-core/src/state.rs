@@ -70,6 +70,8 @@ pub struct BlockContext {
     pub timestamp: u64,
     /// The network upgrades on for this block (`Schedule::features_at`).
     pub features: FeatureSet,
+    /// The lowest gas price a transaction of this block may offer.
+    pub base_fee: u64,
 }
 
 /// Result of executing a valid (block-includable) transaction.
@@ -102,6 +104,9 @@ impl ExecFailure {
 
 // ── Account ────────────────────────────────────────────────────────────────
 
+/// The code hash of an account without code.
+pub const NO_CODE: Hash = [0u8; 32];
+
 /// The on-chain state of a single account.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -109,13 +114,11 @@ pub struct Account {
     pub balance: u64,
     /// Next expected nonce (anti-replay).
     pub nonce: u64,
-    /// Hash of the contract bytecode (zero for plain accounts).
+    /// Hash of the contract bytecode (zero for plain accounts). The code is
+    /// kept apart (`WorldState::code`), and so is each storage slot
+    /// (`WorldState::slot`): reading an account costs the same however big
+    /// its contract is.
     pub code_hash: Hash,
-    /// Contract bytecode (empty for plain accounts).
-    pub code: Vec<u8>,
-    /// Contract key-value storage. Ordered, so that every node serialises (and
-    /// therefore hashes) an account to the same bytes.
-    pub storage: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 impl Account {
@@ -124,9 +127,7 @@ impl Account {
         Self {
             balance: 0,
             nonce: 0,
-            code_hash: [0u8; 32],
-            code: Vec::new(),
-            storage: BTreeMap::new(),
+            code_hash: NO_CODE,
         }
     }
 
@@ -140,7 +141,7 @@ impl Account {
 
     /// Returns true if this account holds contract code.
     pub fn is_contract(&self) -> bool {
-        !self.code.is_empty()
+        self.code_hash != NO_CODE
     }
 }
 
@@ -151,6 +152,10 @@ impl Default for Account {
 }
 
 // ── World State ────────────────────────────────────────────────────────────
+
+/// For each slot a transaction wrote, its entry before the first write:
+/// `None` when it had no pending entry.
+type SlotJournal = HashMap<Vec<u8>, Option<Option<Vec<u8>>>>;
 
 /// The entire world state: a collection of all accounts.
 pub struct WorldState {
@@ -167,6 +172,17 @@ pub struct WorldState {
     /// Recorded keys read from storage since the last commit: a block's
     /// transactions are checked before and while it executes.
     read_keys: Mutex<HashMap<Address, Option<PublicKey>>>,
+    /// Storage slots written since the last commit, by database key
+    /// (`slot_key`); `None` means cleared.
+    slots: HashMap<Vec<u8>, Option<Vec<u8>>>,
+    /// Contract code stored since the last commit, by hash.
+    codes: HashMap<Hash, Vec<u8>>,
+    /// While executing a transaction: the previous entry of every slot it
+    /// wrote and the code it stored, for the rollback.
+    slot_journal: Option<SlotJournal>,
+    code_journal: Option<Vec<Hash>>,
+    /// Decoded contracts by code hash, so a call does not decode its code.
+    contracts: Mutex<HashMap<Hash, Arc<CompiledContract>>>,
     /// Running hash of everything committed so far.
     committed_hash: StateHash,
     /// The writes and hash `compute_state_root` last saw, so committing the
@@ -174,8 +190,11 @@ pub struct WorldState {
     last_root: Mutex<Option<(PendingWrites, StateHash)>>,
 }
 
-/// Uncommitted changes: key, then the value stored now and the new value.
-type PendingWrites = BTreeMap<Vec<u8>, (Option<Vec<u8>>, Vec<u8>)>;
+/// Uncommitted changes: key, then the value stored now and the new value
+/// (`None`: delete it).
+type PendingWrites = BTreeMap<Vec<u8>, (Option<Vec<u8>>, Option<Vec<u8>>)>;
+/// Most decoded contracts kept in memory.
+const MAX_CACHED_CONTRACTS: usize = 256;
 
 const SYSTEM_CONTRACTS_KEY: &[u8] = b"system_contracts";
 /// Below this many changed entries, reading them on one thread is faster.
@@ -199,6 +218,11 @@ impl WorldState {
             cache: HashMap::new(),
             system_contracts,
             journal: None,
+            slots: HashMap::new(),
+            codes: HashMap::new(),
+            slot_journal: None,
+            code_journal: None,
+            contracts: Mutex::new(HashMap::new()),
             new_keys: HashMap::new(),
             read_keys: Mutex::new(HashMap::new()),
             committed_hash,
@@ -228,6 +252,81 @@ impl WorldState {
             }
         }
         self.cache.insert(*address, account);
+    }
+
+    /// The value of storage slot `key` (32 bytes) of `contract`; `None` if
+    /// it holds 0.
+    pub fn slot(&self, contract: &Address, key: &[u8]) -> Option<Vec<u8>> {
+        let db_key = slot_key_of(contract, key);
+        match self.slots.get(&db_key) {
+            Some(value) => value.clone(),
+            None => self.storage.get(&db_key),
+        }
+    }
+
+    /// Set storage slot `key` of `contract`. A value of 0 clears the slot,
+    /// so the state does not keep it.
+    pub fn set_slot(&mut self, contract: &Address, key: &[u8], value: Vec<u8>) {
+        let db_key = slot_key_of(contract, key);
+        if let Some(journal) = self.slot_journal.as_mut() {
+            if !journal.contains_key(&db_key) {
+                journal.insert(db_key.clone(), self.slots.get(&db_key).cloned());
+            }
+        }
+        let cleared = value.iter().all(|&b| b == 0);
+        self.slots.insert(db_key, (!cleared).then_some(value));
+    }
+
+    /// The bytecode of `address`; empty for an account without code.
+    pub fn code(&self, address: &Address) -> Vec<u8> {
+        let hash = self.get_account(address).code_hash;
+        if hash == NO_CODE {
+            return Vec::new();
+        }
+        self.code_by_hash(&hash).unwrap_or_default()
+    }
+
+    fn code_by_hash(&self, hash: &Hash) -> Option<Vec<u8>> {
+        match self.codes.get(hash) {
+            Some(code) => Some(code.clone()),
+            None => self.storage.get(&code_key(hash)),
+        }
+    }
+
+    /// Give `address` the code `code`.
+    pub fn set_code(&mut self, address: &Address, code: Vec<u8>) {
+        let hash = crypto::hash_sha3_256(&code);
+        if !self.codes.contains_key(&hash) {
+            if let Some(journal) = self.code_journal.as_mut() {
+                journal.push(hash);
+            }
+            self.codes.insert(hash, code);
+        }
+        let mut account = self.get_account(address);
+        account.code_hash = hash;
+        self.set_account(address, account);
+    }
+
+    /// The decoded contract at `address`, from the cache when it was used
+    /// before.
+    pub fn contract(&self, address: &Address) -> Result<Arc<CompiledContract>, String> {
+        let hash = self.get_account(address).code_hash;
+        if hash == NO_CODE {
+            return Err("target is not a contract".into());
+        }
+        if let Some(contract) = self.contracts.lock().unwrap().get(&hash) {
+            return Ok(contract.clone());
+        }
+        let code = self.code_by_hash(&hash).ok_or("contract code is missing")?;
+        let contract: Arc<CompiledContract> = Arc::new(
+            bincode::deserialize(&code).map_err(|_| "invalid contract bytecode".to_string())?,
+        );
+        let mut cache = self.contracts.lock().unwrap();
+        if cache.len() >= MAX_CACHED_CONTRACTS {
+            cache.clear();
+        }
+        cache.insert(hash, contract.clone());
+        Ok(contract)
     }
 
     /// The public key the chain recorded for `address`: the one its first
@@ -312,12 +411,13 @@ impl WorldState {
                 tx.gas_limit, MAX_TX_GAS
             )));
         }
-        if tx.gas_price < MIN_GAS_PRICE {
+        if tx.gas_price < MIN_GAS_PRICE.max(block.base_fee) {
             return Err(StateError::InvalidTransaction(format!(
-                "gas price must be at least {}",
-                MIN_GAS_PRICE
+                "gas price {} is below the block's base fee {}",
+                tx.gas_price, block.base_fee
             )));
         }
+        tx.check_data().map_err(StateError::InvalidTransaction)?;
 
         let mut sender = self.get_account(&tx.from);
         // Strict nonce: blocks replays and contract-address reuse.
@@ -355,6 +455,8 @@ impl WorldState {
         let exec_gas_limit = tx.gas_limit - intrinsic;
         let system_contracts_before = self.system_contracts.clone();
         self.journal = Some(HashMap::new());
+        self.slot_journal = Some(HashMap::new());
+        self.code_journal = Some(Vec::new());
         // A bug that panics during execution becomes a failed transaction (and
         // is rolled back) instead of poisoning the state lock.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -362,10 +464,21 @@ impl WorldState {
         }))
         .unwrap_or_else(|_| Err(ExecFailure::new(exec_gas_limit, "internal execution error")));
         let journal = self.journal.take().unwrap_or_default();
+        let slot_journal = self.slot_journal.take().unwrap_or_default();
+        let code_journal = self.code_journal.take().unwrap_or_default();
 
         let (success, exec_gas, error) = match outcome {
             Ok(gas) => (true, gas, None),
             Err(failure) => {
+                for (key, previous) in slot_journal {
+                    match previous {
+                        Some(value) => self.slots.insert(key, value),
+                        None => self.slots.remove(&key),
+                    };
+                }
+                for hash in code_journal {
+                    self.codes.remove(&hash);
+                }
                 for (address, previous) in journal {
                     match previous {
                         Some(account) => {
@@ -434,6 +547,9 @@ impl WorldState {
     ) -> Result<u64, ExecFailure> {
         let compiled: CompiledContract = bincode::deserialize(&tx.data)
             .map_err(|_| ExecFailure::new(0, "invalid contract bytecode"))?;
+        if compiled.function_params.get("init").is_some_and(|&n| n > 0) {
+            return Err(ExecFailure::new(0, "init must take no arguments"));
+        }
 
         let contract_addr = self.derive_contract_address(&tx.from, tx.nonce);
         let existing = self.get_account(&contract_addr);
@@ -441,15 +557,21 @@ impl WorldState {
             return Err(ExecFailure::new(0, "contract address already in use"));
         }
 
-        let mut contract = Account::new();
-        contract.code = tx.data.clone();
-        contract.code_hash = crypto::hash_sha3_256(&tx.data);
-        self.set_account(&contract_addr, contract);
+        self.set_code(&contract_addr, tx.data.clone());
         self.move_value(&tx.from, &contract_addr, tx.value)?;
 
         match compiled.function_table.get("init") {
             Some(&start_pc) => {
-                self.run_contract(&compiled, start_pc, tx, contract_addr, block, gas_limit)
+                let compiled = Arc::new(compiled);
+                self.run_contract(
+                    &compiled,
+                    start_pc,
+                    &[],
+                    tx,
+                    contract_addr,
+                    block,
+                    gas_limit,
+                )
             }
             None => Ok(0),
         }
@@ -467,15 +589,9 @@ impl WorldState {
                 "system contracts cannot be called directly; use Stake/Unstake",
             ));
         }
-        let contract = self.get_account(&tx.to);
-        if !contract.is_contract() {
-            return Err(ExecFailure::new(0, "target is not a contract"));
-        }
-        let compiled: CompiledContract = bincode::deserialize(&contract.code)
-            .map_err(|_| ExecFailure::new(0, "invalid contract bytecode"))?;
-
-        let function_name = std::str::from_utf8(&tx.data)
-            .map_err(|_| ExecFailure::new(0, "call data is not a valid function name"))?;
+        let compiled = self.contract(&tx.to).map_err(|e| ExecFailure::new(0, e))?;
+        let (function_name, args) =
+            thunder_vm::abi::decode_call(&tx.data).map_err(|e| ExecFailure::new(0, e))?;
         if !is_externally_callable(function_name) {
             return Err(ExecFailure::new(
                 0,
@@ -485,10 +601,24 @@ impl WorldState {
         let start_pc = *compiled.function_table.get(function_name).ok_or_else(|| {
             ExecFailure::new(0, format!("function '{}' not found", function_name))
         })?;
+        let params = compiled
+            .function_params
+            .get(function_name)
+            .copied()
+            .unwrap_or(0);
+        if args.len() != params {
+            return Err(ExecFailure::new(
+                0,
+                format!(
+                    "function '{function_name}' takes {params} arguments, not {}",
+                    args.len()
+                ),
+            ));
+        }
 
         // Value arrives before the code runs, so the contract can spend it.
         self.move_value(&tx.from, &tx.to, tx.value)?;
-        self.run_contract(&compiled, start_pc, tx, tx.to, block, gas_limit)
+        self.run_contract(&compiled, start_pc, &args, tx, tx.to, block, gas_limit)
     }
 
     fn execute_stake(
@@ -509,14 +639,14 @@ impl WorldState {
         } else {
             "StakingPool"
         };
-        let (pool_addr, _, compiled) = self.system_pool(pool_name)?;
+        let (pool_addr, compiled) = self.system_pool(pool_name)?;
         let start_pc = *compiled
             .function_table
             .get("deposit")
             .ok_or_else(|| ExecFailure::new(0, format!("'deposit' not found in {}", pool_name)))?;
 
         self.move_value(&tx.from, &pool_addr, tx.value)?;
-        self.run_contract(&compiled, start_pc, tx, pool_addr, block, gas_limit)
+        self.run_contract(&compiled, start_pc, &[], tx, pool_addr, block, gas_limit)
     }
 
     /// Withdraw all of the sender's stake, from both pools, into unbonding.
@@ -529,13 +659,13 @@ impl WorldState {
         gas_limit: u64,
     ) -> Result<u64, ExecFailure> {
         let genesis = self.pool_stake("GenesisPool", &tx.from);
-        let (pool_addr, pool, compiled) = self.system_pool("StakingPool")?;
-        let staked = self.staked_amount(&pool, &compiled, &tx.from);
+        let staked = self.pool_stake("StakingPool", &tx.from);
         if staked == 0 && genesis == 0 {
             return Err(ExecFailure::new(0, "no staked balance"));
         }
         let mut gas_used = 0;
         if staked > 0 {
+            let (pool_addr, compiled) = self.system_pool("StakingPool")?;
             let start_pc = *compiled
                 .function_table
                 .get("withdraw_all")
@@ -544,7 +674,7 @@ impl WorldState {
             let mut call = tx.clone();
             call.value = 0;
             gas_used =
-                self.run_contract(&compiled, start_pc, &call, pool_addr, block, gas_limit)?;
+                self.run_contract(&compiled, start_pc, &[], &call, pool_addr, block, gas_limit)?;
         }
         if genesis > 0 {
             // GenesisPool has no withdraw function: its record is cleared here.
@@ -553,18 +683,20 @@ impl WorldState {
         Ok(gas_used)
     }
 
-    /// Run contract code at `contract_addr`, then persist its storage and
-    /// apply the coin transfers it requested. Any failure rolls everything back.
+    /// Run contract code at `contract_addr` with `args`, then store the slots
+    /// it wrote and apply the coin transfers it requested. Any failure rolls
+    /// everything back.
+    #[allow(clippy::too_many_arguments)]
     fn run_contract(
         &mut self,
         compiled: &CompiledContract,
         start_pc: usize,
+        args: &[Word],
         tx: &Transaction,
         contract_addr: Address,
         block: &BlockContext,
         gas_limit: u64,
     ) -> Result<u64, ExecFailure> {
-        let account = self.get_account(&contract_addr);
         let ctx = ExecutionContext {
             caller: tx.from,
             contract_address: contract_addr,
@@ -572,16 +704,22 @@ impl WorldState {
             timestamp: block.timestamp,
             block_height: block.height,
         };
-        let mut vm = ThunderVm::new(
-            compiled.instructions.clone(),
-            ctx,
-            gas_limit,
-            tx.gas_price,
-            account.storage.clone(),
-        );
-        vm.set_contract_balance(account.balance);
-        vm.set_pc(start_pc);
-        let result = match vm.execute() {
+        let outcome = {
+            let host = StateHost(self);
+            let mut vm = ThunderVm::new(
+                compiled.instructions.as_slice(),
+                ctx,
+                gas_limit,
+                tx.gas_price,
+                BTreeMap::new(),
+            )
+            .with_host(&host);
+            vm.set_contract_balance(self.get_balance(&contract_addr));
+            vm.set_pc(start_pc);
+            vm.set_args(args);
+            vm.execute()
+        };
+        let result = match outcome {
             Ok(result) if !result.reverted => result,
             Ok(result) => {
                 return Err(ExecFailure::new(
@@ -599,10 +737,9 @@ impl WorldState {
         };
         let gas_used = result.gas_used;
 
-        let mut account = account;
-        account.storage = result.storage;
-        self.set_account(&contract_addr, account);
-
+        for (key, value) in result.storage {
+            self.set_slot(&contract_addr, &key, value);
+        }
         for transfer in &result.transfers {
             self.move_value(&contract_addr, &transfer.to, transfer.amount)
                 .map_err(|f| ExecFailure::new(gas_used, f.reason))?;
@@ -610,31 +747,28 @@ impl WorldState {
         Ok(gas_used)
     }
 
-    /// A registered system pool contract: its address, account and code.
-    fn system_pool(&self, name: &str) -> Result<(Address, Account, CompiledContract), ExecFailure> {
+    /// A registered system pool contract: its address and code.
+    fn system_pool(&self, name: &str) -> Result<(Address, Arc<CompiledContract>), ExecFailure> {
         let pool_addr = *self
             .system_contracts
             .get(name)
             .ok_or_else(|| ExecFailure::new(0, format!("{} contract not registered", name)))?;
-        let pool = self.get_account(&pool_addr);
-        let compiled: CompiledContract = bincode::deserialize(&pool.code)
-            .map_err(|_| ExecFailure::new(0, format!("{} code is missing or invalid", name)))?;
-        Ok((pool_addr, pool, compiled))
+        let compiled = self
+            .contract(&pool_addr)
+            .map_err(|e| ExecFailure::new(0, format!("{name}: {e}")))?;
+        Ok((pool_addr, compiled))
     }
 
     /// What `staker` has deposited in the system pool `pool_name`.
     pub fn pool_stake(&self, pool_name: &str, staker: &Address) -> u64 {
-        self.system_pool(pool_name)
-            .map(|(_, pool, compiled)| self.staked_amount(&pool, &compiled, staker))
-            .unwrap_or(0)
-    }
-
-    fn staked_amount(&self, pool: &Account, compiled: &CompiledContract, staker: &Address) -> u64 {
+        let Ok((pool_addr, compiled)) = self.system_pool(pool_name) else {
+            return 0;
+        };
         let Some(&slot) = compiled.state_slots.get("stakes") else {
             return 0;
         };
         // Stakes are coins, so they fit in 64 bits; anything else reads as 0.
-        stored_amount(pool.storage.get(&stake_key(slot, staker))).unwrap_or(0)
+        stored_amount(self.slot(&pool_addr, &stake_key(slot, staker)).as_ref()).unwrap_or(0)
     }
 
     /// Burn `percent`% of what `staker` has deposited in the staking pools,
@@ -657,7 +791,7 @@ impl WorldState {
         percent: u64,
         burn: bool,
     ) -> u64 {
-        let Ok((pool_addr, mut pool, compiled)) = self.system_pool(name) else {
+        let Ok((pool_addr, compiled)) = self.system_pool(name) else {
             return 0;
         };
         let (Some(&stakes), Some(&total)) = (
@@ -666,28 +800,30 @@ impl WorldState {
         ) else {
             return 0;
         };
-        let read =
-            |pool: &Account, key: &Vec<u8>| stored_amount(pool.storage.get(key)).unwrap_or(0);
         let stake_key = stake_key(stakes, staker);
         let total_key = slot_key(total);
-        let stake = read(&pool, &stake_key);
+        let read = |state: &Self, key: &Vec<u8>| {
+            stored_amount(state.slot(&pool_addr, key).as_ref()).unwrap_or(0)
+        };
+        let stake = read(self, &stake_key);
         let cut = (stake as u128 * percent.min(100) as u128 / 100) as u64;
+        let mut pool = self.get_account(&pool_addr);
         if cut == 0 || (burn && pool.balance < cut) {
             return 0;
         }
-        let remaining_total = read(&pool, &total_key).saturating_sub(cut);
-        pool.storage.insert(stake_key, stored(stake - cut));
-        pool.storage.insert(total_key, stored(remaining_total));
+        let remaining_total = read(self, &total_key).saturating_sub(cut);
+        self.set_slot(&pool_addr, &stake_key, stored(stake - cut));
+        self.set_slot(&pool_addr, &total_key, stored(remaining_total));
         if burn {
             pool.balance -= cut;
+            self.set_account(&pool_addr, pool);
         }
-        self.set_account(&pool_addr, pool);
         cut
     }
 
     /// Pay `amount` of unbonded stake held by pool `name` to `to`.
     pub fn release_stake(&mut self, name: &str, to: &Address, amount: u64) -> Result<(), String> {
-        let (pool_addr, _, _) = self.system_pool(name).map_err(|f| f.reason)?;
+        let (pool_addr, _) = self.system_pool(name).map_err(|f| f.reason)?;
         self.move_value(&pool_addr, to, amount)
             .map_err(|f| f.reason)
     }
@@ -695,9 +831,10 @@ impl WorldState {
     /// Burn up to `amount` of the coins pool `name` holds for unbonding stake
     /// (a slashed validator's). Returns what was burned.
     pub fn burn_pool_funds(&mut self, name: &str, amount: u64) -> u64 {
-        let Ok((pool_addr, mut pool, _)) = self.system_pool(name) else {
+        let Ok((pool_addr, _)) = self.system_pool(name) else {
             return 0;
         };
+        let mut pool = self.get_account(&pool_addr);
         let burned = amount.min(pool.balance);
         pool.balance -= burned;
         self.set_account(&pool_addr, pool);
@@ -737,18 +874,30 @@ impl WorldState {
     fn pending_writes(&self) -> PendingWrites {
         let accounts = self.cache.iter().map(|(address, account)| {
             let value = bincode::serialize(account).expect("serialize account");
-            (Self::account_key(address), value)
+            (Self::account_key(address), Some(value))
         });
         let system_contracts = (
             SYSTEM_CONTRACTS_KEY.to_vec(),
-            bincode::serialize(&self.system_contracts).expect("serialize system contracts"),
+            Some(bincode::serialize(&self.system_contracts).expect("serialize system contracts")),
         );
         let keys = self
             .new_keys
             .iter()
-            .map(|(address, key)| (Self::public_key_key(address), key.clone()));
-        let entries: Vec<(Vec<u8>, Vec<u8>)> =
-            accounts.chain(keys).chain([system_contracts]).collect();
+            .map(|(address, key)| (Self::public_key_key(address), Some(key.clone())));
+        let slots = self
+            .slots
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()));
+        let codes = self
+            .codes
+            .iter()
+            .map(|(hash, code)| (code_key(hash), Some(code.clone())));
+        let entries: Vec<(Vec<u8>, Option<Vec<u8>>)> = accounts
+            .chain(keys)
+            .chain(slots)
+            .chain(codes)
+            .chain([system_contracts])
+            .collect();
         // The stored values, read on all cores: a block changes many accounts.
         let previous = crate::parallel::map(&entries, PARALLEL_READS_FROM, |(key, _)| {
             self.storage.get(key)
@@ -756,7 +905,7 @@ impl WorldState {
         entries
             .into_iter()
             .zip(previous)
-            .filter(|((_, value), previous)| previous.as_ref() != Some(value))
+            .filter(|((_, value), previous)| previous != value)
             .map(|((key, value), previous)| (key, (previous, value)))
             .collect()
     }
@@ -765,7 +914,7 @@ impl WorldState {
         let mut hash = self.committed_hash.clone();
         let changes: Vec<crate::state_hash::Change> = writes
             .iter()
-            .map(|(key, (previous, value))| (key.as_slice(), previous.as_deref(), value.as_slice()))
+            .map(|(key, (previous, value))| (key.as_slice(), previous.as_deref(), value.as_deref()))
             .collect();
         hash.update(&changes);
         hash
@@ -796,7 +945,7 @@ impl WorldState {
     pub fn commit_with(&mut self, extra: Vec<(Vec<u8>, Option<Vec<u8>>)>) {
         let writes = self.pending_writes();
         self.committed_hash = self.hash_after(&writes);
-        let mut batch: Vec<_> = writes.into_iter().map(|(k, (_, v))| (k, Some(v))).collect();
+        let mut batch: Vec<_> = writes.into_iter().map(|(k, (_, v))| (k, v)).collect();
         batch.push((
             STATE_HASH_KEY.to_vec(),
             Some(self.committed_hash.to_bytes()),
@@ -804,6 +953,8 @@ impl WorldState {
         batch.extend(extra);
         self.storage.write_batch(&batch);
         self.cache.clear();
+        self.slots.clear();
+        self.codes.clear();
         self.new_keys.clear();
         self.read_keys.lock().unwrap().clear();
     }
@@ -816,6 +967,8 @@ impl WorldState {
     /// Throw away every uncommitted change.
     pub fn discard(&mut self) {
         self.cache.clear();
+        self.slots.clear();
+        self.codes.clear();
         self.new_keys.clear();
         self.system_contracts = self
             .storage
@@ -856,6 +1009,57 @@ impl WorldState {
 }
 
 // ── Execution helpers ──────────────────────────────────────────────────────
+
+/// Database key of storage slot `key` of `contract`.
+pub fn slot_key_of(contract: &Address, key: &[u8]) -> Vec<u8> {
+    [b"storage:".as_slice(), contract, key].concat()
+}
+
+fn code_key(hash: &Hash) -> Vec<u8> {
+    [b"code:".as_slice(), hash].concat()
+}
+
+/// The state as a contract reads it while it runs.
+struct StateHost<'s>(&'s WorldState);
+
+impl thunder_vm::Host for StateHost<'_> {
+    fn storage(&self, contract: &Address, key: &[u8; thunder_vm::vm::WORD_BYTES]) -> Word {
+        thunder_vm::storage_value(self.0.slot(contract, key).as_deref())
+    }
+    fn balance(&self, account: &Address) -> u64 {
+        self.0.get_balance(account)
+    }
+}
+
+/// Finalised state, read straight from the database: for read-only calls
+/// that must not hold the node's locks.
+pub struct CommittedHost(pub Arc<Storage>);
+
+impl CommittedHost {
+    pub fn account(&self, address: &Address) -> Account {
+        self.0
+            .get(&WorldState::account_key(address))
+            .and_then(|bytes| bincode::deserialize(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn code(&self, address: &Address) -> Vec<u8> {
+        let hash = self.account(address).code_hash;
+        if hash == NO_CODE {
+            return Vec::new();
+        }
+        self.0.get(&code_key(&hash)).unwrap_or_default()
+    }
+}
+
+impl thunder_vm::Host for CommittedHost {
+    fn storage(&self, contract: &Address, key: &[u8; thunder_vm::vm::WORD_BYTES]) -> Word {
+        thunder_vm::storage_value(self.0.get(&slot_key_of(contract, key)).as_deref())
+    }
+    fn balance(&self, account: &Address) -> u64 {
+        self.account(account).balance
+    }
+}
 
 /// Whether a contract function may be invoked by a ContractCall transaction.
 /// `init` runs only once, at deploy time; names starting with `_` are internal.
@@ -903,6 +1107,7 @@ mod tests {
         height: 1,
         timestamp: 1_700_000_000,
         features: FeatureSet::NONE,
+        base_fee: 1,
     };
 
     /// Install a contract with `init`, `ok` (stores 42 at slot 0) and `fail`
@@ -930,10 +1135,9 @@ mod tests {
             instructions,
             function_table,
             state_slots: Default::default(),
+            function_params: Default::default(),
         };
-        let mut account = Account::new();
-        account.code = bincode::serialize(&compiled).unwrap();
-        state.set_account(&addr, account);
+        state.set_code(&addr, bincode::serialize(&compiled).unwrap());
     }
 
     /// Random and damaged contracts, deployed and called through the normal
@@ -957,6 +1161,7 @@ mod tests {
                 instructions: program,
                 function_table,
                 state_slots: Default::default(),
+                function_params: Default::default(),
             };
             let mut code = crate::codec::encode(&contract);
             if rng.chance(3) {
@@ -1141,6 +1346,119 @@ mod tests {
         assert_eq!(state.get_balance(&to), 0);
     }
 
+    /// A contract whose `add(a, b)` stores a + b at slot 0, and whose
+    /// `fail` writes slot 1 and reverts at deploy time.
+    fn adder() -> CompiledContract {
+        let instructions = vec![
+            Instruction::new(OpCode::Add),
+            Instruction::with_operand(OpCode::Push, 0),
+            Instruction::new(OpCode::Swap),
+            Instruction::new(OpCode::SStore),
+            Instruction::new(OpCode::Halt),
+        ];
+        CompiledContract {
+            name: "Adder".to_string(),
+            instructions,
+            function_table: BTreeMap::from([("add".to_string(), 0)]),
+            state_slots: Default::default(),
+            function_params: BTreeMap::from([("add".to_string(), 2)]),
+        }
+    }
+
+    fn call(sender: &KeyPair, nonce: u64, to: Address, data: Vec<u8>) -> Transaction {
+        let mut tx = Transaction::new_call(1, nonce, sender.address(), to, 0, data, 200_000, 1);
+        tx.sign(sender);
+        tx
+    }
+
+    #[test]
+    fn test_calls_pass_arguments_and_must_pass_them_all() {
+        use thunder_vm::abi::encode_call;
+        let mut state = temp_state();
+        let contract = [5u8; 32];
+        state.set_code(&contract, bincode::serialize(&adder()).unwrap());
+        let sender = funded(&mut state, 10_000_000);
+        let w = |v: u64| Word::from(v);
+
+        let ok = call(&sender, 0, contract, encode_call("add", &[w(2), w(3)]));
+        let receipt = state.apply_transaction(&ok, &BLOCK).unwrap();
+        assert!(receipt.success, "{:?}", receipt.error);
+        assert_eq!(state.slot(&contract, &slot_key(0)), Some(stored(5)));
+
+        // Too few or too many arguments: refused before any code runs.
+        for (nonce, args) in [(1, vec![w(2)]), (2, vec![w(1), w(2), w(3)])] {
+            let tx = call(&sender, nonce, contract, encode_call("add", &args));
+            let receipt = state.apply_transaction(&tx, &BLOCK).unwrap();
+            assert!(!receipt.success);
+            assert!(receipt.error.unwrap().contains("takes 2 arguments"));
+            assert_eq!(receipt.gas_used, tx.intrinsic_gas(), "no execution gas");
+        }
+    }
+
+    #[test]
+    fn test_a_call_writes_only_what_it_changes() {
+        let mut state = temp_state();
+        let contract = [5u8; 32];
+        state.set_code(&contract, bincode::serialize(&adder()).unwrap());
+        for i in 1..=5_000u64 {
+            state.set_slot(&contract, &slot_key(i), stored(i));
+        }
+        let sender = funded(&mut state, 10_000_000);
+        state.commit();
+
+        let data = thunder_vm::abi::encode_call("add", &[Word::from(1u64), Word::from(1u64)]);
+        let receipt = state
+            .apply_transaction(&call(&sender, 0, contract, data), &BLOCK)
+            .unwrap();
+        assert!(receipt.success, "{:?}", receipt.error);
+        // The sender's account and key (its first transaction records it)
+        // and the one slot: not the contract's 5,000.
+        let writes = state.pending_writes();
+        assert_eq!(writes.len(), 3, "{:?}", writes.keys().collect::<Vec<_>>());
+        assert!(writes.contains_key(&slot_key_of(&contract, &slot_key(0))));
+    }
+
+    #[test]
+    fn test_a_cleared_slot_leaves_no_trace() {
+        let mut state = temp_state();
+        let before = state.compute_state_root();
+        state.set_slot(&[1; 32], &slot_key(3), stored(7));
+        state.commit();
+        assert_ne!(state.compute_state_root(), before);
+        state.set_slot(&[1; 32], &slot_key(3), stored(0));
+        state.commit();
+        assert_eq!(state.compute_state_root(), before);
+        assert!(state.slot(&[1; 32], &slot_key(3)).is_none());
+        assert!(state
+            .storage()
+            .get(&slot_key_of(&[1; 32], &slot_key(3)))
+            .is_none());
+    }
+
+    #[test]
+    fn test_a_failed_deploy_stores_no_code() {
+        let mut state = temp_state();
+        let sender = funded(&mut state, 10_000_000_000);
+        // init writes a slot, then reverts.
+        let mut compiled = adder();
+        compiled.instructions = vec![
+            Instruction::with_operand(OpCode::Push, 1),
+            Instruction::with_operand(OpCode::Push, 7),
+            Instruction::new(OpCode::SStore),
+            Instruction::new(OpCode::Revert),
+        ];
+        compiled.function_table = BTreeMap::from([("init".to_string(), 0)]);
+        compiled.function_params = BTreeMap::new();
+        let code = bincode::serialize(&compiled).unwrap();
+        let mut deploy = Transaction::new_deploy(1, 0, sender.address(), code, 5_000_000, 1);
+        deploy.sign(&sender);
+        let receipt = state.apply_transaction(&deploy, &BLOCK).unwrap();
+        assert!(!receipt.success);
+        let address = state.derive_contract_address(&sender.address(), 0);
+        assert!(!state.get_account(&address).is_contract());
+        assert!(state.codes.is_empty() && state.slots.is_empty());
+    }
+
     #[test]
     fn test_reverted_call_rolls_back_value_and_storage() {
         let mut state = temp_state();
@@ -1173,7 +1491,7 @@ mod tests {
         let contract_acc = state.get_account(&contract);
         assert_eq!(contract_acc.balance, 0);
         assert!(
-            contract_acc.storage.is_empty(),
+            state.slot(&contract, &slot_key(1)).is_none(),
             "storage writes are rolled back"
         );
     }
@@ -1229,10 +1547,9 @@ mod tests {
             instructions,
             function_table,
             state_slots: Default::default(),
+            function_params: Default::default(),
         };
-        let mut account = Account::new();
-        account.code = bincode::serialize(&compiled).unwrap();
-        state.set_account(&addr, account);
+        state.set_code(&addr, bincode::serialize(&compiled).unwrap());
     }
 
     #[test]
@@ -1373,7 +1690,7 @@ mod tests {
             let receipt = state.apply_transaction(&tx, &BLOCK).unwrap();
             assert!(!receipt.success, "{} must not be callable", name);
         }
-        assert!(state.get_account(&contract).storage.is_empty());
+        assert!(state.slot(&contract, &slot_key(0)).is_none());
     }
 
     #[test]
@@ -1391,7 +1708,7 @@ mod tests {
 
         let source = [7u8; 32];
         install_test_contract(&mut state, source);
-        let code = state.get_account(&source).code;
+        let code = state.code(&source);
         let mut deploy = Transaction::new_deploy(
             1,
             1,
@@ -1403,9 +1720,14 @@ mod tests {
         deploy.sign(&sender);
         let receipt = state.apply_transaction(&deploy, &BLOCK).unwrap();
         assert!(receipt.success, "{:?}", receipt.error);
-        let deployed = state.get_account(&state.derive_contract_address(&sender.address(), 1));
-        assert!(deployed.is_contract());
-        assert_eq!(deployed.storage.len(), 1, "init ran at deploy time");
+        let address = state.derive_contract_address(&sender.address(), 1);
+        assert!(state.get_account(&address).is_contract());
+        assert_eq!(state.code(&address), code);
+        assert_eq!(
+            state.slot(&address, &slot_key(0)),
+            Some(stored(42)),
+            "init ran at deploy time"
+        );
     }
 
     fn temp_state() -> WorldState {
@@ -1581,11 +1903,9 @@ mod tests {
     fn test_state_root_ignores_storage_insertion_order() {
         let root = |keys: &[u8]| {
             let mut state = temp_state();
-            let mut account = Account::new();
             for k in keys {
-                account.storage.insert(vec![*k], vec![*k]);
+                state.set_slot(&[1; 32], &[*k; 32], vec![*k + 1; 32]);
             }
-            state.set_account(&[1; 32], account);
             state.compute_state_root()
         };
         let forward: Vec<u8> = (0..50).collect();

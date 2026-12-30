@@ -18,8 +18,9 @@ use crate::crypto::{self, Hash};
 
 const LANES: usize = 1024;
 
-/// One entry replaced: its key, the value it had (if any), and the new one.
-pub type Change<'a> = (&'a [u8], Option<&'a [u8]>, &'a [u8]);
+/// One entry changed: its key, the value it had (if any), and the value it
+/// has now (`None`: it was deleted).
+pub type Change<'a> = (&'a [u8], Option<&'a [u8]>, Option<&'a [u8]>);
 /// Below this many changes, expanding them on one thread is faster.
 const PARALLEL_FROM: usize = 32;
 
@@ -47,8 +48,8 @@ impl StateHash {
         }
     }
 
-    /// Replace entries: each `(key, previous, value)` removes the entry
-    /// `previous` (if there was one) and adds `value`. Many changes are
+    /// Change entries: each `(key, previous, value)` removes the entry
+    /// `previous` (if there was one) and adds `value` (if any). Many changes are
     /// expanded on all cores; the sum is the same however they were split.
     pub fn update(&mut self, changes: &[Change]) {
         let parts = crate::parallel::chunks(changes, PARALLEL_FROM, |part| {
@@ -59,8 +60,10 @@ impl StateHash {
                         *lane = lane.wrapping_sub(x);
                     }
                 }
-                for (lane, x) in delta.iter_mut().zip(expand(key, value)) {
-                    *lane = lane.wrapping_add(x);
+                if let Some(value) = value {
+                    for (lane, x) in delta.iter_mut().zip(expand(key, value)) {
+                        *lane = lane.wrapping_add(x);
+                    }
                 }
             }
             delta
@@ -138,7 +141,7 @@ mod tests {
             .enumerate()
             .map(|(i, key)| {
                 let previous: Option<&[u8]> = (i % 3 != 0).then_some(b"old");
-                (key.as_slice(), previous, b"new".as_slice())
+                (key.as_slice(), previous, Some(b"new".as_slice()))
             })
             .collect();
         let mut one_by_one = base.clone();
@@ -146,7 +149,7 @@ mod tests {
             if let Some(previous) = previous {
                 one_by_one.remove(key, previous);
             }
-            one_by_one.add(key, value);
+            one_by_one.add(key, value.unwrap());
         }
         for count in [0, 1, 31, 32, 500] {
             let mut expected = base.clone();
@@ -154,7 +157,7 @@ mod tests {
                 if let Some(previous) = previous {
                     expected.remove(key, previous);
                 }
-                expected.add(key, value);
+                expected.add(key, value.unwrap());
             }
             let mut all = base.clone();
             all.update(&changes[..count]);
@@ -163,6 +166,16 @@ mod tests {
         let mut all = base;
         all.update(&changes);
         assert!(all == one_by_one);
+    }
+
+    #[test]
+    fn test_a_deleted_entry_leaves_the_hash_it_never_was() {
+        let mut base = StateHash::default();
+        base.add(b"keep", b"1");
+        let mut with = base.clone();
+        with.update(&[(b"gone", None, Some(b"2"))]);
+        with.update(&[(b"gone", Some(b"2"), None)]);
+        assert!(with == base);
     }
 
     #[test]

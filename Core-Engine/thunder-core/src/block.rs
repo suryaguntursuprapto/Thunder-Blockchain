@@ -31,9 +31,14 @@ pub struct BlockHeader {
     pub validator: Address,
     /// Validator's public key.
     pub validator_pubkey: PublicKey,
-    /// Base Fee burned per transaction recursively (EIP-1559 Gwei rules)
+    /// Nano-THDR per gas that every transaction of the block pays and that
+    /// is burned (`fees::next_base_fee` of the previous block).
     pub base_fee: u64,
-    /// Absolute Total Payout received by the Validator (Base Subsidy + Priority Tips)
+    /// Gas the block's transactions used, and their encoded size: how full
+    /// the block was, which sets the next base fee.
+    pub gas_used: u64,
+    pub tx_bytes: u64,
+    /// What the block paid its validator: half of the subsidy and the tips.
     pub reward: u64,
     /// Validator epoch and consensus round that finalised this block.
     pub epoch: u64,
@@ -54,6 +59,8 @@ impl BlockHeader {
         buf.extend_from_slice(&self.validator);
         buf.extend_from_slice(&self.validator_pubkey);
         buf.extend_from_slice(&self.base_fee.to_le_bytes());
+        buf.extend_from_slice(&self.gas_used.to_le_bytes());
+        buf.extend_from_slice(&self.tx_bytes.to_le_bytes());
         buf.extend_from_slice(&self.reward.to_le_bytes());
         buf.extend_from_slice(&self.epoch.to_le_bytes());
         buf.extend_from_slice(&self.round.to_le_bytes());
@@ -106,7 +113,9 @@ impl Block {
                 tx_root: tx_root(&transactions),
                 validator: [0u8; 32],
                 validator_pubkey: Vec::new(),
-                base_fee: 1,                // Genesis minimum 1 Gwei Base Fee
+                base_fee: crate::fees::MIN_BASE_FEE,
+                gas_used: 0,
+                tx_bytes: 0,
                 reward: 50 * 1_000_000_000, // Genesis standard 50 THDR subsidy tracking 9-Decimals natively
                 epoch: 0,
                 round: 0,

@@ -54,11 +54,7 @@ impl OwnEvent {
 /// Maximum number of pending transactions held in the mempool.
 pub const MAX_MEMPOOL_TXS: usize = 10_000;
 
-pub use thunder_core::limits::{MAX_BLOCK_BYTES, MAX_TX_DATA_BYTES};
-
-/// Total gas limit of the transactions in one block. Bounds how long any node
-/// needs to execute a block.
-pub const BLOCK_GAS_LIMIT: u64 = 100_000_000;
+pub use thunder_core::limits::{BLOCK_GAS_LIMIT, MAX_BLOCK_BYTES, MAX_TX_DATA_BYTES};
 
 /// Largest number of validators in an epoch's committee. Messages and
 /// signature checks grow with it.
@@ -382,14 +378,22 @@ impl Node {
         &self.upgrades
     }
 
-    /// The values block `height` executes with.
+    /// The values block `height` executes with. The base fee depends on the
+    /// block before (`build_block` sets it).
     fn block_context(&self, height: u64, timestamp: u64) -> BlockContext {
         BlockContext {
             chain_id: self.chain_id,
             height,
             timestamp,
             features: self.upgrades.features_at(height),
+            base_fee: thunder_core::fees::MIN_BASE_FEE,
         }
+    }
+
+    /// The base fee the next block will have: the lowest gas price a
+    /// transaction may offer to be put into an event now.
+    pub fn next_base_fee(&self) -> u64 {
+        thunder_core::fees::next_base_fee(&self.latest_block().header)
     }
 
     /// Hash of the genesis block: identifies the network.
@@ -562,9 +566,14 @@ impl Node {
             ));
         }
 
-        if tx.gas_price < MIN_GAS_PRICE {
-            return Err(format!("gas price must be at least {}", MIN_GAS_PRICE));
+        let base_fee = self.next_base_fee();
+        if tx.gas_price < MIN_GAS_PRICE.max(base_fee) {
+            return Err(format!(
+                "gas price {} is below the base fee {base_fee}",
+                tx.gas_price
+            ));
         }
+        tx.check_data()?;
 
         if !checked && !tx.verify_signature_with(self.recorded_key(&tx).as_ref()) {
             return Err("invalid transaction signature".to_string());
@@ -578,9 +587,18 @@ impl Node {
             ));
         }
 
-        if self.mempool.len() >= MAX_MEMPOOL_TXS {
-            return Err("mempool is full, try again later".to_string());
-        }
+        // A full mempool makes room only for a better offer.
+        let evict = if self.mempool.len() >= MAX_MEMPOOL_TXS {
+            match self.mempool.cheapest_last() {
+                Some((hash, price)) if tx.gas_price > price => Some(hash),
+                Some((_, price)) => {
+                    return Err(format!("mempool is full: offer a gas price above {price}"))
+                }
+                None => return Err("mempool is full, try again later".to_string()),
+            }
+        } else {
+            None
+        };
 
         let tx_hash = tx.hash();
         if self.mempool.contains(&tx_hash) {
@@ -620,6 +638,10 @@ impl Node {
             ));
         }
 
+        if let Some(hash) = evict {
+            self.mempool.remove(&hash);
+            self.left_to_owner.remove(&hash);
+        }
         if relay {
             self.new_transactions.push((tx_hash, tx.clone()));
         }
@@ -728,9 +750,14 @@ impl Node {
 
         let (mut bytes, mut gas) = (0usize, 0u64);
         let now = Instant::now();
+        // Best offers first. One below the next base fee waits: the block
+        // would leave it out.
+        let base_fee = self.next_base_fee();
         let payload: Vec<Transaction> = self
             .mempool
-            .entries()
+            .by_price()
+            .into_iter()
+            .filter(|(_, tx)| tx.gas_price >= base_fee)
             .filter(|(hash, _)| !self.consensus.is_undecided(hash))
             .filter(|(hash, _)| self.left_to_owner.get(*hash).is_none_or(|t| now >= *t))
             .map(|(_, tx)| tx)
@@ -1056,7 +1083,10 @@ impl Node {
     ) -> Option<Block> {
         let previous = &self.latest_block().header;
         let (height, prev_hash) = (previous.height + 1, previous.hash());
-        let ctx = self.block_context(height, timestamp.max(previous.timestamp));
+        let ctx = BlockContext {
+            base_fee: thunder_core::fees::next_base_fee(previous),
+            ..self.block_context(height, timestamp.max(previous.timestamp))
+        };
 
         // Punishments come first: they do not depend on the transactions.
         let mut punished = Vec::new();
@@ -1111,7 +1141,7 @@ impl Node {
             .collect();
         let valid = verify_signatures(candidates, &known, &stored);
         let mut transactions = Vec::new();
-        let mut fees: u64 = 0;
+        let (mut tips, mut gas_used, mut tx_bytes) = (0u64, 0u64, 0u64);
         let mut gas_left = BLOCK_GAS_LIMIT;
         let mut bytes_left = MAX_BLOCK_BYTES;
         for (i, tx) in candidates.iter().enumerate() {
@@ -1145,7 +1175,12 @@ impl Node {
                 Ok(receipt) => {
                     gas_left -= tx.gas_limit;
                     bytes_left -= size;
-                    fees = fees.saturating_add(receipt.fee);
+                    gas_used += receipt.gas_used;
+                    tx_bytes += size as u64;
+                    // Above the base fee is a tip; the base fee is burned.
+                    tips = tips.saturating_add(
+                        receipt.gas_used.saturating_mul(tx.gas_price - ctx.base_fee),
+                    );
                     if receipt.success {
                         if let Some((genesis, pool)) = unstaking {
                             self.unbonding.push(Unbonding {
@@ -1219,9 +1254,10 @@ impl Node {
             }
         }
 
-        // Half of the fees plus the block subsidy goes to a validator picked
-        // by stake from the previous block hash; the other half is burned.
-        let reward = fees.saturating_add(self.params.block_subsidy) / 2;
+        // The base fee is burned. Half of the tips plus the block subsidy
+        // goes to a validator picked by stake from the previous block hash;
+        // the other half is burned too.
+        let reward = tips.saturating_add(self.params.block_subsidy) / 2;
         let committee = self.consensus.committee();
         let seed = [prev_hash.as_slice(), &round.to_le_bytes()].concat();
         let proposer = committee
@@ -1248,7 +1284,9 @@ impl Node {
                 tx_root: tx_root(&transactions),
                 validator: proposer.address,
                 validator_pubkey: proposer.public_key,
-                base_fee: 1,
+                base_fee: ctx.base_fee,
+                gas_used,
+                tx_bytes,
                 reward,
                 epoch: self.consensus.epoch,
                 round,
@@ -1582,17 +1620,14 @@ fn credit_reward(state: &mut WorldState, validator: &Address, reward: u64) {
     let Some(pool_address) = state.system_contracts.get("StakingPool").copied() else {
         return;
     };
-    let mut pool = state.get_account(&pool_address);
     use thunder_core::state::{slot_key, stake_key, stored, stored_amount};
     for key in [
         slot_key(2),             // total_rewards_distributed
         stake_key(3, validator), // validator_rewards
     ] {
-        let current = stored_amount(pool.storage.get(&key)).unwrap_or(u64::MAX);
-        pool.storage
-            .insert(key, stored(current.saturating_add(reward)));
+        let current = stored_amount(state.slot(&pool_address, &key).as_ref()).unwrap_or(u64::MAX);
+        state.set_slot(&pool_address, &key, stored(current.saturating_add(reward)));
     }
-    state.set_account(&pool_address, pool);
 }
 
 // ── Errors ─────────────────────────────────────────────────────────────────
@@ -2283,6 +2318,93 @@ mod tests {
         assert_eq!(stake_of(&node, &user), Some(1_000_000));
     }
 
+    fn priced_transfer(kp: &KeyPair, nonce: u64, price: u64) -> Transaction {
+        let mut tx = Transaction::new_transfer(
+            DEFAULT_CHAIN_ID,
+            nonce,
+            kp.address(),
+            [9; 32],
+            5,
+            21_000,
+            price,
+        );
+        tx.sign(kp);
+        tx
+    }
+
+    #[test]
+    fn test_the_base_fee_is_burned_and_tips_pay_the_validator() {
+        let mut node = temp_node();
+        let user = fund(&mut node, 10_000_000);
+        let base = node.next_base_fee();
+        node.add_transaction(priced_transfer(&user, 0, base + 4))
+            .unwrap();
+        let blocks = produce_blocks(&mut node);
+        let header = &blocks[0].header;
+        assert_eq!(header.base_fee, base);
+        assert_eq!(header.gas_used, 21_000);
+        assert!(header.tx_bytes > 0);
+        // Half of the tip and of the subsidy; the base fee is all burned.
+        assert_eq!(header.reward, (21_000 * 4 + node.params.block_subsidy) / 2);
+        assert_eq!(
+            node.next_base_fee(),
+            thunder_core::fees::next_base_fee(header)
+        );
+    }
+
+    #[test]
+    fn test_an_offer_below_the_base_fee_waits() {
+        let mut node = temp_node();
+        let user = fund(&mut node, 10_000_000);
+        node.latest.header.base_fee = 80; // as after busy blocks
+        let base = node.next_base_fee();
+        assert_eq!(base, 70, "an empty block lowers it by 1/8");
+        let error = node
+            .add_transaction(priced_transfer(&user, 0, base - 1))
+            .unwrap_err();
+        assert!(error.contains("below the base fee"), "{error}");
+        node.add_transaction(priced_transfer(&user, 0, base))
+            .unwrap();
+        // One admitted at a lower base fee is kept, but not put in an event.
+        node.latest.header.base_fee = 1_000;
+        assert!(node.draft_event().payload.is_empty());
+        assert_eq!(node.mempool.len(), 1);
+    }
+
+    #[test]
+    fn test_a_full_mempool_takes_only_better_offers() {
+        let mut node = temp_node();
+        let user = fund(&mut node, 10_000_000);
+        for i in 0..MAX_MEMPOOL_TXS as u64 {
+            let mut from = [0u8; 32];
+            from[..8].copy_from_slice(&i.to_be_bytes());
+            let tx = Transaction::new_transfer(DEFAULT_CHAIN_ID, 0, from, [9; 32], 1, 21_000, 3);
+            node.mempool.push(tx.hash(), tx);
+        }
+        let error = node
+            .add_transaction(priced_transfer(&user, 0, 3))
+            .unwrap_err();
+        assert!(error.contains("above 3"), "{error}");
+        let better = priced_transfer(&user, 0, 4);
+        node.add_transaction(better.clone()).unwrap();
+        assert_eq!(node.mempool.len(), MAX_MEMPOOL_TXS);
+        assert!(node.mempool.contains(&better.hash()));
+    }
+
+    #[test]
+    fn test_transfers_carry_no_data() {
+        let mut node = temp_node();
+        let user = fund(&mut node, 10_000_000);
+        let mut tx =
+            Transaction::new_transfer(DEFAULT_CHAIN_ID, 0, user.address(), [9; 32], 5, 21_000, 1);
+        tx.data = vec![0; 100_000];
+        tx.sign(&user);
+        assert!(node
+            .add_transaction(tx)
+            .unwrap_err()
+            .contains("at most 0 bytes"));
+    }
+
     #[test]
     fn test_outcomes_of_transactions_are_kept() {
         let dir = temp_dir();
@@ -2820,7 +2942,8 @@ mod tests {
                     [9; 32],
                     0,
                     vec![b'x'; 250_000],
-                    100_000,
+                    // The intrinsic gas of 250,000 bytes of call data.
+                    4_100_000,
                     1,
                 );
                 tx.sign(sender);
@@ -2866,7 +2989,7 @@ mod tests {
                 [9; 32],
                 0,
                 vec![b'x'; 50_000],
-                100_000,
+                900_000,
                 1,
             );
             tx.sign(&sender);

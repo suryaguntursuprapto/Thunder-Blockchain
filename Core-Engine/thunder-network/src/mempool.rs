@@ -65,8 +65,53 @@ impl Mempool {
     }
 
     /// Keep the transactions `keep` accepts, in order.
+    /// The cheapest transaction that can leave without stranding another:
+    /// the last pending one of its sender. Among equal prices, the newest.
+    pub fn cheapest_last(&self) -> Option<(Hash, u64)> {
+        let mut last: HashMap<Address, usize> = HashMap::new();
+        for (i, (_, tx)) in self.entries.iter().enumerate() {
+            last.insert(tx.from, i);
+        }
+        last.into_values()
+            .min_by_key(|&i| (self.entries[i].1.gas_price, std::cmp::Reverse(i)))
+            .map(|i| (self.entries[i].0, self.entries[i].1.gas_price))
+    }
+
+    pub fn remove(&mut self, hash: &Hash) {
+        if self.contains(hash) {
+            self.retain_entries(|h, _| h != hash);
+        }
+    }
+
+    /// Pending transactions, highest gas price first. A sender's
+    /// transactions keep their nonce order: each ranks at the lowest price
+    /// of its sender's transactions up to it, so a cheap one cannot be
+    /// overtaken by a later one that needs it.
+    pub fn by_price(&self) -> Vec<(&Hash, &Transaction)> {
+        let mut floor: HashMap<Address, u64> = HashMap::new();
+        let mut ranked: Vec<(u64, usize)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, (_, tx))| {
+                let price = floor.entry(tx.from).or_insert(u64::MAX);
+                *price = (*price).min(tx.gas_price);
+                (*price, i)
+            })
+            .collect();
+        ranked.sort_by_key(|&(price, i)| (std::cmp::Reverse(price), i));
+        ranked
+            .into_iter()
+            .map(|(_, i)| (&self.entries[i].0, &self.entries[i].1))
+            .collect()
+    }
+
     pub fn retain(&mut self, mut keep: impl FnMut(&Transaction) -> bool) {
-        self.entries.retain(|(_, tx)| keep(tx));
+        self.retain_entries(|_, tx| keep(tx));
+    }
+
+    fn retain_entries(&mut self, mut keep: impl FnMut(&Hash, &Transaction) -> bool) {
+        self.entries.retain(|(hash, tx)| keep(hash, tx));
         self.positions.clear();
         self.per_sender.clear();
         for (i, (hash, tx)) in self.entries.iter().enumerate() {
@@ -83,6 +128,44 @@ mod tests {
     fn tx(from: u8, nonce: u64) -> (Hash, Transaction) {
         let tx = Transaction::new_transfer(1, nonce, [from; 32], [9; 32], 1, 21_000, 1);
         (tx.hash(), tx)
+    }
+
+    fn priced(from: u8, nonce: u64, price: u64) -> (Hash, Transaction) {
+        let tx = Transaction::new_transfer(1, nonce, [from; 32], [9; 32], 1, 21_000, price);
+        (tx.hash(), tx)
+    }
+
+    #[test]
+    fn test_higher_prices_go_first_in_nonce_order() {
+        let mut pool = Mempool::new();
+        for (from, nonce, price) in [(1, 0, 5), (2, 0, 9), (1, 1, 50), (3, 0, 7), (2, 1, 3)] {
+            let (hash, tx) = priced(from, nonce, price);
+            pool.push(hash, tx);
+        }
+        let order: Vec<_> = pool
+            .by_price()
+            .into_iter()
+            .map(|(_, t)| (t.from[0], t.nonce))
+            .collect();
+        // 1/1 offers 50 but needs 1/0 (5) first, so both rank at 5.
+        assert_eq!(order, vec![(2, 0), (3, 0), (1, 0), (1, 1), (2, 1)]);
+    }
+
+    #[test]
+    fn test_the_cheapest_last_transaction_is_the_one_to_drop() {
+        let mut pool = Mempool::new();
+        for (from, nonce, price) in [(1, 0, 2), (1, 1, 8), (2, 0, 4), (3, 0, 4)] {
+            let (hash, tx) = priced(from, nonce, price);
+            pool.push(hash, tx);
+        }
+        // 1/0 is cheapest but 1/1 needs it; of 2/0 and 3/0 the newest goes.
+        let (hash, price) = pool.cheapest_last().unwrap();
+        assert_eq!((hash, price), (priced(3, 0, 4).0, 4));
+        pool.remove(&hash);
+        assert_eq!(pool.len(), 3);
+        assert!(!pool.contains(&hash));
+        assert_eq!(pool.pending_from(&[3; 32]), 0);
+        assert!(Mempool::new().cheapest_last().is_none());
     }
 
     #[test]

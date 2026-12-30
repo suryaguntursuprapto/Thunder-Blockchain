@@ -53,10 +53,11 @@ pub const SYSTEM_CONTRACTS: [&str; 2] = ["GenesisPool", "StakingPool"];
 const GENESIS_POOL_SOURCE: &str = include_str!("../../contracts/genesis/genesiscontract.ths");
 const STAKING_POOL_SOURCE: &str = include_str!("../../contracts/staking-pool/StakingPool.ths");
 
-/// The ThunderVM this version runs: 2 is the 256-bit VM. The system
-/// contracts in a genesis file are bytecode for one VM, and its storage
-/// layout, so a file made for another is refused.
-pub const VM_VERSION: u32 = 2;
+/// The ThunderVM this version runs: 3 is the 256-bit VM with storage kept
+/// slot by slot and function arguments. The system contracts in a genesis
+/// file are bytecode for one VM, and its storage layout, so a file made for
+/// another is refused.
+pub const VM_VERSION: u32 = 3;
 
 /// Files made before the field existed were for the 64-bit VM.
 fn first_vm() -> u32 {
@@ -215,10 +216,14 @@ impl Genesis {
     pub fn validate(&self) -> Result<(), String> {
         if self.vm != VM_VERSION {
             return Err(format!(
-                "this genesis file is for ThunderVM v{} ({}); this node runs v{} (256-bit). \
-                 Create a new genesis file with `node genesis`",
+                "this genesis file is for ThunderVM v{} ({}); this node runs v{} (256-bit, \
+                 storage by slot). Create a new genesis file with `node genesis`",
                 self.vm,
-                if self.vm == 1 { "64-bit" } else { "unknown" },
+                match self.vm {
+                    1 => "64-bit",
+                    2 => "256-bit, storage in one record",
+                    _ => "unknown",
+                },
                 VM_VERSION
             ));
         }
@@ -303,6 +308,7 @@ impl Genesis {
             height: 0,
             timestamp: self.timestamp,
             features: self.upgrades.features_at(0),
+            base_fee: thunder_core::fees::MIN_BASE_FEE,
         };
         let mut transactions = Vec::new();
 

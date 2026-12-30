@@ -28,6 +28,10 @@ pub struct Compiler {
     struct_defs: HashMap<String, StructDef>,
     variable_types: HashMap<String, String>,
     next_heap_ptr: u64,
+    /// Every function: its number of parameters and whether it returns a value.
+    signatures: HashMap<String, (usize, bool)>,
+    /// `Call` instructions to point at their function once all are placed.
+    calls: Vec<(usize, String)>,
 }
 
 impl Compiler {
@@ -42,6 +46,8 @@ impl Compiler {
             struct_defs: HashMap::new(),
             variable_types: HashMap::new(),
             next_heap_ptr: WORD, // the first word stays free: 0 is never a struct
+            signatures: HashMap::new(),
+            calls: Vec::new(),
         }
     }
 
@@ -61,9 +67,27 @@ impl Compiler {
             self.next_state_slot += 1;
         }
 
-        // 2. Compile each function.
+        // 3. Know every function before compiling calls to it.
+        for func in &contract.functions {
+            let signature = (func.params.len(), func.return_type.is_some());
+            if self
+                .signatures
+                .insert(func.name.clone(), signature)
+                .is_some()
+            {
+                return Err(CompileError::General(format!(
+                    "function {} is defined twice",
+                    func.name
+                )));
+            }
+        }
+
+        // 4. Compile each function, then point every call at its function.
         for func in &contract.functions {
             self.compile_function(func)?;
+        }
+        for (at, name) in std::mem::take(&mut self.calls) {
+            self.instructions[at].operand = Word::from(self.function_table[&name] as u64);
         }
 
         // 3. If no explicit Halt, add one.
@@ -81,6 +105,11 @@ impl Compiler {
             instructions: self.instructions.clone(),
             function_table: self.function_table.clone(),
             state_slots: self.state_slots.clone(),
+            function_params: self
+                .signatures
+                .iter()
+                .map(|(name, (params, _))| (name.clone(), *params))
+                .collect(),
         })
     }
 
@@ -105,11 +134,15 @@ impl Compiler {
             self.compile_statement(stmt)?;
         }
 
-        // If the function doesn't end with a return, add one.
+        // Falling off the end returns: 0 from a function with a result, so a
+        // caller always finds the one value it expects.
         if !matches!(
             self.instructions.last().map(|i| i.opcode),
             Some(OpCode::Return) | Some(OpCode::Halt) | Some(OpCode::Revert)
         ) {
+            if func.return_type.is_some() {
+                self.emit(Instruction::with_operand(OpCode::Push, 0));
+            }
             self.emit(Instruction::new(OpCode::Return));
         }
 
@@ -159,11 +192,8 @@ impl Compiler {
                 body,
                 else_body,
             } => {
+                // Jump to the else branch when the condition is false.
                 self.compile_expression(condition)?;
-
-                // JumpIf to else branch (placeholder).
-                let _jump_else_idx = self.instructions.len();
-                self.emit(Instruction::with_operand(OpCode::Push, 0)); // NOT condition
                 self.emit(Instruction::new(OpCode::Not));
 
                 let jump_to_else = self.instructions.len();
@@ -258,6 +288,12 @@ impl Compiler {
                 self.emit(Instruction::new(OpCode::Log));
             }
             Statement::Expression(expr) => {
+                // A call to a function without a result leaves nothing.
+                if let Expression::FunctionCall { name, args } = expr {
+                    if self.signatures.get(name).is_some_and(|(_, value)| !value) {
+                        return self.compile_call(name, args);
+                    }
+                }
                 self.compile_expression(expr)?;
                 // Discard the result.
                 self.emit(Instruction::new(OpCode::Pop));
@@ -339,6 +375,15 @@ impl Compiler {
                 }
             }
             Expression::FunctionCall { name, args } => {
+                // A function of the contract hides a built-in of that name.
+                if let Some(&(_, value)) = self.signatures.get(name) {
+                    if !value {
+                        return Err(CompileError::General(format!(
+                            "{name} returns nothing, so it has no value to use"
+                        )));
+                    }
+                    return self.compile_call(name, args);
+                }
                 // Built-in functions.
                 match name.as_str() {
                     "caller" => {
@@ -390,17 +435,7 @@ impl Compiler {
                         }
                         self.emit(Instruction::new(OpCode::Hash));
                     }
-                    _ => {
-                        // User-defined function call.
-                        // Push arguments in reverse order.
-                        for arg in args.iter().rev() {
-                            self.compile_expression(arg)?;
-                        }
-                        // Call will be resolved at link time; for now use a
-                        // placeholder that the entry table can resolve.
-                        self.emit(Instruction::with_operand(OpCode::Call, 0));
-                        // Mark this instruction for later resolution.
-                    }
+                    _ => self.compile_call(name, args)?,
                 }
             }
             Expression::StructInit { name: _, fields } => {
@@ -453,6 +488,27 @@ impl Compiler {
     }
 
     // ── Helpers ────────────────────────────────────────────────────────
+
+    /// Call a function of this contract. The first argument ends on top of
+    /// the stack, where the callee's first parameter is taken from.
+    fn compile_call(&mut self, name: &str, args: &[Expression]) -> Result<(), CompileError> {
+        let (params, _) = *self
+            .signatures
+            .get(name)
+            .ok_or_else(|| CompileError::General(format!("undefined function: {name}")))?;
+        if args.len() != params {
+            return Err(CompileError::General(format!(
+                "{name} takes {params} arguments, not {}",
+                args.len()
+            )));
+        }
+        for arg in args.iter().rev() {
+            self.compile_expression(arg)?;
+        }
+        self.calls.push((self.instructions.len(), name.to_string()));
+        self.emit(Instruction::with_operand(OpCode::Call, 0));
+        Ok(())
+    }
 
     fn emit(&mut self, instr: Instruction) {
         self.instructions.push(instr);
@@ -559,6 +615,119 @@ mod tests {
             }
         }
         tokens.concat()
+    }
+
+    /// Run `function` of `source` with nothing on the stack.
+    fn run_function(source: &str, function: &str) -> Result<Option<Word>, String> {
+        let compiled = compile_source(source)?;
+        let ctx = thunder_vm::ExecutionContext {
+            caller: [1; 32],
+            contract_address: [2; 32],
+            value: 0,
+            timestamp: 1,
+            block_height: 1,
+        };
+        let mut vm =
+            thunder_vm::ThunderVm::new(compiled.instructions, ctx, 1_000_000, 1, BTreeMap::new());
+        vm.set_pc(compiled.function_table[function]);
+        let result = vm.execute().map_err(|e| e.to_string())?;
+        if result.reverted {
+            return Err("reverted".into());
+        }
+        Ok(result.return_value)
+    }
+
+    #[test]
+    fn test_programs_compute_what_they_say() {
+        let cases = [
+            ("fn t() -> u256 { if (1 == 1) { return 1; } return 2; }", 1),
+            ("fn t() -> u256 { if (1 == 2) { return 1; } return 2; }", 2),
+            (
+                "fn t() -> u256 { let x = 0; if (3 > 2) { x = 1; } else { x = 2; } return x; }",
+                1,
+            ),
+            (
+                "fn t() -> u256 { let x = 0; if (3 < 2) { x = 1; } else { x = 2; } return x; }",
+                2,
+            ),
+            // Calls go to the function named, not the first one.
+            (
+                "fn a() -> u256 { return 99; } fn t() -> u256 { return h(); } \
+                 fn h() -> u256 { return 7; }",
+                7,
+            ),
+            // Arguments arrive in order.
+            (
+                "fn t() -> u256 { return sub2(9, 4); } \
+                 fn sub2(a: u256, b: u256) -> u256 { return a - b; }",
+                5,
+            ),
+            // A call to a function without a result, as a statement.
+            (
+                "state x: u256; fn t() -> u256 { setx(5); return self.x; } \
+                 fn setx(v: u256) { self.x = v; }",
+                5,
+            ),
+            // Recursion, and a branch inside it.
+            (
+                "fn t() -> u256 { return fact(5); } \
+                 fn fact(n: u256) -> u256 { if (n == 0) { return 1; } return n * fact(n - 1); }",
+                120,
+            ),
+            // A function of the contract hides the built-in of that name.
+            (
+                "fn t() -> u256 { return hash(3); } fn hash(x: u256) -> u256 { return x + 1; }",
+                4,
+            ),
+            // Falling off the end of a function with a result gives 0.
+            (
+                "fn t() -> u256 { return 1 + f(); } fn f() -> u256 { let x = 1; }",
+                1,
+            ),
+            (
+                "fn t() -> u256 { let i = 0; let s = 0; \
+                 while (i < 4) { i = i + 1; s = s + i; } return s; }",
+                10,
+            ),
+        ];
+        for (body, expected) in cases {
+            let source = format!("contract C {{ {body} }}");
+            assert_eq!(
+                run_function(&source, "t"),
+                Ok(Some(Word::from(expected))),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_bad_calls_do_not_compile() {
+        let cases = [
+            ("fn t() -> u256 { return nope(); }", "undefined function"),
+            (
+                "fn t() -> u256 { return f(1); } fn f(a: u256, b: u256) -> u256 { return a; }",
+                "takes 2 arguments",
+            ),
+            (
+                "fn t() -> u256 { return f(); } fn f() { let x = 1; }",
+                "returns nothing",
+            ),
+            ("fn f() { } fn f() { }", "defined twice"),
+        ];
+        for (body, expected) in cases {
+            let error = compile_source(&format!("contract C {{ {body} }}")).unwrap_err();
+            assert!(error.contains(expected), "{body}: {error}");
+        }
+    }
+
+    #[test]
+    fn test_function_parameters_are_recorded() {
+        let compiled = compile_source(
+            "contract C { fn a() { } fn b(x: u256, y: u256) -> u256 { return x; } }",
+        )
+        .unwrap();
+        assert_eq!(compiled.function_params["a"], 0);
+        assert_eq!(compiled.function_params["b"], 2);
     }
 
     /// Changed sources never crash the compiler (the RPC compiles what
