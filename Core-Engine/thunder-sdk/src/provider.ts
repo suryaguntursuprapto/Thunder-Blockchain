@@ -72,11 +72,15 @@ export class ThunderProvider {
         return res.tx_hash;
     }
 
-    /** Run a contract function read-only (no state change, no signature). */
-    async call(addressHex: string, functionName: string): Promise<ViewCallResult> {
+    /**
+     * Run a contract function read-only (no state change, no signature).
+     * `args` are whole numbers as decimal or 0x strings, the first argument first.
+     */
+    async call(addressHex: string, functionName: string, args: string[] = []): Promise<ViewCallResult> {
         return await this.rpcCall<ViewCallResult>('thunder_call', {
             to: addressHex,
-            function: functionName
+            function: functionName,
+            args
         });
     }
 

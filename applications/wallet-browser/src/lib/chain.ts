@@ -94,6 +94,7 @@ export const explorerTxUrl = (network: Network, hash: string) =>
 
 export const TRANSFER_GAS = 21_000n
 export const CALL_GAS = 200_000n
+/** The lowest gas price, in nano-THDR: used when the node cannot be asked. */
 export const GAS_PRICE = 1n
 
 export async function rpc<T>(network: Network, method: string, params: unknown = {}): Promise<T> {
@@ -125,7 +126,22 @@ export interface TxRequest {
 }
 
 export const gasLimitFor = (kind: TxRequest['kind']) => (kind === 'transfer' ? TRANSFER_GAS : CALL_GAS)
-export const maxFee = (kind: TxRequest['kind']) => gasLimitFor(kind) * GAS_PRICE
+export const maxFee = (kind: TxRequest['kind'], gasPrice: bigint = GAS_PRICE) => gasLimitFor(kind) * gasPrice
+
+/**
+ * The gas price the node asks for now: the next block's base fee, or more
+ * when its mempool is full. Blocks take nothing below their base fee, which
+ * rises while blocks are busy.
+ */
+export async function fetchGasPrice(network: Network): Promise<bigint> {
+  try {
+    const { gas_price } = await rpc<{ gas_price: number | string }>(network, 'thunder_gasPrice', {})
+    const price = BigInt(gas_price)
+    return price > GAS_PRICE ? price : GAS_PRICE
+  } catch {
+    return GAS_PRICE
+  }
+}
 
 const KINDS = {
   transfer: TransactionKind.Transfer,
@@ -134,23 +150,27 @@ const KINDS = {
 }
 
 /** Build and sign on this device. The private key never leaves the wallet. */
-export function signTx(account: Account, chainId: bigint, nonce: bigint, req: TxRequest): Transaction {
+export function signTx(account: Account, chainId: bigint, nonce: bigint, req: TxRequest, gasPrice: bigint = GAS_PRICE): Transaction {
   const signer = new Wallet(hexToBytes(account.privateKey))
   let data = new Uint8Array(0)
   if (req.kind === 'call') data = new TextEncoder().encode(req.functionName ?? '')
   if (req.kind === 'stake') data = new Uint8Array(4) // lock duration in days, u32 LE: none
   const tx = new Transaction(
     chainId, nonce, signer.address, parseAddress(req.to), req.value, data,
-    gasLimitFor(req.kind), GAS_PRICE, KINDS[req.kind],
+    gasLimitFor(req.kind), gasPrice, KINDS[req.kind],
   )
   return signer.signTransaction(tx)
 }
 
-/** Sign locally, submit the signed bytes to the node, return the tx hash. */
-export async function sendTx(network: Network, account: Account, req: TxRequest): Promise<string> {
+/**
+ * Sign locally, submit the signed bytes to the node, return the tx hash.
+ * `gasPrice` is the one the user was shown; without it, the node is asked.
+ */
+export async function sendTx(network: Network, account: Account, req: TxRequest, gasPrice?: bigint): Promise<string> {
   if (network.chainId === null) throw new Error(`${network.name} is not live yet`)
+  const price = gasPrice ?? await fetchGasPrice(network)
   const { nonce } = await rpc<{ nonce: number | string }>(network, 'thunder_getNonce', { address: account.address })
-  const tx = signTx(account, network.chainId, BigInt(nonce), req)
+  const tx = signTx(account, network.chainId, BigInt(nonce), req, price)
   const res = await rpc<{ tx_hash: string }>(network, 'thunder_sendTransaction', { data: bytesToHex(tx.serialize()) })
   return res.tx_hash
 }

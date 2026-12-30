@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { Globe, Info } from 'lucide-react'
 import { formatAmount } from './lib/amount'
-import { TESTNET, loadTestnet, maxFee, sendTx } from './lib/chain'
+import { GAS_PRICE, TESTNET, fetchGasPrice, loadTestnet, maxFee, sendTx } from './lib/chain'
 import { connectSite, connectedAddress, getPending, savePending, settle, toTxRequest, type PendingRequest } from './lib/dapp'
 import type { Account } from './lib/keys'
 import { Avatar } from './ui'
@@ -22,7 +22,14 @@ export default function Approval({ id, accounts }: { id: string; accounts: Accou
   const [busy, setBusy] = useState(false)
   // The node chosen in Settings; the chain id stays pinned whichever it is.
   const [network, setNetwork] = useState(TESTNET)
-  useEffect(() => { void loadTestnet().then(setNetwork) }, [])
+  // The price shown is the price signed.
+  const [gasPrice, setGasPrice] = useState(GAS_PRICE)
+  useEffect(() => {
+    void loadTestnet().then(async net => {
+      setNetwork(net)
+      setGasPrice(await fetchGasPrice(net))
+    })
+  }, [])
 
   useEffect(() => {
     void (async () => {
@@ -63,7 +70,7 @@ export default function Approval({ id, accounts }: { id: string; accounts: Accou
     // From here on, closing the window can no longer promise a rejection.
     await savePending({ ...((await getPending(id)) ?? request), approved: true })
     try {
-      await answer({ result: await sendTx(await loadTestnet(), account, toTxRequest(request.tx)) })
+      await answer({ result: await sendTx(await loadTestnet(), account, toTxRequest(request.tx), gasPrice) })
     } catch (err) {
       await answer({ error: err instanceof Error ? err.message : 'Transaction failed' })
     }
@@ -90,7 +97,7 @@ export default function Approval({ id, accounts }: { id: string; accounts: Accou
               <Detail label="Action">{tx.functionName ? `Run contract function "${tx.functionName}"` : 'Send THDR'}</Detail>
               <Detail label="To" mono>{tx.to}</Detail>
               <Detail label="From" mono>{account?.address ?? 'The connected account is no longer in this wallet.'}</Detail>
-              <Detail label="Network fee, at most">{formatAmount(maxFee(tx.kind))} THDR on {network.name}</Detail>
+              <Detail label="Network fee, at most">{formatAmount(maxFee(tx.kind, gasPrice))} THDR on {network.name}</Detail>
             </div>
           </>
         ) : (

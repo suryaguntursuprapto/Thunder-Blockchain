@@ -7,7 +7,7 @@ import TxDetails from './TxDetails'
 import { Avatar, Empty, Loading, PageHeader } from './ui'
 import { shortAddress } from './lib/display'
 import { formatAmount, parseAmount } from './lib/amount'
-import { MAINNET, MAX_HISTORY, TESTNET, explorerTxUrl, fetchHistory, loadTestnet, maxFee, parseAddress, rpc, sendTx, type HistoryEntry, type TxRequest } from './lib/chain'
+import { MAINNET, MAX_HISTORY, TESTNET, explorerTxUrl, fetchGasPrice, fetchHistory, loadTestnet, maxFee, parseAddress, rpc, sendTx, type HistoryEntry, type TxRequest } from './lib/chain'
 import { disconnectAddress } from './lib/dapp'
 import type { Account } from './lib/keys'
 import { addAccount, removeAccount } from './lib/vault'
@@ -146,16 +146,18 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
   const [copied, setCopied] = useState(false)
 
   /** Show the full details, then sign on this device and submit. */
-  const confirmAndSend = (req: TxRequest, question: string, done: string, onSent: () => void) => {
+  const confirmAndSend = async (req: TxRequest, question: string, done: string, onSent: () => void) => {
+    // The price shown is the price signed.
+    const gasPrice = await fetchGasPrice(network)
     setModal({
       show: true,
       type: 'confirm',
-      message: `${question} Network fee: up to ${formatAmount(maxFee(req.kind))} THDR.`,
+      message: `${question} Network fee: up to ${formatAmount(maxFee(req.kind, gasPrice))} THDR.`,
       onConfirm: async () => {
         setModal({ show: false, type: 'confirm', message: '' })
         setIsLoading(true)
         try {
-          const hash = await sendTx(network, wallet, req)
+          const hash = await sendTx(network, wallet, req, gasPrice)
           onSent()
           setModal({ show: true, type: 'success', message: `${done} Transaction: ${hash}` })
         } catch (err) {
@@ -174,7 +176,7 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
       parseAddress(to)
       const value = parseAmount(sendAmount)
       // The whole address is shown: look-alike addresses match at the ends.
-      confirmAndSend({ kind: 'transfer', to, value }, `Send ${formatAmount(value)} THDR to ${to}?`, `Submitted ${formatAmount(value)} THDR.`, () => {
+      void confirmAndSend({ kind: 'transfer', to, value }, `Send ${formatAmount(value)} THDR to ${to}?`, `Submitted ${formatAmount(value)} THDR.`, () => {
         setSendTo('')
         setSendAmount('')
         setView('home')
@@ -189,7 +191,7 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
     try {
       if (!poolAddress) throw new Error('Staking pool is not yet available on this network.')
       const value = parseAmount(stakeAmount)
-      confirmAndSend({ kind: 'stake', to: poolAddress, value }, `Deposit ${formatAmount(value)} THDR into Thunder System Staking Pool?`, `Submitted a deposit of ${formatAmount(value)} THDR.`, () => {
+      void confirmAndSend({ kind: 'stake', to: poolAddress, value }, `Deposit ${formatAmount(value)} THDR into Thunder System Staking Pool?`, `Submitted a deposit of ${formatAmount(value)} THDR.`, () => {
         setStakeAmount('')
         setView('home')
       })

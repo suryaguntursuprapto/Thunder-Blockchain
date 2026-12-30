@@ -13,6 +13,33 @@ function hexToBytes(hex: string): Uint8Array {
     return bytes;
 }
 
+/** A contract argument: a whole number from 0 to 2^256 - 1. */
+export type CallArg = bigint | number | string;
+
+const MAX_WORD = (1n << 256n) - 1n;
+
+function toWord(arg: CallArg): bigint {
+    if (typeof arg === 'number' && !Number.isSafeInteger(arg)) throw new Error(`Argument ${arg} is not a safe whole number: pass a bigint`);
+    const word = BigInt(arg);
+    if (word < 0n || word > MAX_WORD) throw new Error(`Argument ${arg} does not fit in 256 bits`);
+    return word;
+}
+
+/**
+ * Call data for a contract function, as the node reads it: the function
+ * name in UTF-8, then, if there are arguments, a 0 byte and each argument as
+ * a 32-byte big-endian word, the first argument first. Returned as hex.
+ */
+export function encodeCall(functionName: string, args: CallArg[] = []): string {
+    const name = new TextEncoder().encode(functionName);
+    if (name.includes(0)) throw new Error("A function name cannot contain a 0 byte");
+    let hex = Array.from(name, b => b.toString(16).padStart(2, '0')).join('');
+    if (args.length > 0) {
+        hex += '00' + args.map(arg => toWord(arg).toString(16).padStart(64, '0')).join('');
+    }
+    return '0x' + hex;
+}
+
 export class Contract {
     /**
      * @param addressHex The 32-byte address (in hex) of the deployed contract
@@ -67,14 +94,15 @@ export class Contract {
     /**
      * Call a read-only method on the contract (no state changes).
      * @param functionName Name of the contract function to run
+     * @param args Its arguments, as many as the function takes
      */
-    async read(functionName: string): Promise<ViewCallResult> {
-        return await this.provider.call(this.addressHex, functionName);
+    async read(functionName: string, args: CallArg[] = []): Promise<ViewCallResult> {
+        return await this.provider.call(this.addressHex, functionName, args.map(arg => toWord(arg).toString()));
     }
 
     /**
      * Send a state-modifying transaction to the contract.
-     * @param dataHex The function name, UTF-8 encoded as hex
+     * @param dataHex The call data as hex: build it with encodeCall(name, args)
      * @param value Amount of coins to send with the call
      */
     async send(dataHex: string, value: bigint = 0n, gasLimit: bigint = 200000n, gasPrice: bigint = 10n): Promise<string> {
