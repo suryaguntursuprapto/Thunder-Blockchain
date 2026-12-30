@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use thunder_consensus::abft::{AbftConsensus, EventDraft, EventError};
@@ -736,11 +737,15 @@ impl Node {
         if !std::mem::take(&mut self.has_new_events) {
             return blocks;
         }
-        for output in self.consensus.process() {
+        let since = Instant::now();
+        let outputs = self.consensus.process();
+        crate::metrics::CONSENSUS_ORDER.record(outputs.len() as u64, since);
+        for output in outputs {
             // Already executed before a restart, or imported from a peer.
             if output.round <= self.executed_round {
                 continue;
             }
+            let since = Instant::now();
             let block = self.build_block(
                 output.round,
                 output.timestamp,
@@ -748,12 +753,15 @@ impl Node {
                 Some(&output.payload_hashes),
                 &output.evidence,
             );
+            crate::metrics::BLOCK_EXECUTE.record(output.transactions.len() as u64, since);
             if let Some(mut block) = block {
                 if self.is_validator() {
                     block.sign(&self.key_pair);
                 }
                 blocks.push(block.clone());
+                let since = Instant::now();
                 self.append_block(block);
+                crate::metrics::BLOCK_STORE.record(1, since);
             } else {
                 self.executed_round = output.round;
                 let meta = (META_KEY.to_vec(), Some(self.encode_meta()));
@@ -762,7 +770,9 @@ impl Node {
         }
         // Decided events are on disk; their transactions are in blocks now.
         self.consensus.release_decided_payloads();
+        let since = Instant::now();
         self.revalidate_mempool_after(&blocks);
+        crate::metrics::MEMPOOL_REVALIDATE.record(blocks.len() as u64, since);
         blocks
     }
 

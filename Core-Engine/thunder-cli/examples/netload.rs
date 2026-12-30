@@ -79,6 +79,92 @@ impl Rpc {
         self.call("thunder_getBlock", json!({ "height": height }))
             .ok()
     }
+
+    /// The node's stage counters (see `thunder_network::metrics`), by name.
+    fn metrics(&self) -> Option<Vec<Stage>> {
+        let reply = self.call("thunder_getMetrics", json!({})).ok()?;
+        let stages = reply["stages"].as_array()?;
+        stages
+            .iter()
+            .map(|s| {
+                Some(Stage {
+                    name: s["name"].as_str()?.to_string(),
+                    unit: s["unit"].as_str()?.to_string(),
+                    count: s["count"].as_u64()?,
+                    micros: s["micros"].as_u64()?,
+                })
+            })
+            .collect()
+    }
+}
+
+struct Stage {
+    name: String,
+    unit: String,
+    count: u64,
+    micros: u64,
+}
+
+/// Each node's stages over the measured window, from counters read at its
+/// start and end: how much each did, what one unit took, and how much of
+/// the window it was busy (summed over threads, so it can pass 100%).
+fn print_stages(before: &[Option<Vec<Stage>>], after: &[Option<Vec<Stage>>], window: Duration) {
+    let pairs: Vec<(&Vec<Stage>, &Vec<Stage>)> = before
+        .iter()
+        .zip(after)
+        .filter_map(|(b, a)| Some((b.as_ref()?, a.as_ref()?)))
+        .collect();
+    if pairs.is_empty() || pairs.len() < before.len() {
+        println!("   stages                 (a node does not report thunder_getMetrics)");
+        return;
+    }
+    let window_us = window.as_micros().max(1) as f64;
+    println!(
+        "   stages over the {:.2} s window, per node: busy = time in the stage / window",
+        window.as_secs_f64()
+    );
+    let nodes: String = (0..pairs.len()).map(|i| format!("  node{i:<2}")).collect();
+    println!(
+        "     {:<20} {:>12} {:>11}   busy{nodes}",
+        "stage", "per node", "each"
+    );
+    for (row, stage) in pairs[0].1.iter().enumerate() {
+        let diff: Vec<(u64, u64)> = pairs
+            .iter()
+            .map(|(b, a)| {
+                let (b, a) = (&b[row], &a[row]);
+                (a.count - b.count, a.micros - b.micros)
+            })
+            .collect();
+        let count = diff.iter().map(|d| d.0).sum::<u64>() as f64 / pairs.len() as f64;
+        let micros: u64 = diff.iter().map(|d| d.1).sum();
+        let total: u64 = diff.iter().map(|d| d.0).sum();
+        let amount = if stage.unit == "bytes" {
+            format!("{:.0} MB", count / 1e6)
+        } else {
+            format!("{count:.0} {}", stage.unit)
+        };
+        let each = if micros == 0 || total == 0 {
+            String::from("-")
+        } else {
+            let us = micros as f64 / total as f64;
+            if us >= 1000.0 {
+                format!("{:.1} ms", us / 1000.0)
+            } else {
+                format!("{us:.0} µs")
+            }
+        };
+        let busy: String = if stage.unit == "bytes" {
+            diff.iter()
+                .map(|d| format!("{:>6.0}MB/s", d.0 as f64 / window.as_secs_f64() / 1e6))
+                .collect()
+        } else {
+            diff.iter()
+                .map(|d| format!("{:>8.0}%", d.1 as f64 / window_us * 100.0))
+                .collect()
+        };
+        println!("     {:<20} {amount:>12} {each:>11}   {busy}", stage.name);
+    }
 }
 
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -256,6 +342,7 @@ fn run(rpcs: &[Rpc], senders: usize) {
     );
     let size = bincode::serialized_size(&txs[0][0]).unwrap();
 
+    let before: Vec<_> = rpcs.iter().map(Rpc::metrics).collect();
     let started = Instant::now();
     let watcher = std::thread::scope(|scope| {
         let watcher =
@@ -272,6 +359,8 @@ fn run(rpcs: &[Rpc], senders: usize) {
     let (Some(final_after), height, blocks) = watcher else {
         panic!("not all transfers became final within 300 s");
     };
+    let window = started.elapsed();
+    let after: Vec<_> = rpcs.iter().map(Rpc::metrics).collect();
     println!(
         "   final on node 0        {:>8.0} tx/s   ({n} in {:.2} s, {} blocks)",
         n as f64 / final_after.as_secs_f64(),
@@ -294,6 +383,7 @@ fn run(rpcs: &[Rpc], senders: usize) {
             b.at.as_secs_f64()
         );
     }
+    print_stages(&before, &after, window);
 
     // Every node holds the same chain, and every transfer ran.
     let hash_at = |rpc: &Rpc| {

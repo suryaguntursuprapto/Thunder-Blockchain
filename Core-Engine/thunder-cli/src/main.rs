@@ -904,6 +904,7 @@ fn main() {
                     bootnodes: bootnode,
                     max_peers,
                 };
+                thunder_network::metrics::start();
                 let p2p = match rt.block_on(P2p::start(shared_node.clone(), p2p_config)) {
                     Ok((p2p, address)) => {
                         println!("  P2P listening on {}", address);

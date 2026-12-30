@@ -31,6 +31,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Semaphore};
 use tokio::time::{interval, sleep, timeout};
 
+use crate::metrics;
 use crate::node::{BlockError, Node};
 use crate::pq_transport::{
     ClientHello, FrameOpener, FrameSealer, HandshakeInitiator, HandshakeResponder, SecureSession,
@@ -268,6 +269,7 @@ impl P2p {
             (draft, node.state.clone())
         };
         if let Some(draft) = draft {
+            let since = Instant::now();
             let (event, header) = draft.sign(&self.key_pair, &self.network_id);
             let added = self
                 .node
@@ -279,6 +281,7 @@ impl P2p {
                 Ok(own) => {
                     let event = own.store(&state);
                     self.node.write().expect("node lock").own_event_stored();
+                    metrics::OWN_EVENT.record(1, since);
                     let txs = thunder_core::parallel::map(&event.payload, 64, Transaction::hash);
                     outgoing.push((NetworkMessage::Event(Box::new(event)), txs));
                 }
@@ -486,6 +489,7 @@ impl P2p {
         let (mut budget, mut refilled) = (BUDGET_MAX, Instant::now());
         loop {
             let bytes = timeout(IDLE_TIMEOUT, read_frame(&mut reader, MAX_FRAME_BYTES)).await??;
+            metrics::P2P_BYTES_IN.add(bytes.len() as u64);
             let message = opener.open(&bytes)?;
 
             budget += refilled.elapsed().as_secs_f64() * BUDGET_PER_SECOND;
@@ -593,7 +597,10 @@ impl P2p {
                     if !needed.contains(&event.hash) {
                         continue;
                     }
-                    match node.add_event(event) {
+                    let since = Instant::now();
+                    let added = node.add_event(event);
+                    metrics::PEER_EVENT_ADD.record(1, since);
+                    match added {
                         Err(e) if !is_missing_parent(&e) => check_event_error(e)?,
                         _ => {}
                     }
@@ -867,14 +874,20 @@ impl P2p {
                 .filter(|(tx, key)| tx.carries_public_key() || key.is_some())
                 .unzip()
         };
+        metrics::GOSSIP_TX_SKIPPED.add((hashes.len() - fresh.len()) as u64);
+        let since = Instant::now();
         let checked = VerifiedTransaction::check_all(fresh, &keys);
+        metrics::GOSSIP_TX_CHECK.record(checked.len() as u64, since);
         let forged = checked.iter().any(Option::is_none);
         let mut node = self.write_node()?;
+        let since = Instant::now();
+        let count = checked.len() as u64;
         for tx in checked.into_iter().flatten() {
             // Other reasons to refuse one are normal, e.g. a used nonce.
             // Accepted ones are passed on by `drive`.
             let _ = node.add_gossiped_transaction(tx);
         }
+        metrics::GOSSIP_TX_ADMIT.record(count, since);
         if forged {
             return Err("transaction with an invalid signature".into());
         }
@@ -891,7 +904,10 @@ impl P2p {
         if node.consensus.dag.forkers().contains_key(&event.creator) {
             return Ok(());
         }
-        match node.add_event(event.clone()) {
+        let since = Instant::now();
+        let added = node.add_event(event.clone());
+        metrics::PEER_EVENT_ADD.record(1, since);
+        match added {
             Ok(()) => {
                 drop(node);
                 let txs = thunder_core::parallel::map(&event.payload, 64, Transaction::hash);
@@ -930,6 +946,7 @@ impl P2p {
             }
             asked.insert(*from, now);
         }
+        metrics::EVENTS_FETCHED.add(1);
         self.send(from, get_events(node));
     }
 
@@ -947,11 +964,17 @@ impl P2p {
     }
 
     fn read_node(&self) -> NetResult<std::sync::RwLockReadGuard<'_, Node>> {
-        self.node.read().map_err(|_| "node state is broken".into())
+        let since = Instant::now();
+        let node = self.node.read().map_err(|_| "node state is broken".into());
+        metrics::NODE_LOCK_WAIT.record(1, since);
+        node
     }
 
     fn write_node(&self) -> NetResult<std::sync::RwLockWriteGuard<'_, Node>> {
-        self.node.write().map_err(|_| "node state is broken".into())
+        let since = Instant::now();
+        let node = self.node.write().map_err(|_| "node state is broken".into());
+        metrics::NODE_LOCK_WAIT.record(1, since);
+        node
     }
 }
 
@@ -1111,6 +1134,7 @@ async fn write_loop(
             None => sealer.seal(&outgoing.message)?,
         };
         timeout(IDLE_TIMEOUT, write_frame(&mut writer, &bytes)).await??;
+        metrics::P2P_BYTES_OUT.add(bytes.len() as u64);
     }
     Ok(())
 }

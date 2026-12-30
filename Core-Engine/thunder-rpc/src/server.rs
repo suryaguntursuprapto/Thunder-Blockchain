@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use thunder_core::transaction::TransactionKind;
+use thunder_network::metrics;
 use tokio::sync::RwLock;
 
 // ── JSON-RPC Types ─────────────────────────────────────────────────────────
@@ -503,6 +504,27 @@ impl RpcHandler {
                 JsonRpcResponse::success(request.id, serde_json::json!({ "gas_price": suggested }))
             }
 
+            "thunder_getMetrics" => {
+                let stages: Vec<_> = metrics::ALL
+                    .iter()
+                    .map(|stage| {
+                        serde_json::json!({
+                            "name": stage.name,
+                            "unit": stage.unit,
+                            "count": stage.count(),
+                            "micros": stage.micros(),
+                        })
+                    })
+                    .collect();
+                JsonRpcResponse::success(
+                    request.id,
+                    serde_json::json!({
+                        "uptime_micros": metrics::uptime_micros(),
+                        "stages": stages,
+                    }),
+                )
+            }
+
             "thunder_sendTransaction" => {
                 let data = request
                     .params
@@ -545,12 +567,17 @@ impl RpcHandler {
                     // The signature check is the slow part: done before
                     // the node's lock, so requests check theirs at once.
                     let key = node.read().unwrap().recorded_key(&tx);
-                    let Some(tx) =
-                        thunder_core::transaction::VerifiedTransaction::check(tx, key.as_ref())
-                    else {
+                    let since = std::time::Instant::now();
+                    let checked =
+                        thunder_core::transaction::VerifiedTransaction::check(tx, key.as_ref());
+                    metrics::RPC_TX_CHECK.record(1, since);
+                    let Some(tx) = checked else {
                         return JsonRpcResponse::error(id, -32001, "invalid transaction signature");
                     };
-                    match node.write().unwrap().add_verified_transaction(tx) {
+                    let since = std::time::Instant::now();
+                    let added = node.write().unwrap().add_verified_transaction(tx);
+                    metrics::RPC_TX_ADMIT.record(1, since);
+                    match added {
                         Ok(_) => JsonRpcResponse::success(
                             id,
                             serde_json::json!({ "tx_hash": format!("0x{}", hash) }),
