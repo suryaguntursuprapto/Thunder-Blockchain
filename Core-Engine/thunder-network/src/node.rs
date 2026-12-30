@@ -30,8 +30,6 @@ use crate::mempool::Mempool;
 
 /// Maximum number of pending transactions held in the mempool.
 pub const MAX_MEMPOOL_TXS: usize = 10_000;
-/// Signatures remembered as checked; past this the memory starts over.
-const MAX_VERIFIED: usize = 4 * MAX_MEMPOOL_TXS;
 
 /// Maximum size of a transaction's data payload (contract bytecode / call data).
 pub const MAX_TX_DATA_BYTES: usize = 256 * 1024;
@@ -132,9 +130,6 @@ pub struct Node {
     pub mempool: Mempool,
     /// Accepted since the last call to `take_new_transactions`.
     new_transactions: Vec<Transaction>,
-    /// `signed_digest`s of transactions whose signature this node checked and
-    /// that are not in a block yet: their signature is not checked again.
-    verified: HashSet<Hash>,
     /// Consensus engine of the current epoch.
     pub consensus: AbftConsensus,
     /// All stakers as of the latest block. The next epoch's committee is taken
@@ -227,7 +222,6 @@ impl Node {
             recent,
             mempool: Mempool::new(),
             new_transactions: Vec::new(),
-            verified: HashSet::new(),
             consensus,
             validator_set: meta.validator_set,
             unbonding: meta.unbonding,
@@ -392,20 +386,18 @@ impl Node {
 
     /// Add a transaction to the mempool.
     pub fn add_transaction(&mut self, tx: Transaction) -> Result<(), String> {
-        let digest = tx.signed_digest();
-        let checked = self.verified.contains(&digest);
-        self.admit(tx, digest, checked)
+        self.admit(tx, false)
     }
 
     /// `add_transaction` for one whose signature was checked already, e.g.
     /// by the RPC or P2P layer before taking the node's lock.
     pub fn add_verified_transaction(&mut self, tx: VerifiedTransaction) -> Result<(), String> {
-        let tx = tx.into_inner();
-        let digest = tx.signed_digest();
-        self.admit(tx, digest, true)
+        self.admit(tx.into_inner(), true)
     }
 
-    fn admit(&mut self, tx: Transaction, digest: Hash, checked: bool) -> Result<(), String> {
+    /// Every transaction in the mempool has a checked signature: blocks
+    /// rely on that to skip checking it again.
+    fn admit(&mut self, tx: Transaction, checked: bool) -> Result<(), String> {
         // SystemReward transactions are created by the block producer only and
         // must never enter through the mempool.
         if tx.kind.is_system() {
@@ -495,18 +487,9 @@ impl Node {
             ));
         }
 
-        self.remember_verified(digest);
         self.new_transactions.push(tx.clone());
         self.mempool.push(tx_hash, tx);
         Ok(())
-    }
-
-    fn remember_verified(&mut self, digest: Hash) {
-        if self.verified.len() >= MAX_VERIFIED {
-            // Bounded memory; forgotten ones are only checked once more.
-            self.verified.clear();
-        }
-        self.verified.insert(digest);
     }
 
     /// Transactions accepted since the last call, to be sent to peers.
@@ -673,7 +656,7 @@ impl Node {
         }
         // Decided events are on disk; their transactions are in blocks now.
         self.consensus.release_decided_payloads();
-        self.revalidate_mempool();
+        self.revalidate_mempool_after(&blocks);
         blocks
     }
 
@@ -707,8 +690,8 @@ impl Node {
         match self.build_block(header.round, header.timestamp, &candidates, &block.evidence) {
             Some(mut derived) if derived.hash() == block.hash() => {
                 derived.certificate = certificate;
+                self.revalidate_mempool_after(std::slice::from_ref(&derived));
                 self.append_block(derived);
-                self.revalidate_mempool();
                 Ok(())
             }
             _ => {
@@ -873,11 +856,18 @@ impl Node {
         }
 
         self.built_outcomes.clear();
-        // Signatures first, on all cores; ones this node already checked are
-        // skipped. A transaction failing here is left out below, exactly as
-        // if the state had found the bad signature itself.
-        let digests: Vec<Hash> = candidates.iter().map(Transaction::signed_digest).collect();
-        let known: Vec<bool> = digests.iter().map(|d| self.verified.contains(d)).collect();
+        // Signatures first, on all cores. One identical to a mempool
+        // transaction (same hash, and byte for byte the same signature and
+        // key) was checked on admission. A transaction failing here is left
+        // out below, exactly as if the state had found the bad signature.
+        let known: Vec<bool> = candidates
+            .iter()
+            .map(|tx| {
+                self.mempool
+                    .get(&tx.hash())
+                    .is_some_and(|pending| pending == tx)
+            })
+            .collect();
         let valid = verify_signatures(candidates, &known);
         let mut transactions = Vec::new();
         let mut fees: u64 = 0;
@@ -944,7 +934,6 @@ impl Node {
                         },
                     ));
                     transactions.push(tx.clone());
-                    self.verified.remove(&digests[i]);
                 }
                 // E.g. two validators proposed the same transaction.
                 Err(e) => tracing::debug!(
@@ -1090,14 +1079,41 @@ impl Node {
         })
     }
 
+    /// `revalidate_mempool` after `blocks`: only their senders can have lost
+    /// coins or used nonces, unless a block changed the validator set (the
+    /// last validator may not unstake), which checks everyone.
+    fn revalidate_mempool_after(&mut self, blocks: &[Block]) {
+        let staking =
+            |tx: &Transaction| matches!(tx.kind, TransactionKind::Stake | TransactionKind::Unstake);
+        if blocks
+            .iter()
+            .any(|b| !b.evidence.is_empty() || b.transactions.iter().any(staking))
+        {
+            return self.revalidate_mempool(None);
+        }
+        let senders: HashSet<Address> = blocks
+            .iter()
+            .flat_map(|b| &b.transactions)
+            .filter(|tx| !tx.kind.is_system())
+            .map(|tx| tx.from)
+            .collect();
+        if !senders.is_empty() {
+            self.revalidate_mempool(Some(&senders));
+        }
+    }
+
     /// Drop transactions that were executed or can no longer be: for each
-    /// sender keep the affordable ones with consecutive nonces.
-    fn revalidate_mempool(&mut self) {
+    /// sender (of `only`, or all) keep the affordable ones with consecutive
+    /// nonces.
+    fn revalidate_mempool(&mut self, only: Option<&HashSet<Address>>) {
         let active = self.validator_set.active_validators();
         let last_validator = (active.len() == 1).then(|| active[0].address);
         let state = self.state.read().unwrap();
         let mut accounts: HashMap<Address, (u64, u64)> = HashMap::new();
         self.mempool.retain(|tx| {
+            if only.is_some_and(|senders| !senders.contains(&tx.from)) {
+                return true;
+            }
             let (nonce, balance) = accounts.entry(tx.from).or_insert_with(|| {
                 let account = state.get_account(&tx.from);
                 (account.nonce, account.balance)
@@ -1515,7 +1531,6 @@ mod tests {
         let sender = fund(&mut node, 1_000_000);
         let tx = transfer(&sender, 0, [9; 32], 1);
         node.add_transaction(tx.clone()).unwrap();
-        assert!(node.verified.contains(&tx.signed_digest()));
 
         // Another validator proposes a copy with a broken signature: same
         // hash, so it must not ride on the checked original.
@@ -1529,12 +1544,11 @@ mod tests {
             "nothing was executed"
         );
 
-        // The original goes in, and its signature is then forgotten.
+        // The original goes in.
         let block = node
             .build_block(2, 1_700_000_101, std::slice::from_ref(&tx), &[])
             .unwrap();
         assert!(block.transactions.iter().any(|t| t.hash() == tx.hash()));
-        assert!(!node.verified.contains(&tx.signed_digest()));
     }
 
     #[test]

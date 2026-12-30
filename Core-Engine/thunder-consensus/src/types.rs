@@ -119,7 +119,7 @@ impl Event {
         evidence: Vec<EquivocationProof>,
         timestamp: u64,
     ) -> Self {
-        let mut event = Self {
+        let event = Self {
             hash: [0u8; 32],
             creator: key_pair.address(),
             epoch,
@@ -130,9 +130,42 @@ impl Event {
             timestamp,
             signature: Vec::new(),
         };
-        event.hash = event.header().hash(network_id);
+        Self::sign_new(event, key_pair, network_id).0
+    }
+
+    /// `new_signed_with_evidence`, also returning the header it computed, so
+    /// the creator need not hash the payload again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_signed_with_header(
+        key_pair: &KeyPair,
+        network_id: &Hash,
+        epoch: u64,
+        self_parent: Hash,
+        other_parent: Hash,
+        payload: Vec<Transaction>,
+        evidence: Vec<EquivocationProof>,
+        timestamp: u64,
+    ) -> (Self, EventHeader) {
+        let event = Self {
+            hash: [0u8; 32],
+            creator: key_pair.address(),
+            epoch,
+            self_parent,
+            other_parent,
+            payload,
+            evidence,
+            timestamp,
+            signature: Vec::new(),
+        };
+        Self::sign_new(event, key_pair, network_id)
+    }
+
+    fn sign_new(mut event: Self, key_pair: &KeyPair, network_id: &Hash) -> (Self, EventHeader) {
+        let mut header = event.header();
+        event.hash = header.hash(network_id);
         event.signature = key_pair.sign(&event.hash);
-        event
+        header.signature = event.signature.clone();
+        (event, header)
     }
 
     /// The signed part of the event. Its hash is the event hash, so a header

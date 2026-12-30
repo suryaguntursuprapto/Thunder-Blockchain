@@ -268,17 +268,6 @@ impl Transaction {
         crypto::verify_signature(&self.public_key, &hash, &self.signature)
     }
 
-    /// Names this exact signed transaction. Unlike `hash`, it covers the
-    /// public key and the signature, so a copy with a forged signature has
-    /// another digest: what a cache of checked signatures must be keyed by.
-    pub fn signed_digest(&self) -> Hash {
-        let mut bytes = self.hash().to_vec();
-        bytes.extend_from_slice(&(self.public_key.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&self.public_key);
-        bytes.extend_from_slice(&self.signature);
-        crypto::hash_sha3_256(&bytes)
-    }
-
     // ── Helpers ────────────────────────────────────────────────────────
 
     /// Numeric id for the transaction kind (used in serialisation).
@@ -390,15 +379,16 @@ mod tests {
     }
 
     #[test]
-    fn test_signed_digest_tells_forged_copies_apart() {
+    fn test_forged_copies_share_the_hash_but_fail_the_check() {
         let kp = KeyPair::generate();
         let tx = signed(&kp, 0);
         let mut forged = tx.clone();
         let last = forged.signature.len() - 1;
         forged.signature[last] ^= 1;
-        // Same transaction hash, so a cache keyed by it would be fooled.
+        // Same transaction hash: whoever trusts a checked one must compare
+        // the signature bytes too.
         assert_eq!(forged.hash(), tx.hash());
-        assert_ne!(forged.signed_digest(), tx.signed_digest());
+        assert_ne!(forged, tx);
         assert!(VerifiedTransaction::check(forged).is_none());
         assert!(VerifiedTransaction::check(tx).is_some());
     }

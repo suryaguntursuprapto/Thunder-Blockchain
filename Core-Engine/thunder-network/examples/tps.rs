@@ -2,6 +2,10 @@
 //  Thunder Blockchain — Throughput benchmark
 // ---------------------------------------------------------------------------
 //  cargo run --release -p thunder-network --example tps [-- --txs N --dir PATH]
+//      [--parts 1,2,3] [--repeat N]
+//
+//  `--parts 2 --repeat 10` runs only the one-validator test, ten times over:
+//  long enough to watch with a profiler (macOS: `sample <pid> 10`).
 //
 //  Measures, on this machine:
 //    1. what each step costs per transaction: signing, signature checks (one
@@ -33,19 +37,30 @@ const FUNDS: u64 = 1_000_000_000_000;
 struct Options {
     txs: usize,
     dir: std::path::PathBuf,
+    parts: Vec<u32>,
+    repeat: usize,
 }
 
 fn options() -> Options {
     let mut options = Options {
         txs: 5_000,
         dir: std::env::temp_dir(),
+        parts: vec![1, 2, 3],
+        repeat: 1,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     for pair in args.chunks(2) {
         match (pair[0].as_str(), pair.get(1)) {
             ("--txs", Some(n)) => options.txs = n.parse().expect("--txs takes a number"),
             ("--dir", Some(d)) => options.dir = d.into(),
-            _ => panic!("usage: tps [--txs N] [--dir PATH]"),
+            ("--parts", Some(p)) => {
+                options.parts = p
+                    .split(',')
+                    .map(|n| n.trim().parse().expect("--parts takes e.g. 1,3"))
+                    .collect()
+            }
+            ("--repeat", Some(n)) => options.repeat = n.parse().expect("--repeat takes a number"),
+            _ => panic!("usage: tps [--txs N] [--dir PATH] [--parts 1,2,3] [--repeat N]"),
         }
     }
     options.txs = options
@@ -389,9 +404,18 @@ fn main() {
         work.senders.len(),
         work.signing.as_secs_f64()
     );
-    steps(&options, &work);
-    single(&options, &work);
-    four(&options, &work);
+    println!("(pid {})", std::process::id());
+    for _ in 0..options.repeat {
+        if options.parts.contains(&1) {
+            steps(&options, &work);
+        }
+        if options.parts.contains(&2) {
+            single(&options, &work);
+        }
+        if options.parts.contains(&3) {
+            four(&options, &work);
+        }
+    }
     println!("\ntotal {:.1} s", started.elapsed().as_secs_f64());
 
     // The databases of this run.

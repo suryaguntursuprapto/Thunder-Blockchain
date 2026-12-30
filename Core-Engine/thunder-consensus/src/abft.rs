@@ -24,7 +24,7 @@ use thunder_core::transaction::Transaction;
 use crate::dag::{Dag, DagError};
 use crate::pos::ValidatorSet;
 use crate::types::{Event, RoundOutput, MAX_EVENT_BYTES, MAX_EVENT_TXS, MAX_EVIDENCE_PER_EVENT};
-use thunder_core::evidence::EquivocationProof;
+use thunder_core::evidence::{EquivocationProof, EventHeader};
 
 /// Rounds in an epoch unless the genesis says otherwise. Changes to the
 /// validator set apply from the next one.
@@ -217,7 +217,7 @@ impl AbftConsensus {
             .filter(|e| e.event.creator != me && !self.dag.is_ancestor(&e.event.hash, &self_parent))
             .max_by_key(|e| (e.generation, e.event.hash))
             .map_or([0u8; 32], |e| e.event.hash);
-        let event = Event::new_signed_with_evidence(
+        let (event, header) = Event::new_signed_with_header(
             key_pair,
             &self.network_id,
             self.epoch,
@@ -227,13 +227,30 @@ impl AbftConsensus {
             evidence,
             timestamp,
         );
-        self.add_event(event.clone())?;
+        // Our own event: its hash and signature were just made from this
+        // header, so they need no checking; every other rule still applies.
+        self.check_event(&event)?;
+        self.admit_event(event.clone(), header)?;
         Ok(event)
     }
 
     /// Verify an event and add it to the graph. Events come from the network,
     /// so nothing in them is trusted.
     pub fn add_event(&mut self, event: Event) -> Result<(), EventError> {
+        let public_key = self.check_event(&event)?;
+        let header = event.header();
+        if event.hash != header.hash(&self.network_id) {
+            return Err(EventError::WrongHash);
+        }
+        if !crypto::verify_signature(&public_key, &event.hash, &event.signature) {
+            return Err(EventError::InvalidSignature);
+        }
+        self.admit_event(event, header)
+    }
+
+    /// The checks that need neither the header nor the signature; returns
+    /// the creator's public key.
+    fn check_event(&self, event: &Event) -> Result<crypto::PublicKey, EventError> {
         if event.epoch != self.epoch {
             return Err(EventError::WrongEpoch {
                 expected: self.epoch,
@@ -244,24 +261,23 @@ impl AbftConsensus {
         if self.dag.get(&event.hash).is_some() {
             return Err(DagError::DuplicateEvent.into());
         }
-        let public_key = &self
+        let public_key = self
             .committee
             .get(&event.creator)
             .ok_or(EventError::NotAValidator)?
-            .public_key;
+            .public_key
+            .clone();
         if event.payload.len() > MAX_EVENT_TXS
             || event.payload_bytes() > MAX_EVENT_BYTES
             || event.evidence.len() > MAX_EVIDENCE_PER_EVENT
         {
             return Err(EventError::TooLarge);
         }
-        let header = event.header();
-        if event.hash != header.hash(&self.network_id) {
-            return Err(EventError::WrongHash);
-        }
-        if !crypto::verify_signature(public_key, &event.hash, &event.signature) {
-            return Err(EventError::InvalidSignature);
-        }
+        Ok(public_key)
+    }
+
+    /// Add an event whose hash and signature match `header`.
+    fn admit_event(&mut self, event: Event, header: EventHeader) -> Result<(), EventError> {
         // A false accusation is the creator's own fault: refuse the event.
         for proof in &event.evidence {
             let id = proof.id();
