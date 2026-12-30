@@ -137,6 +137,11 @@ fn deliver(node: &mut Node, message: NetworkMessage, rng: &mut Rng) {
         NetworkMessage::Transaction(tx) => {
             let _ = node.add_transaction(*tx);
         }
+        NetworkMessage::Transactions(txs) => {
+            for tx in txs {
+                let _ = node.add_transaction(tx);
+            }
+        }
         NetworkMessage::Event(event) => {
             let _ = node.add_event(*event);
             node.process_consensus();

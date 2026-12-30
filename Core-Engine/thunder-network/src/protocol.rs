@@ -57,7 +57,14 @@ pub enum NetworkMessage {
         height: u64,
     },
     Block(Option<Box<Block>>),
+
+    /// New pending transactions, many in one message: at most
+    /// `MAX_TX_BATCH` of them. (Last, so earlier variants keep their tags.)
+    Transactions(Vec<Transaction>),
 }
+
+/// Most transactions in one `Transactions` message.
+pub const MAX_TX_BATCH: usize = 1_000;
 
 impl NetworkMessage {
     /// Serialise the message to bytes.

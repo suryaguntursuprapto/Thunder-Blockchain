@@ -25,7 +25,7 @@ use thunder_consensus::dag::DagError;
 use thunder_consensus::types::Event;
 use thunder_core::block::Block;
 use thunder_core::crypto::{self, Address, Hash, KeyPair};
-use thunder_core::transaction::VerifiedTransaction;
+use thunder_core::transaction::{Transaction, VerifiedTransaction};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Semaphore};
@@ -36,7 +36,7 @@ use crate::pq_transport::{
     ClientHello, FrameOpener, FrameSealer, HandshakeInitiator, HandshakeResponder, SecureSession,
     ServerHello,
 };
-use crate::protocol::NetworkMessage;
+use crate::protocol::{NetworkMessage, MAX_TX_BATCH};
 
 /// Largest encrypted frame: a full block plus its certificate.
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -71,6 +71,10 @@ const SEND_QUEUE: usize = 1024;
 /// Message budget per peer: refill per second, and how much can be saved up.
 const BUDGET_PER_SECOND: f64 = 5_000.0;
 const BUDGET_MAX: f64 = 10_000.0;
+/// Budget a gossiped transaction takes: a peer may pass on 25,000 a second.
+const TX_COST: f64 = 0.2;
+/// Bytes of transactions in one `Transactions` message.
+const MAX_TX_BATCH_BYTES: usize = 2 * 1024 * 1024;
 
 /// Addresses kept for finding peers, in all and per IP address. The per-IP
 /// limit keeps one machine from filling the book (and so from surrounding us
@@ -114,6 +118,8 @@ pub struct P2p {
     max_peers: usize,
     peers: Mutex<HashMap<Address, Peer>>,
     next_connection: AtomicU64,
+    /// Peers dropped because their send queue was full.
+    slow_drops: AtomicU64,
     handshakes: Semaphore,
     next_event_at: Mutex<Instant>,
     first_peer_at: OnceLock<Instant>,
@@ -151,6 +157,7 @@ impl P2p {
             max_peers: config.max_peers,
             peers: Mutex::new(HashMap::new()),
             next_connection: AtomicU64::new(0),
+            slow_drops: AtomicU64::new(0),
             handshakes: Semaphore::new(MAX_HANDSHAKES),
             next_event_at: Mutex::new(Instant::now()),
             first_peer_at: OnceLock::new(),
@@ -177,9 +184,7 @@ impl P2p {
         let mut outgoing = Vec::new();
         let blocks = {
             let mut node = self.node.write().expect("node lock");
-            for tx in node.take_new_transactions() {
-                outgoing.push(NetworkMessage::Transaction(Box::new(tx)));
-            }
+            outgoing.extend(tx_batches(node.take_new_transactions()));
             if node.needs_event()
                 && self.may_sign(&node)
                 && Instant::now() >= *self.next_event_at.lock().unwrap()
@@ -438,14 +443,12 @@ impl P2p {
                     self.send(&from, get_events(&node));
                 }
             }
-            NetworkMessage::Transaction(tx) => {
-                // Checked before taking the node's lock, and only once.
-                let key = self.read_node()?.recorded_key(&tx);
-                let tx = VerifiedTransaction::check(*tx, key.as_ref())
-                    .ok_or("transaction with an invalid signature")?;
-                // Other reasons to refuse it are normal, e.g. already known.
-                // Accepted ones are passed on by `drive`.
-                let _ = self.write_node()?.add_verified_transaction(tx);
+            NetworkMessage::Transaction(tx) => self.take_transactions(vec![*tx])?,
+            NetworkMessage::Transactions(txs) => {
+                if txs.len() > MAX_TX_BATCH {
+                    return Err("too many transactions in one message".into());
+                }
+                self.take_transactions(txs)?;
             }
             NetworkMessage::Event(event) => {
                 let mut node = self.write_node()?;
@@ -542,8 +545,8 @@ impl P2p {
         self.send(&id, NetworkMessage::GetPeers);
         let Ok(node) = self.read_node() else { return };
         self.send(&id, status(&node));
-        for tx in node.mempool.iter().take(SEND_QUEUE / 2) {
-            self.send(&id, NetworkMessage::Transaction(Box::new(tx.clone())));
+        for batch in tx_batches(node.mempool.iter().cloned().collect()) {
+            self.send(&id, batch);
         }
     }
 
@@ -698,15 +701,50 @@ impl P2p {
             .is_none_or(|p| p.sender.try_send(Arc::new(message)).is_ok());
         if !sent {
             peers.remove(to); // too slow: ends the connection
+            self.slow_drops.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     fn broadcast(&self, message: NetworkMessage, except: Option<&Address>) {
         let message = Arc::new(message);
-        self.peers
-            .lock()
-            .unwrap()
-            .retain(|id, peer| Some(id) == except || peer.sender.try_send(message.clone()).is_ok());
+        self.peers.lock().unwrap().retain(|id, peer| {
+            let kept = Some(id) == except || peer.sender.try_send(message.clone()).is_ok();
+            if !kept {
+                self.slow_drops.fetch_add(1, Ordering::Relaxed);
+            }
+            kept
+        });
+    }
+
+    /// Admit transactions from a peer. Signatures are checked on all cores
+    /// before taking the node's lock, and only for ones not pending already:
+    /// every peer passes each transaction on.
+    fn take_transactions(&self, txs: Vec<Transaction>) -> NetResult<()> {
+        let (fresh, keys): (Vec<Transaction>, Vec<_>) = {
+            let node = self.read_node()?;
+            txs.into_iter()
+                .filter(|tx| node.mempool.get(&tx.hash()) != Some(tx))
+                .map(|tx| {
+                    let key = node.recorded_key(&tx);
+                    (tx, key)
+                })
+                // Without its key, and the key not recorded here yet (we are
+                // behind): not checkable now, and no fault of the peer.
+                .filter(|(tx, key)| tx.carries_public_key() || key.is_some())
+                .unzip()
+        };
+        let checked = VerifiedTransaction::check_all(fresh, &keys);
+        let forged = checked.iter().any(Option::is_none);
+        let mut node = self.write_node()?;
+        for tx in checked.into_iter().flatten() {
+            // Other reasons to refuse one are normal, e.g. a used nonce.
+            // Accepted ones are passed on by `drive`.
+            let _ = node.add_verified_transaction(tx);
+        }
+        if forged {
+            return Err("transaction with an invalid signature".into());
+        }
+        Ok(())
     }
 
     fn read_node(&self) -> NetResult<std::sync::RwLockReadGuard<'_, Node>> {
@@ -731,6 +769,25 @@ fn status(node: &Node) -> NetworkMessage {
 fn latest_hashes(node: &Node) -> Vec<Hash> {
     let latest = node.consensus.dag.latest_events();
     latest.map(|e| e.event.hash).collect()
+}
+
+/// `txs` as `Transactions` messages, each within the count and byte limits.
+fn tx_batches(txs: Vec<Transaction>) -> Vec<NetworkMessage> {
+    let mut batches = Vec::new();
+    let (mut batch, mut bytes) = (Vec::new(), 0);
+    for tx in txs {
+        let size = bincode::serialized_size(&tx).unwrap_or(u64::MAX) as usize;
+        if !batch.is_empty() && (batch.len() == MAX_TX_BATCH || bytes + size > MAX_TX_BATCH_BYTES) {
+            batches.push(NetworkMessage::Transactions(std::mem::take(&mut batch)));
+            bytes = 0;
+        }
+        bytes += size;
+        batch.push(tx);
+    }
+    if !batch.is_empty() {
+        batches.push(NetworkMessage::Transactions(batch));
+    }
+    batches
 }
 
 fn digest(node: &Node) -> Hash {
@@ -789,6 +846,8 @@ fn without_unused_forks(node: &Node, events: &[Event]) -> HashSet<Hash> {
 
 fn cost(message: &NetworkMessage) -> f64 {
     match message {
+        // Each new one costs a signature check, a known one only a lookup.
+        NetworkMessage::Transactions(txs) => (txs.len() as f64 * TX_COST).max(1.0),
         NetworkMessage::GetEvents { .. } => 200.0,
         NetworkMessage::GetBlock { .. } => 20.0,
         NetworkMessage::GetPeers | NetworkMessage::Peers(_) => 50.0,
@@ -937,6 +996,64 @@ mod tests {
                 assert_eq!(a[..shared], b[..shared], "nodes disagree");
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_a_burst_of_transactions_reaches_peers_in_batches() {
+        let keys: Vec<KeyPair> = (0..2).map(|_| KeyPair::generate()).collect();
+        let senders: Vec<KeyPair> = (0..300).map(|_| KeyPair::generate()).collect();
+        let mut genesis = genesis(&keys);
+        genesis.accounts = senders
+            .iter()
+            .map(|kp| crate::genesis::GenesisAccount {
+                address: crypto::address_to_hex(&kp.address()),
+                balance: 1_000_000_000,
+            })
+            .collect();
+        let a = start(&keys[0], &genesis, &[]).await;
+        let b = start(&keys[1], &genesis, &[a.address]).await;
+        until("connected", || {
+            a.p2p.peer_count() == 1 && b.p2p.peer_count() == 1
+        })
+        .await;
+
+        // More at once than a peer's send queue holds as single messages.
+        let txs: Vec<Transaction> =
+            thunder_core::parallel::map(&(0..senders.len() * 5).collect::<Vec<_>>(), 16, |i| {
+                let kp = &senders[i / 5];
+                let mut tx = Transaction::new_transfer(
+                    DEFAULT_CHAIN_ID,
+                    (i % 5) as u64,
+                    kp.address(),
+                    [9; 32],
+                    1,
+                    21_000,
+                    1,
+                );
+                tx.sign(kp);
+                tx
+            });
+        assert!(txs.len() > SEND_QUEUE);
+        let keys_known = vec![None; txs.len()];
+        {
+            let mut node = a.node.write().unwrap();
+            for tx in VerifiedTransaction::check_all(txs.clone(), &keys_known) {
+                node.add_verified_transaction(tx.unwrap()).unwrap();
+            }
+        }
+        until("every transfer runs on both", || {
+            [&a, &b]
+                .iter()
+                .all(|n| balance(n, &[9; 32]) == txs.len() as u64)
+        })
+        .await;
+        let drops = |n: &TestNode| n.p2p.slow_drops.load(Ordering::Relaxed);
+        assert_eq!(
+            (drops(&a), drops(&b)),
+            (0, 0),
+            "the burst cost the connection"
+        );
+        assert_same_chain(&[&a, &b]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
