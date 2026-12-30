@@ -161,6 +161,9 @@ pub struct WorldState {
     journal: Option<HashMap<Address, Option<Account>>>,
     /// Public keys first recorded since the last commit.
     new_keys: HashMap<Address, PublicKey>,
+    /// Recorded keys read from storage since the last commit: a block's
+    /// transactions are checked before and while it executes.
+    read_keys: Mutex<HashMap<Address, Option<PublicKey>>>,
     /// Running hash of everything committed so far.
     committed_hash: StateHash,
     /// The writes and hash `compute_state_root` last saw, so committing the
@@ -172,6 +175,8 @@ pub struct WorldState {
 type PendingWrites = BTreeMap<Vec<u8>, (Option<Vec<u8>>, Vec<u8>)>;
 
 const SYSTEM_CONTRACTS_KEY: &[u8] = b"system_contracts";
+/// Below this many changed entries, reading them on one thread is faster.
+const PARALLEL_READS_FROM: usize = 64;
 const STATE_HASH_KEY: &[u8] = b"state_hash";
 
 impl WorldState {
@@ -192,6 +197,7 @@ impl WorldState {
             system_contracts,
             journal: None,
             new_keys: HashMap::new(),
+            read_keys: Mutex::new(HashMap::new()),
             committed_hash,
             last_root: Mutex::new(None),
         }
@@ -227,7 +233,11 @@ impl WorldState {
         if let Some(key) = self.new_keys.get(address) {
             return Some(key.clone());
         }
-        self.storage.get(&Self::public_key_key(address))
+        // Storage changes only on commit, which empties this.
+        let mut read = self.read_keys.lock().unwrap();
+        read.entry(*address)
+            .or_insert_with(|| self.storage.get(&Self::public_key_key(address)))
+            .clone()
     }
 
     /// Get the balance of an account.
@@ -734,24 +744,27 @@ impl WorldState {
             .new_keys
             .iter()
             .map(|(address, key)| (Self::public_key_key(address), key.clone()));
-        accounts
-            .chain(keys)
-            .chain([system_contracts])
-            .filter_map(|(key, value)| {
-                let previous = self.storage.get(&key);
-                (previous.as_ref() != Some(&value)).then_some((key, (previous, value)))
-            })
+        let entries: Vec<(Vec<u8>, Vec<u8>)> =
+            accounts.chain(keys).chain([system_contracts]).collect();
+        // The stored values, read on all cores: a block changes many accounts.
+        let previous = crate::parallel::map(&entries, PARALLEL_READS_FROM, |(key, _)| {
+            self.storage.get(key)
+        });
+        entries
+            .into_iter()
+            .zip(previous)
+            .filter(|((_, value), previous)| previous.as_ref() != Some(value))
+            .map(|((key, value), previous)| (key, (previous, value)))
             .collect()
     }
 
     fn hash_with(&self, writes: &PendingWrites) -> StateHash {
         let mut hash = self.committed_hash.clone();
-        for (key, (previous, value)) in writes {
-            if let Some(previous) = previous {
-                hash.remove(key, previous);
-            }
-            hash.add(key, value);
-        }
+        let changes: Vec<crate::state_hash::Change> = writes
+            .iter()
+            .map(|(key, (previous, value))| (key.as_slice(), previous.as_deref(), value.as_slice()))
+            .collect();
+        hash.update(&changes);
         hash
     }
 
@@ -789,6 +802,7 @@ impl WorldState {
         self.storage.write_batch(&batch);
         self.cache.clear();
         self.new_keys.clear();
+        self.read_keys.lock().unwrap().clear();
     }
 
     /// Commit the in-memory cache to persistent storage.

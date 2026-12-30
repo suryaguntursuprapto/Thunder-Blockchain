@@ -18,6 +18,11 @@ use crate::crypto::{self, Hash};
 
 const LANES: usize = 1024;
 
+/// One entry replaced: its key, the value it had (if any), and the new one.
+pub type Change<'a> = (&'a [u8], Option<&'a [u8]>, &'a [u8]);
+/// Below this many changes, expanding them on one thread is faster.
+const PARALLEL_FROM: usize = 32;
+
 /// Homomorphic hash of a set of key-value entries.
 #[derive(Clone, PartialEq)]
 pub struct StateHash([u16; LANES]);
@@ -39,6 +44,31 @@ impl StateHash {
     pub fn remove(&mut self, key: &[u8], value: &[u8]) {
         for (lane, x) in self.0.iter_mut().zip(expand(key, value)) {
             *lane = lane.wrapping_sub(x);
+        }
+    }
+
+    /// Replace entries: each `(key, previous, value)` removes the entry
+    /// `previous` (if there was one) and adds `value`. Many changes are
+    /// expanded on all cores; the sum is the same however they were split.
+    pub fn update(&mut self, changes: &[Change]) {
+        let parts = crate::parallel::chunks(changes, PARALLEL_FROM, |part| {
+            let mut delta = [0u16; LANES];
+            for (key, previous, value) in part {
+                if let Some(previous) = previous {
+                    for (lane, x) in delta.iter_mut().zip(expand(key, previous)) {
+                        *lane = lane.wrapping_sub(x);
+                    }
+                }
+                for (lane, x) in delta.iter_mut().zip(expand(key, value)) {
+                    *lane = lane.wrapping_add(x);
+                }
+            }
+            delta
+        });
+        for delta in parts {
+            for (lane, x) in self.0.iter_mut().zip(delta) {
+                *lane = lane.wrapping_add(x);
+            }
         }
     }
 
@@ -93,6 +123,46 @@ mod tests {
         b.remove(b"k3", b"v3");
         assert_eq!(a.root(), b.root());
         assert!(StateHash::from_bytes(&a.to_bytes()).unwrap() == a);
+    }
+
+    #[test]
+    fn test_update_matches_one_change_at_a_time() {
+        let keys: Vec<Vec<u8>> = (0..500u32).map(|i| i.to_le_bytes().to_vec()).collect();
+        let mut base = StateHash::default();
+        for key in &keys {
+            base.add(key, b"old");
+        }
+        // Every key changes; every third one is new.
+        let changes: Vec<Change> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| {
+                let previous: Option<&[u8]> = (i % 3 != 0).then_some(b"old");
+                (key.as_slice(), previous, b"new".as_slice())
+            })
+            .collect();
+        let mut one_by_one = base.clone();
+        for (key, previous, value) in &changes {
+            if let Some(previous) = previous {
+                one_by_one.remove(key, previous);
+            }
+            one_by_one.add(key, value);
+        }
+        for count in [0, 1, 31, 32, 500] {
+            let mut expected = base.clone();
+            for (key, previous, value) in &changes[..count] {
+                if let Some(previous) = previous {
+                    expected.remove(key, previous);
+                }
+                expected.add(key, value);
+            }
+            let mut all = base.clone();
+            all.update(&changes[..count]);
+            assert!(all == expected, "{count} changes");
+        }
+        let mut all = base;
+        all.update(&changes);
+        assert!(all == one_by_one);
     }
 
     #[test]

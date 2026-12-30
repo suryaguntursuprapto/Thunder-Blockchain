@@ -13,6 +13,7 @@ pub mod crypto;
 pub mod evidence;
 pub mod limits;
 pub mod merkle;
+pub mod parallel;
 pub mod state;
 pub mod state_hash;
 pub mod storage;
