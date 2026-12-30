@@ -855,6 +855,9 @@ impl P2p {
             txs.into_iter()
                 .zip(&hashes)
                 .filter(|(tx, hash)| node.mempool.get(hash) != Some(tx))
+                // Its nonce is used (it usually came after its block): it
+                // would be refused, so its signature need not be checked.
+                .filter(|(tx, _)| tx.nonce >= node.next_nonce(&tx.from))
                 .map(|(tx, _)| {
                     let key = node.recorded_key(&tx);
                     (tx, key)
@@ -1332,6 +1335,28 @@ mod tests {
         assert!(!asked());
         status(Vec::new());
         assert!(asked());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_a_transaction_with_a_used_nonce_is_dropped_unchecked() {
+        let (a, b, sender, keys) = pair_with_sender().await;
+        pay(&a, &sender, [9; 32], 1);
+        until("the transfer runs on b", || balance(&b, &[9; 32]) == 1).await;
+
+        // Nonce 0 again, with a broken signature: dropped before checking,
+        // so not taken for a forgery.
+        let mut late =
+            Transaction::new_transfer(DEFAULT_CHAIN_ID, 0, sender.address(), [8; 32], 2, 21_000, 1);
+        late.sign(&sender);
+        late.value = 3;
+        assert!(VerifiedTransaction::check(late.clone(), None).is_none());
+        b.p2p
+            .handle(
+                keys[0].address(),
+                NetworkMessage::Transactions(vec![late.clone()]),
+            )
+            .unwrap();
+        assert!(b.node.read().unwrap().mempool.get(&late.hash()).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
