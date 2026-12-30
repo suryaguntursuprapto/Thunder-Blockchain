@@ -63,6 +63,14 @@ pub const BLOCK_GAS_LIMIT: u64 = 100_000_000;
 /// signature checks grow with it.
 pub const MAX_COMMITTEE: usize = 100;
 
+/// Each pending transaction falls to one validator, which puts it in an
+/// event at once: the one its client sent it to, or for one from outside the
+/// committee the one it falls to by hash (see `owner_of`). The others leave
+/// it this long first: several events carrying the same transaction would
+/// spend the round's room on copies. After that anyone may, so a validator
+/// down or refusing it only delays it.
+pub const OWNER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// How far ahead of our chain block signatures are remembered.
 const MAX_EARLY_SIGNATURE_BLOCKS: u64 = 64;
 
@@ -149,6 +157,9 @@ pub struct Node {
     pub mempool: Mempool,
     /// Accepted since the last call to `take_new_transactions`.
     new_transactions: Vec<(Hash, Transaction)>,
+    /// Pending transactions another validator puts in an event first, with
+    /// when we may (see `OWNER_WAIT`).
+    left_to_owner: HashMap<Hash, Instant>,
     /// Consensus engine of the current epoch.
     pub consensus: AbftConsensus,
     /// All stakers as of the latest block. The next epoch's committee is taken
@@ -257,6 +268,7 @@ impl Node {
             recent,
             mempool: Mempool::new(),
             new_transactions: Vec::new(),
+            left_to_owner: HashMap::new(),
             consensus,
             validator_set: meta.validator_set,
             unbonding: meta.unbonding,
@@ -436,27 +448,41 @@ impl Node {
 
     /// Add a transaction to the mempool.
     pub fn add_transaction(&mut self, tx: Transaction) -> Result<(), String> {
-        self.admit(tx, false, true)
+        self.admit(tx, false, true, None)
     }
 
     /// `add_transaction` for one whose signature was checked already, e.g.
     /// by the RPC or P2P layer before taking the node's lock.
     pub fn add_verified_transaction(&mut self, tx: VerifiedTransaction) -> Result<(), String> {
-        self.admit(tx.into_inner(), true, true)
+        self.admit(tx.into_inner(), true, true, None)
     }
 
-    /// `add_verified_transaction` for one a peer sent. Every peer sends on
-    /// what it accepts, so each copy came over several links. A validator
-    /// sends none on: its events carry the transaction to every node. Other
-    /// nodes cannot, so they still pass it on.
-    pub fn add_gossiped_transaction(&mut self, tx: VerifiedTransaction) -> Result<(), String> {
+    /// `add_verified_transaction` for one the peer `from` sent. Every peer
+    /// sends on what it accepts, so each copy came over several links. A
+    /// validator sends none on: its events carry the transaction to every
+    /// node. Other nodes cannot, so they still pass it on.
+    ///
+    /// So one from a validator came from its own clients, and it puts it in
+    /// an event itself (see `OWNER_WAIT`).
+    pub fn add_gossiped_transaction(
+        &mut self,
+        tx: VerifiedTransaction,
+        from: &Address,
+    ) -> Result<(), String> {
         let relay = !self.is_validator();
-        self.admit(tx.into_inner(), true, relay)
+        self.admit(tx.into_inner(), true, relay, Some(*from))
     }
 
     /// Every transaction in the mempool has a checked signature: blocks
     /// rely on that to skip checking it again.
-    fn admit(&mut self, tx: Transaction, checked: bool, relay: bool) -> Result<(), String> {
+    /// `from`: the peer that sent it, or none for our own clients.
+    fn admit(
+        &mut self,
+        tx: Transaction,
+        checked: bool,
+        relay: bool,
+        from: Option<Address>,
+    ) -> Result<(), String> {
         // SystemReward transactions are created by the block producer only and
         // must never enter through the mempool.
         if tx.kind.is_system() {
@@ -549,8 +575,37 @@ impl Node {
         if relay {
             self.new_transactions.push((tx_hash, tx.clone()));
         }
+        if let Some(from) = from.filter(|_| self.is_validator()) {
+            let first = if self.consensus.committee().get(&from).is_some() {
+                Some(from)
+            } else {
+                self.owner_of(&tx_hash)
+            };
+            if first != Some(self.key_pair.address()) {
+                self.left_to_owner
+                    .insert(tx_hash, Instant::now() + OWNER_WAIT);
+            }
+        }
         self.mempool.push(tx_hash, tx);
         Ok(())
+    }
+
+    /// The validator that puts a transaction in an event first: one of the
+    /// committee, by its hash, the same on every node.
+    pub fn owner_of(&self, hash: &Hash) -> Option<Address> {
+        let mut members: Vec<Address> = self
+            .consensus
+            .committee()
+            .active_validators()
+            .iter()
+            .map(|v| v.address)
+            .collect();
+        if members.is_empty() {
+            return None;
+        }
+        members.sort_unstable();
+        let at = u64::from_le_bytes(hash[..8].try_into().expect("8 bytes")) % members.len() as u64;
+        Some(members[at as usize])
     }
 
     /// Transactions accepted since the last call, to be sent to peers, with
@@ -624,10 +679,12 @@ impl Node {
         let room = budget.saturating_sub(used);
 
         let (mut bytes, mut gas) = (0usize, 0u64);
+        let now = Instant::now();
         let payload: Vec<Transaction> = self
             .mempool
             .entries()
             .filter(|(hash, _)| !self.consensus.is_undecided(hash))
+            .filter(|(hash, _)| self.left_to_owner.get(*hash).is_none_or(|t| now >= *t))
             .map(|(_, tx)| tx)
             .take_while(|tx| {
                 bytes += bincode::serialized_size(tx).unwrap_or(u64::MAX) as usize;
@@ -1236,6 +1293,8 @@ impl Node {
         {
             return self.revalidate_mempool(None);
         }
+        let mempool = &self.mempool;
+        self.left_to_owner.retain(|hash, _| mempool.contains(hash));
         let senders: HashSet<Address> = blocks
             .iter()
             .flat_map(|b| &b.transactions)
@@ -1725,6 +1784,60 @@ mod tests {
     }
 
     #[test]
+    fn test_a_transaction_goes_in_one_validators_event_first() {
+        let (me, other) = (KeyPair::generate(), KeyPair::generate());
+        let genesis = test_genesis(&[&me, &other]);
+        let mut node = open(&temp_dir(), &me, &genesis).unwrap();
+        let outsider = [7; 32];
+        let checked = |tx: &Transaction| VerifiedTransaction::check(tx.clone(), None).unwrap();
+        // One transaction from a new sender each, so nonces do not chain.
+        let new_tx = |node: &mut Node| transfer(&fund(node, 1_000_000_000), 0, [9; 32], 1);
+
+        let from_client = new_tx(&mut node);
+        node.add_verified_transaction(checked(&from_client))
+            .unwrap();
+        let from_validator = new_tx(&mut node);
+        node.add_gossiped_transaction(checked(&from_validator), &other.address())
+            .unwrap();
+        // From outside the committee: by hash, one falls to us, one not.
+        let (mut ours, mut theirs) = (None, None);
+        while ours.is_none() || theirs.is_none() {
+            let tx = new_tx(&mut node);
+            let slot = if node.owner_of(&tx.hash()) == Some(me.address()) {
+                &mut ours
+            } else {
+                &mut theirs
+            };
+            if slot.is_none() {
+                node.add_gossiped_transaction(checked(&tx), &outsider)
+                    .unwrap();
+                *slot = Some(tx);
+            }
+        }
+        let (ours, theirs) = (ours.unwrap(), theirs.unwrap());
+
+        let payload = |node: &mut Node| -> BTreeSet<Hash> {
+            node.draft_event()
+                .payload
+                .iter()
+                .map(Transaction::hash)
+                .collect()
+        };
+        let now: BTreeSet<Hash> = [&from_client, &ours].iter().map(|tx| tx.hash()).collect();
+        assert_eq!(payload(&mut node), now);
+
+        // Once the others had their time, anyone's go in.
+        for at in node.left_to_owner.values_mut() {
+            *at = Instant::now();
+        }
+        let all: BTreeSet<Hash> = [&from_client, &from_validator, &ours, &theirs]
+            .iter()
+            .map(|tx| tx.hash())
+            .collect();
+        assert_eq!(payload(&mut node), all);
+    }
+
+    #[test]
     fn test_only_nodes_outside_the_committee_pass_gossip_on() {
         let validator = KeyPair::generate();
         let genesis = test_genesis(&[&validator]);
@@ -1735,7 +1848,8 @@ mod tests {
             let gossiped = transfer(&sender, 0, [9; 32], 1);
             let submitted = transfer(&sender, 1, [9; 32], 1);
             let checked = |tx: &Transaction| VerifiedTransaction::check(tx.clone(), None).unwrap();
-            node.add_gossiped_transaction(checked(&gossiped)).unwrap();
+            node.add_gossiped_transaction(checked(&gossiped), &[7; 32])
+                .unwrap();
             node.add_verified_transaction(checked(&submitted)).unwrap();
             assert_eq!(node.mempool.len(), 2);
             let sent: Vec<Hash> = node

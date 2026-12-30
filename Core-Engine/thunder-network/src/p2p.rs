@@ -885,7 +885,7 @@ impl P2p {
         for tx in checked.into_iter().flatten() {
             // Other reasons to refuse one are normal, e.g. a used nonce.
             // Accepted ones are passed on by `drive`.
-            let _ = node.add_gossiped_transaction(tx);
+            let _ = node.add_gossiped_transaction(tx, from);
         }
         metrics::GOSSIP_TX_ADMIT.record(count, since);
         if forged {
@@ -1292,7 +1292,7 @@ mod tests {
         let event = {
             let mut node = a.node.write().unwrap();
             let checked = VerifiedTransaction::check(tx.clone(), None).unwrap();
-            node.add_gossiped_transaction(checked).unwrap();
+            node.add_verified_transaction(checked).unwrap();
             node.create_event().unwrap()
         };
         assert_eq!(event.payload, vec![tx]);
