@@ -474,15 +474,23 @@ impl RpcHandler {
                     .and_then(|v| v.as_str())
                     .unwrap_or("0x0");
 
-                // Next usable nonce, including the sender's pending mempool txs.
-                let mut nonce = 0;
+                // Next usable nonce, including the sender's pending mempool txs,
+                // and whether the chain recorded the sender's public key: then
+                // its transactions may leave the key out.
+                let (mut nonce, mut key_recorded) = (0, false);
                 if let Ok(addr) = thunder_core::crypto::address_from_hex(address_str) {
-                    nonce = context.node.read().unwrap().next_nonce(&addr);
+                    let node = context.node.read().unwrap();
+                    nonce = node.next_nonce(&addr);
+                    key_recorded = node.state.read().unwrap().public_key(&addr).is_some();
                 }
 
                 JsonRpcResponse::success(
                     request.id,
-                    serde_json::json!({ "address": address_str, "nonce": nonce }),
+                    serde_json::json!({
+                        "address": address_str,
+                        "nonce": nonce,
+                        "key_recorded": key_recorded,
+                    }),
                 )
             }
 
@@ -528,7 +536,9 @@ impl RpcHandler {
                         let hash = thunder_core::crypto::hash_to_hex(&tx.hash());
                         // The signature check is the slow part: done before
                         // the node's lock, so requests check theirs at once.
-                        let Some(tx) = thunder_core::transaction::VerifiedTransaction::check(tx)
+                        let key = context.node.read().unwrap().recorded_key(&tx);
+                        let Some(tx) =
+                            thunder_core::transaction::VerifiedTransaction::check(tx, key.as_ref())
                         else {
                             return JsonRpcResponse::error(
                                 request.id,
@@ -1499,6 +1509,36 @@ mod tests {
         );
         let history = RpcHandler::handle(&req, ctx.clone()).await.result.unwrap();
         assert_eq!(history["transactions"].as_array().unwrap().len(), 2);
+
+        // Its key is recorded now: the next transaction may leave it out.
+        let nonce_of = |address: &thunder_core::crypto::Address| {
+            make_request(
+                "thunder_getNonce",
+                serde_json::json!({ "address": thunder_core::crypto::address_to_hex(address) }),
+            )
+        };
+        let answer = RpcHandler::handle(&nonce_of(&user.address()), ctx.clone())
+            .await
+            .result
+            .unwrap();
+        assert_eq!(answer["nonce"], 2);
+        assert_eq!(answer["key_recorded"], true);
+        let stranger = RpcHandler::handle(&nonce_of(&[8; 32]), ctx.clone())
+            .await
+            .result
+            .unwrap();
+        assert_eq!(stranger["key_recorded"], false);
+        let chain_id = ctx.read().await.node.read().unwrap().chain_id;
+        let mut short =
+            Transaction::new_transfer(chain_id, 2, user.address(), [7; 32], 1, 21_000, 1);
+        short.sign(&user);
+        let short = short.without_public_key();
+        let req = make_request(
+            "thunder_sendTransaction",
+            serde_json::json!({ "data": hex::encode(bincode::serialize(&short).unwrap()) }),
+        );
+        let sent = RpcHandler::handle(&req, ctx.clone()).await;
+        assert!(sent.error.is_none(), "{:?}", sent.error);
 
         // Code is returned as it is stored.
         let addr = [5u8; 32];

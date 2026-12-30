@@ -593,13 +593,31 @@ impl Signer {
             .ok_or_else(|| "The node did not return a nonce".to_string())
     }
 
-    /// Sign `tx` with `key_pair` and submit it; returns its hash.
+    /// Whether the chain recorded `address`'s public key, so its
+    /// transactions can leave the key out. A node that does not say: no.
+    fn key_recorded(&self, address: &thunder_core::crypto::Address) -> Result<bool, String> {
+        Ok(self
+            .rpc
+            .call(
+                "thunder_getNonce",
+                serde_json::json!({ "address": address_to_hex(address) }),
+            )?
+            .get("key_recorded")
+            .and_then(|k| k.as_bool())
+            .unwrap_or(false))
+    }
+
+    /// Sign `tx` with `key_pair` and submit it; returns its hash. The public
+    /// key goes along only until the chain has recorded it.
     fn send(
         &self,
         mut tx: thunder_core::transaction::Transaction,
         key_pair: &KeyPair,
     ) -> Result<String, String> {
         tx.sign(key_pair);
+        if self.key_recorded(&key_pair.address())? {
+            tx = tx.without_public_key();
+        }
         let data = hex::encode(bincode::serialize(&tx).map_err(|e| e.to_string())?);
         let result = self.rpc.call(
             "thunder_sendTransaction",

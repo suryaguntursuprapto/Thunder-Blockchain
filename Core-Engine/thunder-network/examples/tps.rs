@@ -16,12 +16,16 @@
 //
 //  Nodes create events back to back here, with no network in between, so the
 //  numbers are what the CPU allows: an upper bound for a real network.
+//
+//  Every sender first sends one transfer carrying its public key, executed
+//  before any measurement; the measured ones leave the key out, as a wallet
+//  does once the chain has recorded it.
 // ---------------------------------------------------------------------------
 
 use std::time::{Duration, Instant};
 
 use thunder_consensus::types::Event;
-use thunder_core::crypto::{self, Address, KeyPair};
+use thunder_core::crypto::{self, Address, KeyPair, PublicKey};
 use thunder_core::state::{BlockContext, WorldState};
 use thunder_core::transaction::{Transaction, VerifiedTransaction};
 use thunder_network::genesis::{Genesis, GenesisAccount, DEFAULT_CHAIN_ID};
@@ -110,7 +114,12 @@ fn user_txs(block: &thunder_core::block::Block) -> usize {
 /// fresh addresses (no two transactions touch the same recipient).
 struct Load {
     senders: Vec<KeyPair>,
+    /// Each sender's first transfer, carrying its key: run before measuring.
+    first: Vec<Transaction>,
+    /// The measured transfers, without their keys.
     txs: Vec<Transaction>,
+    /// The sender's key of each of `txs`.
+    keys: Vec<PublicKey>,
     signing: Duration,
 }
 
@@ -118,14 +127,21 @@ fn load(count: usize) -> Load {
     let senders: Vec<KeyPair> = (0..count.div_ceil(PER_SENDER))
         .map(|_| KeyPair::generate())
         .collect();
+    let transfer = |kp: &KeyPair, nonce| {
+        let to: Address = rand::random();
+        Transaction::new_transfer(CHAIN, nonce, kp.address(), to, 1, TRANSFER_GAS, 1)
+    };
+    let first = senders
+        .iter()
+        .map(|kp| {
+            let mut tx = transfer(kp, 0);
+            tx.sign(kp);
+            tx
+        })
+        .collect();
     let unsigned: Vec<Transaction> = senders
         .iter()
-        .flat_map(|kp| {
-            (0..PER_SENDER as u64).map(move |nonce| {
-                let to: Address = rand::random();
-                Transaction::new_transfer(CHAIN, nonce, kp.address(), to, 1, TRANSFER_GAS, 1)
-            })
-        })
+        .flat_map(|kp| (1..=PER_SENDER as u64).map(move |nonce| transfer(kp, nonce)))
         .take(count)
         .collect();
     let started = Instant::now();
@@ -134,14 +150,39 @@ fn load(count: usize) -> Load {
         .enumerate()
         .map(|(i, mut tx)| {
             tx.sign(&senders[i / PER_SENDER]);
-            tx
+            tx.without_public_key()
         })
+        .collect();
+    let signing = started.elapsed();
+    let keys = (0..count)
+        .map(|i| senders[i / PER_SENDER].public_key())
         .collect();
     Load {
         senders,
+        first,
         txs,
-        signing: started.elapsed(),
+        keys,
+        signing,
     }
+}
+
+/// Add `txs` to one validator and run it until its mempool is final;
+/// returns the events and blocks it took.
+fn finalize(node: &mut Node, txs: &[Transaction], expected: usize) -> (usize, usize) {
+    for tx in txs {
+        node.add_transaction(tx.clone()).unwrap();
+    }
+    let (mut blocks, mut included, mut events) = (0, 0, 0);
+    while node.has_work_to_order() {
+        node.create_event().unwrap();
+        events += 1;
+        for block in node.process_consensus() {
+            blocks += 1;
+            included += user_txs(&block);
+        }
+    }
+    assert_eq!(included, expected, "every transfer is final");
+    (events, blocks)
 }
 
 fn genesis(validators: &[&KeyPair], funded: &[KeyPair]) -> Genesis {
@@ -170,21 +211,28 @@ fn steps(options: &Options, work: &Load) {
     let n = txs.len();
     println!("\n1. Cost per transaction ({n} transfers, single-threaded unless noted)");
     println!(
-        "   transfer size            {:>10} bytes",
-        bincode::serialized_size(&txs[0]).unwrap()
+        "   transfer size            {:>10} bytes, {} with the key",
+        bincode::serialized_size(&txs[0]).unwrap(),
+        bincode::serialized_size(&work.first[0]).unwrap()
     );
     println!("   sign (wallet)          {}", rate(n, work.signing));
 
+    let verified = |txs: &[Transaction], keys: &[PublicKey]| {
+        txs.iter()
+            .zip(keys)
+            .all(|(tx, key)| tx.verify_signature_with(Some(key)))
+    };
     let started = Instant::now();
-    assert!(txs.iter().all(|tx| tx.verify_signature()));
+    assert!(verified(txs, &work.keys));
     let verify = started.elapsed();
     println!("   verify signature       {}", rate(n, verify));
 
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let started = Instant::now();
     std::thread::scope(|scope| {
-        for chunk in txs.chunks(n.div_ceil(threads)) {
-            scope.spawn(move || assert!(chunk.iter().all(|tx| tx.verify_signature())));
+        let chunk = n.div_ceil(threads);
+        for (part, keys) in txs.chunks(chunk).zip(work.keys.chunks(chunk)) {
+            scope.spawn(move || assert!(verified(part, keys)));
         }
     });
     println!(
@@ -198,12 +246,15 @@ fn steps(options: &Options, work: &Load) {
         account.balance = FUNDS;
         state.set_account(&kp.address(), account);
     }
-    state.commit();
     let block = BlockContext {
         chain_id: CHAIN,
         height: 1,
         timestamp: 1_700_000_001,
     };
+    for tx in &work.first {
+        assert!(state.apply_transaction(tx, &block).unwrap().success);
+    }
+    state.commit();
     let started = Instant::now();
     for tx in txs {
         assert!(state.apply_transaction(tx, &block).unwrap().success);
@@ -259,7 +310,7 @@ fn steps(options: &Options, work: &Load) {
                 1,
             );
             tx.sign(kp);
-            tx
+            tx.without_public_key()
         })
         .collect();
     let started = Instant::now();
@@ -295,6 +346,7 @@ fn single(options: &Options, work: &Load) {
         Node::open(validator.clone(), config, &genesis).unwrap_or_else(|e| panic!("open: {e}"));
     let n = work.txs.len();
     println!("\n2. One validator ({n} transfers)");
+    finalize(&mut node, &work.first, work.first.len());
 
     // One at a time, each checked under the node's lock.
     let mut one_by_one = Node::open(
@@ -305,6 +357,7 @@ fn single(options: &Options, work: &Load) {
         &genesis,
     )
     .unwrap_or_else(|e| panic!("open: {e}"));
+    finalize(&mut one_by_one, &work.first, work.first.len());
     let started = Instant::now();
     for tx in &work.txs {
         one_by_one.add_transaction(tx.clone()).unwrap();
@@ -314,24 +367,16 @@ fn single(options: &Options, work: &Load) {
 
     // As RPC and P2P do it: signatures checked before the lock, many at once.
     let started = Instant::now();
-    for tx in VerifiedTransaction::check_all(work.txs.clone()) {
+    let keys: Vec<_> = work.txs.iter().map(|tx| node.recorded_key(tx)).collect();
+    for tx in VerifiedTransaction::check_all(work.txs.clone(), &keys) {
         node.add_verified_transaction(tx.unwrap()).unwrap();
     }
     let admission = started.elapsed();
     println!("   mempool, all cores     {}", rate(n, admission));
 
-    let (mut blocks, mut included, mut events) = (0, 0, 0);
     let started = Instant::now();
-    while node.has_work_to_order() {
-        node.create_event().unwrap();
-        events += 1;
-        for block in node.process_consensus() {
-            blocks += 1;
-            included += user_txs(&block);
-        }
-    }
+    let (events, blocks) = finalize(&mut node, &[], n);
     let ordering = started.elapsed();
-    assert_eq!(included, n, "every transfer is final");
     println!("   ordered and executed   {}", rate(n, ordering));
     println!(
         "   end to end             {}   ({events} events, {blocks} blocks, {} tx per block)",
@@ -357,22 +402,48 @@ fn four(options: &Options, work: &Load) {
         .collect();
     let n = work.txs.len();
     println!("\n3. Four validators in one process ({n} transfers)");
+    // Events not delivered yet carry over, so parents always arrive first.
+    let mut inbox: Vec<Vec<Event>> = vec![Vec::new(); VALIDATORS];
+    exchange(&mut nodes, &mut inbox, &work.first, 1);
 
     let started = Instant::now();
+    let (events, _) = exchange(&mut nodes, &mut inbox, &work.txs, PER_SENDER);
+    let took = started.elapsed();
+    let heights: Vec<u64> = nodes.iter().map(Node::height).collect();
+    println!(
+        "   all four, one core     {}   ({events} events, height {heights:?})",
+        rate(n, took)
+    );
+    // Every validator does the same work; on four machines it runs at once.
+    println!(
+        "   one machine each (est.){}",
+        rate(n, took / VALIDATORS as u32)
+    );
+}
+
+/// Run `txs` (`per_sender` in a row from each sender) through the validators
+/// until all are final; returns the events and steps it took.
+fn exchange(
+    nodes: &mut [Node],
+    inbox: &mut [Vec<Event>],
+    txs: &[Transaction],
+    per_sender: usize,
+) -> (usize, usize) {
+    let validators = nodes.len();
+    let n = txs.len();
     // Each sender's transfers go to one validator, as a wallet would send them.
-    for (i, tx) in work.txs.iter().enumerate() {
-        nodes[(i / PER_SENDER) % VALIDATORS]
+    for (i, tx) in txs.iter().enumerate() {
+        nodes[(i / per_sender) % validators]
             .add_transaction(tx.clone())
             .unwrap();
     }
     // Every event goes to every other validator, in the order it was made,
     // so parents always arrive first.
-    let mut inbox: Vec<Vec<Event>> = vec![Vec::new(); VALIDATORS];
     let (mut included, mut events, mut steps) = (0, 0, 0);
     while included < n {
         steps += 1;
         assert!(steps < 100_000, "the validators stopped making progress");
-        for i in 0..VALIDATORS {
+        for i in 0..validators {
             for event in std::mem::take(&mut inbox[i]) {
                 nodes[i].add_event(event).unwrap();
             }
@@ -389,17 +460,7 @@ fn four(options: &Options, work: &Load) {
             }
         }
     }
-    let took = started.elapsed();
-    let heights: Vec<u64> = nodes.iter().map(Node::height).collect();
-    println!(
-        "   all four, one core     {}   ({events} events, height {heights:?})",
-        rate(n, took)
-    );
-    // Every validator does the same work; on four machines it runs at once.
-    println!(
-        "   one machine each (est.){}",
-        rate(n, took / VALIDATORS as u32)
-    );
+    (events, steps)
 }
 
 fn main() {

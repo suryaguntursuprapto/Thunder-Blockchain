@@ -18,7 +18,7 @@ use thunder_consensus::abft::{AbftConsensus, EventError};
 use thunder_consensus::pos::ValidatorSet;
 use thunder_consensus::types::{Event, MAX_EVENT_TXS, MAX_EVIDENCE_PER_EVENT};
 use thunder_core::block::{tx_root, Block, BlockHeader, BlockSignature};
-use thunder_core::crypto::{self, Address, Hash, KeyPair};
+use thunder_core::crypto::{self, Address, Hash, KeyPair, PublicKey};
 use thunder_core::evidence::{evidence_root, EquivocationProof};
 use thunder_core::state::{BlockContext, SignatureCheck, WorldState, MAX_TX_GAS, MIN_GAS_PRICE};
 use thunder_core::transaction::{
@@ -379,6 +379,15 @@ impl Node {
         account_nonce.saturating_add(pending)
     }
 
+    /// The key to check `tx`'s signature with if it carries none: the one
+    /// the chain recorded for its sender.
+    pub fn recorded_key(&self, tx: &Transaction) -> Option<PublicKey> {
+        if tx.carries_public_key() {
+            return None;
+        }
+        self.state.read().unwrap().public_key(&tx.from)
+    }
+
     /// Add a transaction to the mempool.
     pub fn add_transaction(&mut self, tx: Transaction) -> Result<(), String> {
         self.admit(tx, false)
@@ -428,7 +437,7 @@ impl Node {
             return Err(format!("gas price must be at least {}", MIN_GAS_PRICE));
         }
 
-        if !checked && !tx.verify_signature() {
+        if !checked && !tx.verify_signature_with(self.recorded_key(&tx).as_ref()) {
             return Err("invalid transaction signature".to_string());
         }
 
@@ -860,8 +869,11 @@ impl Node {
         self.built_outcomes.clear();
         // Signatures first, on all cores. One identical to a mempool
         // transaction (same hash, and byte for byte the same signature and
-        // key) was checked on admission. A transaction failing here is left
-        // out below, exactly as if the state had found the bad signature.
+        // key) was checked on admission. One without its key is checked with
+        // the key recorded before this block; a key recorded by a transaction
+        // of this very block is not known yet, so the state checks that one.
+        // A transaction failing here is left out below, exactly as if the
+        // state had found the bad signature.
         let known: Vec<bool> = candidates
             .iter()
             .map(|tx| {
@@ -870,7 +882,12 @@ impl Node {
                     .is_some_and(|pending| pending == tx)
             })
             .collect();
-        let valid = verify_signatures(candidates, &known);
+        let stored: Vec<Option<PublicKey>> = candidates
+            .iter()
+            .zip(&known)
+            .map(|(tx, known)| if *known { None } else { self.recorded_key(tx) })
+            .collect();
+        let valid = verify_signatures(candidates, &known, &stored);
         let mut transactions = Vec::new();
         let mut fees: u64 = 0;
         let mut gas_left = BLOCK_GAS_LIMIT;
@@ -1148,8 +1165,16 @@ impl Node {
                     let duration = <[u8; 4]>::try_from(tx.data.as_slice())
                         .map(u32::from_le_bytes)
                         .unwrap_or(0);
+                    // The key this stake was signed with: carried, or recorded
+                    // by an earlier transaction.
+                    let key = self
+                        .state
+                        .read()
+                        .unwrap()
+                        .public_key(&tx.from)
+                        .unwrap_or_else(|| tx.public_key.clone());
                     self.validator_set
-                        .register(tx.from, tx.public_key.clone(), tx.value, duration)
+                        .register(tx.from, key, tx.value, duration)
                 };
                 // Below the minimum stake the funds stay in the pool (and can
                 // be unstaked) but the sender does not become a validator.
@@ -1557,10 +1582,10 @@ mod tests {
     fn test_verified_transactions_skip_the_check_but_not_the_rules() {
         let mut node = temp_node();
         let sender = fund(&mut node, 1_000_000);
-        let tx = VerifiedTransaction::check(transfer(&sender, 0, [9; 32], 1)).unwrap();
+        let tx = VerifiedTransaction::check(transfer(&sender, 0, [9; 32], 1), None).unwrap();
         node.add_verified_transaction(tx.clone()).unwrap();
         assert!(node.add_verified_transaction(tx).is_err(), "duplicate");
-        let gap = VerifiedTransaction::check(transfer(&sender, 5, [9; 32], 1)).unwrap();
+        let gap = VerifiedTransaction::check(transfer(&sender, 5, [9; 32], 1), None).unwrap();
         assert!(node.add_verified_transaction(gap).is_err(), "nonce gap");
         assert_eq!(node.mempool.len(), 1);
     }
@@ -1832,6 +1857,82 @@ mod tests {
                 self.nodes[to].process_consensus();
             }
         }
+    }
+
+    #[test]
+    fn test_validators_agree_on_transactions_without_their_key() {
+        let mut net = Network::new(3);
+        let sender = net.keys[0].clone();
+        let staker = KeyPair::generate();
+        // Unknown to the chain yet: refused without the key.
+        let early = transfer(&sender, 0, staker.address(), 1_000_000).without_public_key();
+        assert!(net.nodes[1].add_transaction(early).is_err());
+
+        // The first one carries it; later ones, sent elsewhere, need not.
+        let first = transfer(&sender, 0, staker.address(), 1_000_000);
+        net.nodes[1].add_transaction(first).unwrap();
+        let mut steps = 0;
+        while net.nodes.iter().any(|n| {
+            n.recorded_key(&transfer(&sender, 1, [9; 32], 1).without_public_key())
+                .is_none()
+        }) {
+            net.step();
+            steps += 1;
+            assert!(steps < 30, "the first transfer never ran");
+        }
+        for nonce in 1..3 {
+            let tx = transfer(&sender, nonce, [9; 32], 100).without_public_key();
+            net.nodes[2].add_transaction(tx).unwrap();
+        }
+        // A new validator whose stake leaves its key out: registered with
+        // the key its first transaction recorded.
+        let hello = transfer(&staker, 0, [9; 32], 1);
+        net.nodes[0].add_transaction(hello).unwrap();
+        while net.nodes.iter().any(|n| {
+            n.state
+                .read()
+                .unwrap()
+                .public_key(&staker.address())
+                .is_none()
+        }) {
+            net.step();
+            steps += 1;
+            assert!(steps < 60, "the staker's first transfer never ran");
+        }
+        let stake = stake_tx(&net.nodes[0], &staker, 1, 5_000).without_public_key();
+        net.nodes[0].add_transaction(stake).unwrap();
+        while net
+            .nodes
+            .iter()
+            .any(|n| n.validator_set.get(&staker.address()).is_none())
+        {
+            net.step();
+            steps += 1;
+            assert!(steps < 90, "the stake never ran");
+        }
+
+        for node in &net.nodes {
+            let state = node.state.read().unwrap();
+            assert_eq!(state.get_account(&sender.address()).nonce, 3);
+            drop(state);
+            let registered = node.validator_set.get(&staker.address()).unwrap();
+            assert_eq!(registered.public_key, staker.public_key());
+        }
+        let height = net.nodes.iter().map(Node::height).min().unwrap();
+        let mut keyless = 0;
+        for h in 1..=height {
+            let blocks: Vec<Block> = net.nodes.iter().map(|n| n.get_block(h).unwrap()).collect();
+            assert!(
+                blocks.iter().all(|b| b.hash() == blocks[0].hash()),
+                "disagree at {h}"
+            );
+            keyless += blocks[0]
+                .transactions
+                .iter()
+                .filter(|tx| !tx.kind.is_system() && !tx.carries_public_key())
+                .count();
+        }
+        assert_eq!(keyless, 3, "kept without their keys in the blocks");
     }
 
     #[test]

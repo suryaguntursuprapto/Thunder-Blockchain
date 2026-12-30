@@ -63,7 +63,10 @@ pub struct Transaction {
     pub kind: TransactionKind,
     /// Hybrid Ed25519 + ML-DSA-65 signature over the transaction hash.
     pub signature: Signature,
-    /// Sender's hybrid public key (needed for signature verification).
+    /// Sender's hybrid public key, or empty once the chain knows it: the
+    /// first executed transaction of an account records its key, so later
+    /// ones may leave out these 1,952 bytes. Wallets include it while the
+    /// account's nonce on chain is 0.
     pub public_key: PublicKey,
 }
 
@@ -253,19 +256,44 @@ impl Transaction {
         self.signature = key_pair.sign(&hash);
     }
 
-    /// Verify the attached signature.
+    /// Leave the public key out, for a sender whose key the chain records
+    /// already. The hash and signature stay the same.
+    pub fn without_public_key(mut self) -> Self {
+        self.public_key = Vec::new();
+        self
+    }
+
+    /// Whether the transaction carries its sender's public key.
+    pub fn carries_public_key(&self) -> bool {
+        !self.public_key.is_empty()
+    }
+
+    /// Verify the signature with the attached public key only.
     pub fn verify_signature(&self) -> bool {
+        self.verify_signature_with(None)
+    }
+
+    /// Verify the signature with the attached public key or, if it carries
+    /// none, with `stored`: the key the chain recorded for the sender.
+    pub fn verify_signature_with(&self, stored: Option<&PublicKey>) -> bool {
         // System transactions are unsigned.
         if self.kind.is_system() {
             return self.from == [0u8; 32] && self.signature.is_empty();
         }
-
+        let key = if self.carries_public_key() {
+            &self.public_key
+        } else {
+            match stored {
+                Some(key) => key,
+                None => return false,
+            }
+        };
         // Check that the from-address matches the public key.
-        if self.from != crypto::address_from_public_key(&self.public_key) {
+        if self.from != crypto::address_from_public_key(key) {
             return false;
         }
         let hash = self.hash();
-        crypto::verify_signature(&self.public_key, &hash, &self.signature)
+        crypto::verify_signature(key, &hash, &self.signature)
     }
 
     // ── Helpers ────────────────────────────────────────────────────────
@@ -312,14 +340,15 @@ impl Transaction {
 pub struct VerifiedTransaction(Transaction);
 
 impl VerifiedTransaction {
-    /// Check the signature: `None` if it is not valid.
-    pub fn check(tx: Transaction) -> Option<Self> {
-        tx.verify_signature().then_some(Self(tx))
+    /// Check the signature, with the sender's recorded key `stored` if the
+    /// transaction carries none: `None` if it is not valid.
+    pub fn check(tx: Transaction, stored: Option<&PublicKey>) -> Option<Self> {
+        tx.verify_signature_with(stored).then_some(Self(tx))
     }
 
     /// `check` for many at once, on all cores.
-    pub fn check_all(txs: Vec<Transaction>) -> Vec<Option<Self>> {
-        let valid = verify_signatures(&txs, &vec![false; txs.len()]);
+    pub fn check_all(txs: Vec<Transaction>, stored: &[Option<PublicKey>]) -> Vec<Option<Self>> {
+        let valid = verify_signatures(&txs, &vec![false; txs.len()], stored);
         txs.into_iter()
             .zip(valid)
             .map(|(tx, ok)| ok.then_some(Self(tx)))
@@ -340,24 +369,38 @@ impl VerifiedTransaction {
 const PARALLEL_FROM: usize = 16;
 
 /// Whether each of `txs` has a valid signature, checked on all cores.
-/// `known_valid[i]` marks ones already checked, which are not checked again.
-/// The answer depends only on the transactions, never on how the work was
-/// split.
-pub fn verify_signatures(txs: &[Transaction], known_valid: &[bool]) -> Vec<bool> {
+/// `known_valid[i]` marks ones already checked, which are not checked again;
+/// `stored[i]` is the recorded key of the sender, for one that carries none.
+/// The answer depends only on these, never on how the work was split.
+pub fn verify_signatures(
+    txs: &[Transaction],
+    known_valid: &[bool],
+    stored: &[Option<PublicKey>],
+) -> Vec<bool> {
     assert_eq!(txs.len(), known_valid.len());
-    let check = |(tx, known): (&Transaction, &bool)| *known || tx.verify_signature();
+    assert_eq!(txs.len(), stored.len());
+    let check = |((tx, known), stored): ((&Transaction, &bool), &Option<PublicKey>)| {
+        *known || tx.verify_signature_with(stored.as_ref())
+    };
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let pending = known_valid.iter().filter(|known| !**known).count();
     if pending < PARALLEL_FROM || threads == 1 {
-        return txs.iter().zip(known_valid).map(check).collect();
+        return txs.iter().zip(known_valid).zip(stored).map(check).collect();
     }
     let chunk = txs.len().div_ceil(threads);
     std::thread::scope(|scope| {
         let workers: Vec<_> = txs
             .chunks(chunk)
             .zip(known_valid.chunks(chunk))
-            .map(|(part, known)| {
-                scope.spawn(move || part.iter().zip(known).map(check).collect::<Vec<bool>>())
+            .zip(stored.chunks(chunk))
+            .map(|((part, known), stored)| {
+                scope.spawn(move || {
+                    part.iter()
+                        .zip(known)
+                        .zip(stored)
+                        .map(check)
+                        .collect::<Vec<bool>>()
+                })
             })
             .collect();
         workers
@@ -389,27 +432,67 @@ mod tests {
         // the signature bytes too.
         assert_eq!(forged.hash(), tx.hash());
         assert_ne!(forged, tx);
-        assert!(VerifiedTransaction::check(forged).is_none());
-        assert!(VerifiedTransaction::check(tx).is_some());
+        assert!(VerifiedTransaction::check(forged, None).is_none());
+        assert!(VerifiedTransaction::check(tx, None).is_some());
+    }
+
+    #[test]
+    fn test_a_transaction_without_its_key_needs_the_recorded_one() {
+        let kp = KeyPair::generate();
+        let tx = signed(&kp, 1);
+        let short = tx.clone().without_public_key();
+        assert_eq!(short.hash(), tx.hash());
+        assert!(!short.carries_public_key());
+        let saved =
+            bincode::serialized_size(&tx).unwrap() - bincode::serialized_size(&short).unwrap();
+        assert_eq!(saved as usize, crypto::HYBRID_PUBLIC_KEY_LEN);
+
+        // Nothing to check it with: invalid.
+        assert!(!short.verify_signature());
+        assert!(!short.verify_signature_with(None));
+        assert!(short.verify_signature_with(Some(&kp.public_key())));
+        // Someone else's key fails, even with a valid signature by them.
+        let other = KeyPair::generate();
+        let mut theirs = tx.clone().without_public_key();
+        theirs.signature = other.sign(&theirs.hash());
+        assert!(!theirs.verify_signature_with(Some(&other.public_key())));
+        // A carried key is always the one used.
+        let mut wrong = tx.clone();
+        wrong.public_key = other.public_key();
+        assert!(!wrong.verify_signature_with(Some(&kp.public_key())));
     }
 
     #[test]
     fn test_parallel_signature_checks_match_one_by_one() {
         let kp = KeyPair::generate();
         let mut txs: Vec<Transaction> = (0..40).map(|n| signed(&kp, n)).collect();
-        for i in [3, 17, 39] {
+        for i in [2, 16, 38] {
             txs[i].signature[0] ^= 1;
         }
+        // Every other one leaves its key out; only some of those have a
+        // recorded key to be checked with.
+        let mut stored = vec![None; txs.len()];
+        for i in (1..txs.len()).step_by(2) {
+            txs[i] = txs[i].clone().without_public_key();
+            if i % 4 == 1 {
+                stored[i] = Some(kp.public_key());
+            }
+        }
         let none = vec![false; txs.len()];
-        let one_by_one: Vec<bool> = txs.iter().map(Transaction::verify_signature).collect();
-        assert_eq!(verify_signatures(&txs, &none), one_by_one);
-        assert_eq!(one_by_one.iter().filter(|ok| !**ok).count(), 3);
+        let one_by_one: Vec<bool> = txs
+            .iter()
+            .zip(&stored)
+            .map(|(tx, key)| tx.verify_signature_with(key.as_ref()))
+            .collect();
+        assert_eq!(verify_signatures(&txs, &none, &stored), one_by_one);
+        // 3 forged, 10 without any key to check them with.
+        assert_eq!(one_by_one.iter().filter(|ok| !**ok).count(), 13);
         // Ones marked as known are trusted, even a forged one.
         let mut known = none;
-        known[17] = true;
-        assert!(verify_signatures(&txs, &known)[17]);
+        known[16] = true;
+        assert!(verify_signatures(&txs, &known, &stored)[16]);
         assert!(
-            !verify_signatures(&txs[..5], &[false; 5])[3],
+            !verify_signatures(&txs[..5], &[false; 5], &stored[..5])[2],
             "small batches too"
         );
     }

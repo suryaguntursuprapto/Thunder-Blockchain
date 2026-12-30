@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
-use crate::crypto::{self, Address, Hash};
+use crate::crypto::{self, Address, Hash, PublicKey};
 use crate::state_hash::StateHash;
 use crate::storage::Storage;
 use crate::transaction::{Transaction, TransactionKind};
@@ -159,6 +159,8 @@ pub struct WorldState {
     /// While executing a transaction: the previous cache entry of every
     /// account it modified, so a failed execution can be rolled back.
     journal: Option<HashMap<Address, Option<Account>>>,
+    /// Public keys first recorded since the last commit.
+    new_keys: HashMap<Address, PublicKey>,
     /// Running hash of everything committed so far.
     committed_hash: StateHash,
     /// The writes and hash `compute_state_root` last saw, so committing the
@@ -189,6 +191,7 @@ impl WorldState {
             cache: HashMap::new(),
             system_contracts,
             journal: None,
+            new_keys: HashMap::new(),
             committed_hash,
             last_root: Mutex::new(None),
         }
@@ -216,6 +219,15 @@ impl WorldState {
             }
         }
         self.cache.insert(*address, account);
+    }
+
+    /// The public key the chain recorded for `address`: the one its first
+    /// executed transaction carried. Never changes once recorded.
+    pub fn public_key(&self, address: &Address) -> Option<PublicKey> {
+        if let Some(key) = self.new_keys.get(address) {
+            return Some(key.clone());
+        }
+        self.storage.get(&Self::public_key_key(address))
     }
 
     /// Get the balance of an account.
@@ -262,7 +274,16 @@ impl WorldState {
                 got: tx.chain_id,
             });
         }
-        if signature == SignatureCheck::Verify && !tx.verify_signature() {
+        // A transaction without its key is checked with the recorded one.
+        // Keys are never replaced, so whoever checked it before (on another
+        // thread, or on admission) got the same answer.
+        let recorded = (!tx.carries_public_key())
+            .then(|| self.public_key(&tx.from))
+            .flatten();
+        if !tx.carries_public_key() && recorded.is_none() {
+            return Err(StateError::InvalidSignature);
+        }
+        if signature == SignatureCheck::Verify && !tx.verify_signature_with(recorded.as_ref()) {
             return Err(StateError::InvalidSignature);
         }
         let intrinsic = tx.intrinsic_gas();
@@ -311,6 +332,11 @@ impl WorldState {
         sender.balance -= max_fee;
         sender.nonce += 1;
         self.set_account(&tx.from, sender);
+        // The first executed transaction records the sender's key, so later
+        // ones can leave it out.
+        if tx.carries_public_key() && self.public_key(&tx.from).is_none() {
+            self.new_keys.insert(tx.from, tx.public_key.clone());
+        }
 
         // ── 3. Execute with rollback on failure ────────────────────────
         let exec_gas_limit = tx.gas_limit - intrinsic;
@@ -704,7 +730,12 @@ impl WorldState {
             SYSTEM_CONTRACTS_KEY.to_vec(),
             bincode::serialize(&self.system_contracts).expect("serialize system contracts"),
         );
+        let keys = self
+            .new_keys
+            .iter()
+            .map(|(address, key)| (Self::public_key_key(address), key.clone()));
         accounts
+            .chain(keys)
             .chain([system_contracts])
             .filter_map(|(key, value)| {
                 let previous = self.storage.get(&key);
@@ -757,6 +788,7 @@ impl WorldState {
         batch.extend(extra);
         self.storage.write_batch(&batch);
         self.cache.clear();
+        self.new_keys.clear();
     }
 
     /// Commit the in-memory cache to persistent storage.
@@ -767,6 +799,7 @@ impl WorldState {
     /// Throw away every uncommitted change.
     pub fn discard(&mut self) {
         self.cache.clear();
+        self.new_keys.clear();
         self.system_contracts = self
             .storage
             .get(SYSTEM_CONTRACTS_KEY)
@@ -780,6 +813,10 @@ impl WorldState {
     }
 
     // ── Internal helpers ───────────────────────────────────────────────
+
+    fn public_key_key(address: &Address) -> Vec<u8> {
+        [b"pubkey:".as_slice(), address].concat()
+    }
 
     fn account_key(address: &Address) -> Vec<u8> {
         let mut key = b"account:".to_vec();
@@ -972,6 +1009,76 @@ mod tests {
             1_000_000 - 500 - 42_000
         );
         assert_eq!(state.get_balance(&to), 500);
+    }
+
+    #[test]
+    fn test_the_first_executed_transaction_records_the_key() {
+        let mut state = temp_state();
+        let sender = funded(&mut state, 1_000_000);
+        let to = [9u8; 32];
+        let tx = |nonce, value| {
+            let mut tx =
+                Transaction::new_transfer(1, nonce, sender.address(), to, value, 21_000, 1);
+            tx.sign(&sender);
+            tx
+        };
+        // Nothing recorded yet: a transaction without its key is refused.
+        assert!(matches!(
+            state.apply_transaction(&tx(0, 1).without_public_key(), &BLOCK),
+            Err(StateError::InvalidSignature)
+        ));
+        // Refused for its nonce: records nothing either.
+        assert!(state.apply_transaction(&tx(5, 1), &BLOCK).is_err());
+        assert_eq!(state.public_key(&sender.address()), None);
+        let before = state.compute_state_root();
+
+        // A failed execution still consumes the nonce, and records the key.
+        let mut no_contract =
+            Transaction::new_call(1, 0, sender.address(), to, 0, b"run".to_vec(), 100_000, 1);
+        no_contract.sign(&sender);
+        assert!(
+            !state
+                .apply_transaction(&no_contract, &BLOCK)
+                .unwrap()
+                .success
+        );
+        assert_eq!(
+            state.public_key(&sender.address()),
+            Some(sender.public_key())
+        );
+        assert_ne!(
+            state.compute_state_root(),
+            before,
+            "the key is part of the state"
+        );
+        state.commit();
+        assert_eq!(
+            state.public_key(&sender.address()),
+            Some(sender.public_key())
+        );
+
+        // From now on the key can be left out; a forged one still fails.
+        let short = tx(1, 1).without_public_key();
+        assert!(state.apply_transaction(&short, &BLOCK).unwrap().success);
+        let mut forged = tx(2, 1).without_public_key();
+        forged.signature[0] ^= 1;
+        assert!(matches!(
+            state.apply_transaction(&forged, &BLOCK),
+            Err(StateError::InvalidSignature)
+        ));
+        // Left out, it skips the signature check only when told so; the key
+        // must still be recorded.
+        let stranger = funded(&mut state, 1_000_000);
+        let mut theirs = Transaction::new_transfer(1, 0, stranger.address(), to, 1, 21_000, 1);
+        theirs.sign(&stranger);
+        assert!(matches!(
+            state.apply_transaction_checked(
+                &theirs.without_public_key(),
+                &BLOCK,
+                SignatureCheck::AlreadyVerified
+            ),
+            Err(StateError::InvalidSignature)
+        ));
     }
 
     #[test]

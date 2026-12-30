@@ -440,7 +440,8 @@ impl P2p {
             }
             NetworkMessage::Transaction(tx) => {
                 // Checked before taking the node's lock, and only once.
-                let tx = VerifiedTransaction::check(*tx)
+                let key = self.read_node()?.recorded_key(&tx);
+                let tx = VerifiedTransaction::check(*tx, key.as_ref())
                     .ok_or("transaction with an invalid signature")?;
                 // Other reasons to refuse it are normal, e.g. already known.
                 // Accepted ones are passed on by `drive`.

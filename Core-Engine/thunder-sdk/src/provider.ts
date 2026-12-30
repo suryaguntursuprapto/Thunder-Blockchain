@@ -44,7 +44,24 @@ export class ThunderProvider {
         return res.nonce ? Number(res.nonce) : 0;
     }
 
+    /** Whether the chain recorded the address's public key; false from a node that does not say. */
+    async isKeyRecorded(addressHex: string): Promise<boolean> {
+        const res = await this.rpcCall<any>('thunder_getNonce', { address: addressHex });
+        return res.key_recorded === true;
+    }
+
+    /**
+     * Submit a signed transaction. Its public key (1,952 bytes of it) is left
+     * out once the chain has recorded the sender's key; the signature does
+     * not cover the key, so it stays valid.
+     */
     async sendTransaction(tx: Transaction): Promise<string> {
+        if (tx.public_key.length > 0) {
+            const from = '0x' + Array.from(tx.from).map(b => b.toString(16).padStart(2, '0')).join('');
+            if (await this.isKeyRecorded(from)) {
+                tx.public_key = new Uint8Array(0);
+            }
+        }
         const serialized = tx.serialize();
         const hex = Array.from(serialized)
             .map(b => b.toString(16).padStart(2, '0'))
