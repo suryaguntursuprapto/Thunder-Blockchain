@@ -67,15 +67,22 @@ const KIND_LABEL: Record<string, string> = {
   Stake: 'Stake',
   Delegate: 'Delegate',
   Unstake: 'Unstake',
+  Undelegate: 'Undelegate',
   SystemReward: 'Block reward',
   StakeRelease: 'Stake released',
 }
 export const kindLabel = (kind: string) => KIND_LABEL[kind] ?? kind
 /** The node calls a delegation a Stake that names a validator. */
-export const txKind = (tx: Pick<Tx, 'kind' | 'delegate_to'>) => (tx.kind === 'Stake' && tx.delegate_to ? 'Delegate' : tx.kind)
+export const txKind = (tx: Pick<Tx, 'kind' | 'delegate_to' | 'undelegated_from'>) =>
+  tx.kind === 'Stake' && tx.delegate_to ? 'Delegate'
+    : tx.kind === 'Unstake' && tx.undelegated_from ? 'Undelegate'
+      : tx.kind
 /** Where a transaction goes: the contract it created, the validator it delegates to, or its recipient. */
-export const txTarget = (tx: Pick<Tx, 'kind' | 'delegate_to' | 'contract_address' | 'to'>) =>
-  tx.kind === 'ContractDeploy' ? tx.contract_address : (txKind(tx) === 'Delegate' ? tx.delegate_to! : tx.to)
+export const txTarget = (tx: Pick<Tx, 'kind' | 'delegate_to' | 'undelegated_from' | 'contract_address' | 'to'>) =>
+  tx.kind === 'ContractDeploy' ? tx.contract_address
+    : txKind(tx) === 'Delegate' ? tx.delegate_to!
+      : txKind(tx) === 'Undelegate' ? tx.undelegated_from!
+        : tx.to
 /** Made by the chain itself (rewards, unbonded stake paid out), not by a user. */
 export const isSystemKind = (kind: string) => kind === 'SystemReward' || kind === 'StakeRelease'
 

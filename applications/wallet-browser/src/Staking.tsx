@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Check, Coins, Info, Users } from 'lucide-react'
 import { formatAmount, parseAmount } from './lib/amount'
-import { exceedsShareCap, fetchStaking, shareAfter, type Network, type StakingInfo, type TxRequest } from './lib/chain'
+import { exceedsShareCap, fetchStaking, partialUnstakeProblem, shareAfter, type Network, type StakingInfo, type TxRequest } from './lib/chain'
 import { shortAddress } from './lib/display'
 import type { Account } from './lib/keys'
 import { PageHeader } from './ui'
@@ -32,6 +32,9 @@ export default function Staking({ network, wallet, balance, onBack, confirmAndSe
   const [chosen, setChosen] = useState('')
   const [amount, setAmount] = useState('')
   const [inputError, setInputError] = useState('')
+  // A partial unstake: how much to take.
+  const [part, setPart] = useState('')
+  const [partError, setPartError] = useState('')
 
   const refresh = useCallback(async () => {
     if (network.chainId === null) return
@@ -63,6 +66,7 @@ export default function Staking({ network, wallet, balance, onBack, confirmAndSe
   const send = (req: TxRequest, question: string, done: string) => {
     void confirmAndSend(req, question, done, () => {
       setAmount('')
+      setPart('')
       void refresh()
     })
   }
@@ -117,6 +121,25 @@ export default function Staking({ network, wallet, balance, onBack, confirmAndSe
     )
   }
 
+  const handleUnstakePart = () => {
+    setPartError('')
+    if (!info?.pool) return
+    try {
+      const value = parseAmount(part)
+      const problem = partialUnstakeProblem(info, value)
+      if (problem) throw new Error(problem)
+      const what = delegation ? 'of your delegation' : 'of your stake'
+      send(
+        { kind: 'unstake', to: info.pool, value: 0n, amount: value },
+        `Unstake ${formatAmount(value)} THDR ${what}? The rest keeps earning. These coins are paid back ` +
+          `after ${info.unbondingEpochs} epochs; until then they can still be slashed.`,
+        `Submitted the unstake of ${formatAmount(value)} THDR.`,
+      )
+    } catch (err) {
+      setPartError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
   const renderSummary = () => {
     if (!info) return null
     const rows: { label: string; value: bigint; note: string }[] = []
@@ -147,8 +170,22 @@ export default function Staking({ network, wallet, balance, onBack, confirmAndSe
         ))}
         {(delegation || hasOwnStake) && (
           <button className="btn-ghost btn-block" onClick={handleUnstake}>
-            {delegation ? 'Undelegate' : 'Unstake'}
+            {delegation ? 'Undelegate all' : 'Unstake all'}
           </button>
+        )}
+        {(delegation || hasOwnStake) && info.partialUnstake && (
+          <div className="stack" style={{ gap: 6 }}>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <input
+                className="input" inputMode="decimal" placeholder="Amount to take out (THDR)" aria-label="Amount to unstake"
+                value={part} onChange={e => { setPart(e.target.value); setPartError('') }}
+              />
+              <button className="btn-ghost" style={{ whiteSpace: 'nowrap' }} onClick={handleUnstakePart}>
+                {delegation ? 'Undelegate part' : 'Unstake part'}
+              </button>
+            </div>
+            {partError && <div className="field-hint text-danger"><span>{partError}</span></div>}
+          </div>
         )}
       </div>
     )

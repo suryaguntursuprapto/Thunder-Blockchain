@@ -56,8 +56,12 @@ impl OwnEvent {
 
 /// Maximum number of pending transactions held in the mempool.
 pub const MAX_MEMPOOL_TXS: usize = 10_000;
-/// Transactions one sender may have pending.
+/// Transactions one sender may have pending, unless the operator sets
+/// another limit (`set_max_pending_per_sender`).
 pub const MAX_PENDING_PER_SENDER: usize = 5;
+/// The highest limit an operator may set: one sender cannot fill more than a
+/// tenth of the mempool.
+pub const MAX_PENDING_PER_SENDER_CEILING: usize = MAX_MEMPOOL_TXS / 10;
 /// How much more a replacement (same sender and nonce) must offer per gas.
 pub const REPLACE_PRICE_BUMP_PERCENT: u64 = 10;
 /// How long a transaction may wait in the mempool.
@@ -174,6 +178,9 @@ pub struct Node {
     /// Transaction mempool (pending transactions). Each sender's transactions
     /// have consecutive nonces starting at the account's nonce.
     pub mempool: Mempool,
+    /// Transactions one sender may have pending here: a local policy, not
+    /// consensus, so nodes may differ.
+    max_pending_per_sender: usize,
     /// Accepted since the last call to `take_new_transactions`.
     new_transactions: Vec<(Hash, Transaction)>,
     /// Pending transactions another validator puts in an event first, with
@@ -288,6 +295,7 @@ impl Node {
             latest,
             recent,
             mempool: Mempool::new(),
+            max_pending_per_sender: MAX_PENDING_PER_SENDER,
             new_transactions: Vec::new(),
             left_to_owner: HashMap::new(),
             consensus,
@@ -416,6 +424,7 @@ impl Node {
             features: self.upgrades.features_at(height),
             base_fee: thunder_core::fees::MIN_BASE_FEE,
             share_cap_total: None,
+            min_stake: self.params.min_stake,
         }
     }
 
@@ -557,6 +566,23 @@ impl Node {
     /// The checks of `admit` that cost no signature check: chain id, gas,
     /// price, data, nonce and balance. P2P and RPC run them first, so a
     /// transaction that would be refused anyway costs no signature check.
+    /// Let each sender have up to `limit` transactions pending, for an
+    /// exchange or a service that sends many at once. Between 1 and
+    /// `MAX_PENDING_PER_SENDER_CEILING`.
+    pub fn set_max_pending_per_sender(&mut self, limit: usize) -> Result<(), String> {
+        if !(1..=MAX_PENDING_PER_SENDER_CEILING).contains(&limit) {
+            return Err(format!(
+                "the pending limit per sender must be between 1 and {MAX_PENDING_PER_SENDER_CEILING}"
+            ));
+        }
+        self.max_pending_per_sender = limit;
+        Ok(())
+    }
+
+    pub fn max_pending_per_sender(&self) -> usize {
+        self.max_pending_per_sender
+    }
+
     /// The nonce may be the next one, or that of a pending transaction it
     /// would replace.
     pub fn precheck(&self, tx: &Transaction) -> Result<(), String> {
@@ -565,7 +591,7 @@ impl Node {
 
     /// `precheck` for a batch from a peer, checked before any of it is
     /// admitted: a sender's later nonces in the batch follow ones not
-    /// pending yet, so any nonce within `MAX_PENDING_PER_SENDER` of the
+    /// pending yet, so any nonce within the pending limit of the
     /// account's passes.
     pub fn precheck_batched(&self, tx: &Transaction) -> Result<(), String> {
         self.precheck_with(tx, true)
@@ -577,7 +603,14 @@ impl Node {
         if tx.kind.is_system() {
             return Err(format!("{:?} transactions cannot be submitted", tx.kind));
         }
-        if tx.kind == TransactionKind::Unstake && self.is_last_validator(&tx.from) {
+        let next_features = self.upgrades.features_at(self.latest.header.height + 1);
+        if tx.unstake_amount().is_some() && !next_features.contains(Feature::PartialUnstake) {
+            return Err(
+                "partial unstaking is not on yet on this network: it would unstake everything"
+                    .to_string(),
+            );
+        }
+        if self.removes_last_validator(tx, next_features) {
             return Err("the last validator cannot unstake: the chain would stop".to_string());
         }
         if tx.chain_id != self.chain_id {
@@ -620,7 +653,9 @@ impl Node {
             .nonce
             .saturating_add(self.mempool.pending_from(&tx.from) as u64);
         let highest = if batched {
-            account.nonce.saturating_add(MAX_PENDING_PER_SENDER as u64)
+            account
+                .nonce
+                .saturating_add(self.max_pending_per_sender as u64)
         } else {
             next
         };
@@ -694,10 +729,10 @@ impl Node {
 
         // --- Anti-Spam Mempool Rate Limiting ---
         let sender_tx_count = self.mempool.pending_from(&tx.from);
-        if sender_tx_count >= MAX_PENDING_PER_SENDER {
+        if sender_tx_count >= self.max_pending_per_sender {
             return Err(format!(
                 "Mempool rate limit exceeded for address {:?}: Max {} pending transactions allowed",
-                tx.from, MAX_PENDING_PER_SENDER
+                tx.from, self.max_pending_per_sender
             ));
         }
 
@@ -812,6 +847,22 @@ impl Node {
     fn is_last_validator(&self, address: &Address) -> bool {
         self.validator_set.get(address).is_some_and(|v| v.is_active)
             && self.validator_set.active_count() <= 1
+    }
+
+    /// Whether `tx` would take the last validator out: an Unstake of all of
+    /// it. A partial one that leaves some of its own stake keeps it in.
+    fn removes_last_validator(&self, tx: &Transaction, features: FeatureSet) -> bool {
+        if tx.kind != TransactionKind::Unstake || !self.is_last_validator(&tx.from) {
+            return false;
+        }
+        let partial = features
+            .contains(Feature::PartialUnstake)
+            .then(|| tx.unstake_amount())
+            .flatten();
+        match partial {
+            Some(amount) => amount >= self.state.read().unwrap().own_stake(&tx.from),
+            None => true,
+        }
     }
 
     /// Create this validator's next event, carrying pending transactions that
@@ -1256,17 +1307,9 @@ impl Node {
                 continue;
             }
             // The last validator may not leave: every node leaves it out.
-            if tx.kind == TransactionKind::Unstake && self.is_last_validator(&tx.from) {
+            if self.removes_last_validator(tx, ctx.features) {
                 continue;
             }
-            let unstaking = (tx.kind == TransactionKind::Unstake).then(|| {
-                let state = self.state.read().unwrap();
-                (
-                    state.pool_stake("GenesisPool", &tx.from),
-                    state.pool_stake("StakingPool", &tx.from),
-                    state.delegated_amount(&tx.from),
-                )
-            });
             let signature = if valid[i] {
                 SignatureCheck::AlreadyVerified
             } else {
@@ -1302,13 +1345,14 @@ impl Node {
                         }
                     }
                     if receipt.success {
-                        if let Some((genesis, pool, delegation)) = unstaking {
-                            let (delegated_to, delegated) =
-                                delegation.map_or((None, 0), |(to, amount)| (Some(to), amount));
+                        if let Some(unstaked) = receipt.unstaked {
+                            let (delegated_to, delegated) = unstaked
+                                .delegated
+                                .map_or((None, 0), |(to, amount)| (Some(to), amount));
                             self.unbonding.push(Unbonding {
                                 address: tx.from,
-                                genesis,
-                                pool,
+                                genesis: unstaked.genesis,
+                                pool: unstaked.pool,
                                 delegated,
                                 delegated_to,
                                 release_epoch: self.consensus.epoch + self.params.unbonding_epochs,
@@ -1320,7 +1364,7 @@ impl Node {
                         }
                         // The validator set only follows *successful* staking
                         // txs, so an underfunded Stake can never add stake.
-                        self.update_validator_set(tx, ctx.features);
+                        self.update_validator_set(tx, ctx.features, receipt.unstaked);
                     } else {
                         tracing::warn!(
                             "Tx 0x{} failed: {}",
@@ -1565,6 +1609,10 @@ impl Node {
     fn revalidate_mempool(&mut self, only: Option<&HashSet<Address>>) {
         let active = self.validator_set.active_validators();
         let last_validator = (active.len() == 1).then(|| active[0].address);
+        let partial_on = self
+            .upgrades
+            .features_at(self.latest.header.height + 1)
+            .contains(Feature::PartialUnstake);
         let state = self.state.read().unwrap();
         let mut accounts: HashMap<Address, (u64, u64)> = HashMap::new();
         self.mempool.retain(|tx| {
@@ -1577,7 +1625,11 @@ impl Node {
             });
             let keep = tx.nonce == *nonce
                 && tx.value.saturating_add(tx.max_fee()) <= *balance
-                && !(tx.kind == TransactionKind::Unstake && last_validator == Some(tx.from));
+                && !(tx.kind == TransactionKind::Unstake
+                    && last_validator == Some(tx.from)
+                    && !tx
+                        .unstake_amount()
+                        .is_some_and(|a| partial_on && a < state.own_stake(&tx.from)));
             if keep {
                 *nonce += 1;
             }
@@ -1589,9 +1641,12 @@ impl Node {
     /// The stake a delegation in `tx` is capped against, when the share cap
     /// is on and the network has enough validators for it.
     fn share_cap_total(&self, ctx: &BlockContext, tx: &Transaction) -> Option<u64> {
-        (ctx.features.contains(Feature::ValidatorShareCap)
-            && tx.delegates_to().is_some()
-            && self.validator_set.active_count() >= MIN_VALIDATORS_FOR_SHARE_CAP)
+        let capped = if tx.delegates_to().is_some() {
+            ctx.features.contains(Feature::ValidatorShareCap)
+        } else {
+            tx.kind == TransactionKind::Stake && ctx.features.contains(Feature::StakeShareCap)
+        };
+        (capped && self.validator_set.active_count() >= MIN_VALIDATORS_FOR_SHARE_CAP)
             .then(|| self.validator_set.total_stake())
     }
 
@@ -1604,7 +1659,12 @@ impl Node {
         crypto::hash_sha3_256(&[b"thunder-validators-v1".as_slice(), &bytes].concat())
     }
 
-    fn update_validator_set(&mut self, tx: &Transaction, features: FeatureSet) {
+    fn update_validator_set(
+        &mut self,
+        tx: &Transaction,
+        features: FeatureSet,
+        unstaked: Option<thunder_core::state::Unstaked>,
+    ) {
         match tx.kind {
             TransactionKind::Stake => {
                 if let Some(validator) = tx.delegates_to() {
@@ -1664,11 +1724,20 @@ impl Node {
                     );
                 }
             }
-            TransactionKind::Unstake => {
+            TransactionKind::Unstake => match unstaked {
+                // Part of the own stake: the validator stays, with less.
+                Some(part) if !part.all => {
+                    let own = part.genesis.saturating_add(part.pool);
+                    if own > 0 {
+                        let _ = self.validator_set.remove_stake(&tx.from, own);
+                    }
+                }
                 // All of it, genesis stake included, is now unbonding: the
                 // sender leaves the committee from the next epoch.
-                let _ = self.validator_set.unregister(&tx.from);
-            }
+                _ => {
+                    let _ = self.validator_set.unregister(&tx.from);
+                }
+            },
             _ => {}
         }
     }
@@ -2615,11 +2684,25 @@ mod tests {
 
         // Unstaking takes what the shares are worth then, with its weight.
         let (worth_before, _) = delegated_to(&node, &me.address());
-        node.add_transaction(unstake_tx(&node, &user, 3)).unwrap();
+        let unstake = unstake_tx(&node, &user, 3);
+        let unstake_hash = unstake.hash();
+        node.add_transaction(unstake).unwrap();
         produce_blocks(&mut node);
         let entry = node.unbonding[0].clone();
         assert_eq!(entry.address, user.address());
         assert_eq!(entry.delegated_to, Some(me.address()));
+        // It says what ended: the delegation to `me`, and its amount.
+        let logs = node.transaction_outcome(&unstake_hash).unwrap().logs;
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert_eq!(logs[0].address, staking_pool);
+        assert_eq!(
+            logs[0].topics,
+            vec![thunder_core::state::undelegate_topic(), me.address()]
+        );
+        assert_eq!(
+            logs[0].data,
+            thunder_vm::word_bytes(thunder_vm::Word::from(entry.delegated))
+        );
         assert!(entry.delegated + 1 >= worth_before && entry.delegated <= worth_before);
         let (left, weight) = delegated_to(&node, &me.address());
         assert!(left <= 1, "only rounding is left");
@@ -2820,6 +2903,33 @@ mod tests {
         let reward = Transaction::new_system_reward(DEFAULT_CHAIN_ID, 0, user.address(), 1);
         assert!(node.precheck(&reward).is_err());
         assert!(node.precheck(&transfer(&user, 0, [9; 32], 1)).is_ok());
+    }
+
+    #[test]
+    fn test_the_operator_sets_the_pending_limit_per_sender() {
+        let mut node = temp_node();
+        let user = fund(&mut node, 10_000_000);
+        assert!(node.set_max_pending_per_sender(0).is_err());
+        assert!(node
+            .set_max_pending_per_sender(MAX_PENDING_PER_SENDER_CEILING + 1)
+            .is_err());
+        assert_eq!(node.max_pending_per_sender(), MAX_PENDING_PER_SENDER);
+        node.set_max_pending_per_sender(8).unwrap();
+        for nonce in 0..8 {
+            node.add_transaction(transfer(&user, nonce, [9; 32], 1))
+                .unwrap();
+        }
+        let ninth = node.add_transaction(transfer(&user, 8, [9; 32], 1));
+        assert!(ninth.unwrap_err().contains("Max 8 pending"));
+        // A peer's batch may reach as far ahead as the limit, no further.
+        let mut far = transfer(&user, 0, [9; 32], 1);
+        far.nonce = 8;
+        assert!(node.precheck_batched(&far).is_ok());
+        far.nonce = 9;
+        assert!(node.precheck_batched(&far).is_err());
+        // Lowered again, the waiting ones stay; new ones wait their turn.
+        node.set_max_pending_per_sender(2).unwrap();
+        assert_eq!(node.mempool.pending_from(&user.address()), 8);
     }
 
     #[test]
@@ -3342,6 +3452,225 @@ mod tests {
         }
     }
 
+    fn partial_unstake_tx(node: &Node, kp: &KeyPair, nonce: u64, amount: u64) -> Transaction {
+        let mut tx = Transaction::new_partial_unstake(
+            DEFAULT_CHAIN_ID,
+            nonce,
+            kp.address(),
+            pool(node),
+            amount,
+            200_000,
+            1,
+        );
+        tx.sign(kp);
+        tx
+    }
+
+    /// Runs `tx` in the next blocks; whether it succeeded.
+    fn run_tx(node: &mut Node, make: impl FnOnce(&Node) -> Transaction) -> bool {
+        let tx = make(node);
+        let hash = tx.hash();
+        node.add_transaction(tx).unwrap();
+        produce_blocks(node);
+        node.transaction_outcome(&hash).unwrap().success
+    }
+
+    #[test]
+    fn test_part_of_a_stake_can_be_unstaked() {
+        let mut node = temp_node();
+        let user = fund(&mut node, 10_000_000);
+        assert!(run_tx(&mut node, |n| stake_tx(n, &user, 0, 5_000)));
+        assert_eq!(stake_of(&node, &user), Some(5_000));
+
+        assert!(run_tx(&mut node, |n| partial_unstake_tx(
+            n, &user, 1, 1_500
+        )));
+        assert_eq!(stake_of(&node, &user), Some(3_500), "it stays a validator");
+        let state = node.state.read().unwrap();
+        assert_eq!(state.pool_stake("StakingPool", &user.address()), 3_500);
+        drop(state);
+        let entry = node.unbonding.last().unwrap().clone();
+        assert_eq!(
+            (entry.address, entry.pool, entry.genesis, entry.delegated),
+            (user.address(), 1_500, 0, 0)
+        );
+
+        // Not below the minimum (1,000), nor more than there is.
+        assert!(!run_tx(&mut node, |n| partial_unstake_tx(
+            n, &user, 2, 3_000
+        )));
+        assert!(!run_tx(&mut node, |n| partial_unstake_tx(
+            n, &user, 3, 3_501
+        )));
+        assert!(!run_tx(&mut node, |n| partial_unstake_tx(n, &user, 4, 0)));
+        assert_eq!(stake_of(&node, &user), Some(3_500));
+        // All of what is left, named as an amount: it leaves.
+        assert!(run_tx(&mut node, |n| partial_unstake_tx(
+            n, &user, 5, 3_500
+        )));
+        assert_eq!(stake_of(&node, &user), None);
+        assert_eq!(node.unbonding.last().unwrap().pool, 3_500);
+        let waiting: u64 = node
+            .unbonding
+            .iter()
+            .filter(|u| u.address == user.address())
+            .map(|u| u.pool)
+            .sum();
+        assert_eq!(waiting, 5_000, "every coin staked is unbonding once");
+    }
+
+    #[test]
+    fn test_part_of_a_delegation_can_be_undelegated() {
+        let mut node = temp_node();
+        let me = node.key_pair.address();
+        let user = fund(&mut node, 10_000_000);
+        assert!(run_tx(&mut node, |n| delegate_tx(n, &user, 0, &me, 3_000)));
+        let worth = |node: &Node| {
+            node.state
+                .read()
+                .unwrap()
+                .delegated_amount(&user.address())
+                .map(|(_, worth)| worth)
+        };
+        let before = worth(&node).unwrap();
+        let weight_before = node.validator_set.get(&me).unwrap().stake;
+        let unstake = partial_unstake_tx(&node, &user, 1, 1_000);
+        let hash = unstake.hash();
+        assert!(run_tx(&mut node, |_| unstake));
+        let entry = node.unbonding.last().unwrap().clone();
+        assert_eq!((entry.delegated, entry.delegated_to), (1_000, Some(me)));
+        let after = worth(&node).unwrap();
+        assert!(
+            after <= before - 1_000 && after + 1 >= before - 1_000,
+            "{before} → {after}"
+        );
+        assert_eq!(
+            node.validator_set.get(&me).unwrap().stake,
+            weight_before - 1_000
+        );
+        let logs = node.transaction_outcome(&hash).unwrap().logs;
+        assert_eq!(
+            logs[0].topics,
+            vec![thunder_core::state::undelegate_topic(), me]
+        );
+        assert_eq!(
+            logs[0].data,
+            thunder_vm::word_bytes(thunder_vm::Word::from(1_000u64))
+        );
+
+        // More than it is worth: refused. The rest: the delegation ends.
+        assert!(!run_tx(&mut node, |n| partial_unstake_tx(
+            n,
+            &user,
+            2,
+            after + 1
+        )));
+        assert!(run_tx(&mut node, |n| partial_unstake_tx(
+            n,
+            &user,
+            3,
+            worth(n).unwrap()
+        )));
+        assert_eq!(worth(&node), None);
+    }
+
+    #[test]
+    fn test_the_last_validator_may_unstake_only_part() {
+        let mut node = temp_node();
+        let me = node.key_pair.clone();
+        let own = genesis_stake(&node, &me);
+        node.state
+            .write()
+            .unwrap()
+            .set_account(&me.address(), Account::with_balance(1_000_000));
+        let all = unstake_tx(&node, &me, 0);
+        assert!(node
+            .add_transaction(all)
+            .unwrap_err()
+            .contains("last validator"));
+        let everything = partial_unstake_tx(&node, &me, 0, own);
+        assert!(node
+            .add_transaction(everything)
+            .unwrap_err()
+            .contains("last validator"));
+        // From GenesisPool: there is no StakingPool stake.
+        assert!(run_tx(&mut node, |n| partial_unstake_tx(
+            n,
+            &me,
+            0,
+            own - 1_000
+        )));
+        assert_eq!(stake_of(&node, &me), Some(1_000));
+        assert_eq!(genesis_stake(&node, &me), 1_000);
+        assert_eq!(node.unbonding.last().unwrap().genesis, own - 1_000);
+    }
+
+    #[test]
+    fn test_before_the_upgrade_a_partial_unstake_is_refused() {
+        // Old nodes would run it as an unstake of everything.
+        let kp = KeyPair::generate();
+        let mut genesis = test_genesis(&[&kp]);
+        genesis.upgrades = Schedule::new();
+        let mut node = open(&temp_dir(), &kp, &genesis).unwrap();
+        let user = fund(&mut node, 10_000_000);
+        assert!(run_tx(&mut node, |n| stake_tx(n, &user, 0, 5_000)));
+        let partial = partial_unstake_tx(&node, &user, 1, 1_000);
+        assert!(node
+            .add_transaction(partial)
+            .unwrap_err()
+            .contains("not on yet"));
+    }
+
+    #[test]
+    fn test_a_validator_may_not_stake_itself_above_a_third() {
+        let mut net = Network::new(4);
+        let validator = net.keys[0].clone();
+        let own = net.nodes[0]
+            .validator_set
+            .get(&validator.address())
+            .unwrap()
+            .stake;
+        for node in &mut net.nodes {
+            node.state
+                .write()
+                .unwrap()
+                .set_account(&validator.address(), Account::with_balance(2 * own));
+        }
+        let nonce_is = |net: &Network, n: u64| {
+            net.nodes.iter().all(|node| {
+                node.state
+                    .read()
+                    .unwrap()
+                    .get_account(&validator.address())
+                    .nonce
+                    == n
+            })
+        };
+        // own + s > 33% of (4·own + s) once s > ~0.48·own.
+        let tx = stake_tx(&net.nodes[0], &validator, 0, own / 2);
+        net.nodes[0].add_transaction(tx).unwrap();
+        while !nonce_is(&net, 1) {
+            net.step();
+        }
+        for node in &net.nodes {
+            assert_eq!(
+                node.validator_set.get(&validator.address()).unwrap().stake,
+                own
+            );
+        }
+        let tx = stake_tx(&net.nodes[0], &validator, 1, own / 5);
+        net.nodes[0].add_transaction(tx).unwrap();
+        while !nonce_is(&net, 2) {
+            net.step();
+        }
+        for node in &net.nodes {
+            assert_eq!(
+                node.validator_set.get(&validator.address()).unwrap().stake,
+                own + own / 5
+            );
+        }
+    }
+
     #[test]
     fn test_a_delegation_may_not_lift_a_validator_above_a_third() {
         let mut net = Network::new(4);
@@ -3396,10 +3725,11 @@ mod tests {
             net.step();
         }
         for node in &net.nodes {
-            assert_eq!(
-                node.validator_set.get(&validator).unwrap().stake,
-                own + fits
-            );
+            // The delegation, and any reward its pool earned since: blocks
+            // the validator proposed after it add to both.
+            let (pooled, weight) = delegated_to(node, &validator);
+            assert!(pooled >= fits && pooled < fits + own / 1_000, "{pooled}");
+            assert_eq!(weight, Some(own + pooled));
         }
     }
 
@@ -3608,7 +3938,11 @@ mod tests {
         let node = open(&dir, &cheater, &net.genesis).unwrap();
         assert!(node.tombstoned.contains(&cheater.address()));
         let mut node = node;
-        node.update_validator_set(&stake_tx(&node, &cheater, 0, 50_000), FeatureSet::NONE);
+        node.update_validator_set(
+            &stake_tx(&node, &cheater, 0, 50_000),
+            FeatureSet::NONE,
+            None,
+        );
         assert!(node.validator_set.get(&cheater.address()).is_none());
     }
 

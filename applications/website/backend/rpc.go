@@ -40,6 +40,14 @@ func newRpcClient(url string) *rpcClient {
 // call returns the raw "result" so numbers and strings reach the browser as
 // the node wrote them.
 func (r *rpcClient) call(method string, params any) (json.RawMessage, error) {
+	return r.callFor("", method, params)
+}
+
+// callFor is call on behalf of the visitor at clientIP, which the node reads
+// from X-Forwarded-For (it trusts that header from loopback, and from the
+// proxies it is told to) to apply its limits per client, such as the
+// faucet's. Empty: the API's own call.
+func (r *rpcClient) callFor(clientIP, method string, params any) (json.RawMessage, error) {
 	if params == nil {
 		params = map[string]any{}
 	}
@@ -47,7 +55,15 @@ func (r *rpcClient) call(method string, params any) (json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := r.http.Post(r.url, "application/json", bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, r.url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if clientIP != "" {
+		req.Header.Set("X-Forwarded-For", clientIP)
+	}
+	resp, err := r.http.Do(req)
 	if err != nil {
 		log.Printf("rpc %s: %v", method, err) // keep internals out of responses
 		return nil, errNodeUnavailable

@@ -41,16 +41,27 @@ pub enum Feature {
     /// Once there are enough validators, a delegation may not lift a
     /// validator above `MAX_VALIDATOR_SHARE_PERCENT` of all stake.
     ValidatorShareCap,
+    /// An Unstake may name an amount (`Transaction::new_partial_unstake`):
+    /// that much of the own stake or delegation unbonds, the rest stays.
+    /// Before, every Unstake took everything.
+    PartialUnstake,
+    /// The share cap of `ValidatorShareCap` holds for a validator's own
+    /// stake too: topping it up may not lift the validator above
+    /// `MAX_VALIDATOR_SHARE_PERCENT` of all stake. Rewards still add up
+    /// past it; the cap stops new coins, it takes none away.
+    StakeShareCap,
 }
 
 impl Feature {
     /// Every feature this version knows. A new network starts with all of
     /// them on (`Schedule::all_from_genesis`).
-    pub const ALL: [Feature; 4] = [
+    pub const ALL: [Feature; 6] = [
         Feature::Noop,
         Feature::StakeAddsUp,
         Feature::ValidatorCommitment,
         Feature::ValidatorShareCap,
+        Feature::PartialUnstake,
+        Feature::StakeShareCap,
     ];
 
     /// The feature's name in genesis files and in peer messages. Never
@@ -61,6 +72,8 @@ impl Feature {
             Feature::StakeAddsUp => "stake-adds-up",
             Feature::ValidatorCommitment => "validator-commitment",
             Feature::ValidatorShareCap => "validator-share-cap",
+            Feature::PartialUnstake => "partial-unstake",
+            Feature::StakeShareCap => "stake-share-cap",
         }
     }
 

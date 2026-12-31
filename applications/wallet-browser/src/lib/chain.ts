@@ -128,6 +128,18 @@ export interface TxRequest {
   functionName?: string
   /** The validator to delegate to, for kind 'delegate'. */
   validator?: string
+  /** For kind 'unstake': take only this much, nano-THDR (the network must
+   *  have partial unstaking on). Without it, everything is unstaked. */
+  amount?: bigint
+}
+
+/** The data of a partial unstake: "withdraw", then the amount as a u64 LE. */
+export function partialUnstakeData(amount: bigint): Uint8Array {
+  if (amount <= 0n || amount >= 1n << 64n) throw new Error('Enter an amount to unstake')
+  const data = new Uint8Array(16)
+  data.set(new TextEncoder().encode('withdraw'))
+  new DataView(data.buffer).setBigUint64(8, amount, true)
+  return data
 }
 
 export const gasLimitFor = (kind: TxRequest['kind']) => (kind === 'transfer' ? TRANSFER_GAS : CALL_GAS)
@@ -165,8 +177,8 @@ export function signTx(account: Account, chainId: bigint, nonce: bigint, req: Tx
   if (req.kind === 'stake') data = new Uint8Array(4) // lock duration in days, u32 LE: none
   if (req.kind === 'delegate') data = parseAddress(req.validator ?? '')
   if (req.kind === 'unstake') {
-    if (req.value !== 0n) throw new Error('An unstake carries no amount')
-    data = new TextEncoder().encode('withdraw_all')
+    if (req.value !== 0n) throw new Error('An unstake carries no value; name the part to take as its amount')
+    data = req.amount === undefined ? new TextEncoder().encode('withdraw_all') : partialUnstakeData(req.amount)
   }
   const tx = new Transaction(
     chainId, nonce, signer.address, parseAddress(req.to), req.value, data,
@@ -185,6 +197,77 @@ export async function sendTx(network: Network, account: Account, req: TxRequest,
   const { nonce } = await rpc<{ nonce: number | string }>(network, 'thunder_getNonce', { address: account.address })
   const tx = signTx(account, network.chainId, BigInt(nonce), req, price)
   const res = await rpc<{ tx_hash: string }>(network, 'thunder_sendTransaction', { data: bytesToHex(tx.serialize()) })
+  return res.tx_hash
+}
+
+// ── Waiting transactions: speed up ─────────────────────────────────────────
+
+/** A transaction of this account still in the node's mempool. */
+export interface PendingTx {
+  hash: string
+  to: string
+  value: bigint
+  nonce: bigint
+  /** The node's name for it: Transfer, ContractCall, Stake, Unstake… */
+  kind: string
+  gasLimit: bigint
+  gasPrice: bigint
+  data: Uint8Array
+}
+
+const NODE_KINDS: Record<string, TransactionKind> = {
+  Transfer: TransactionKind.Transfer,
+  ContractDeploy: TransactionKind.ContractDeploy,
+  ContractCall: TransactionKind.ContractCall,
+  Stake: TransactionKind.Stake,
+  Unstake: TransactionKind.Unstake,
+}
+
+interface PendingResponse {
+  transactions?: {
+    hash: string; to: string; value: string | number; nonce: string | number; kind: string
+    gas_limit: string | number; gas_price: string | number; data?: string
+  }[]
+  replace_bump_percent?: number
+}
+
+/** This account's waiting transactions, in nonce order. */
+export async function fetchPending(network: Network, address: string): Promise<PendingTx[]> {
+  const res = await rpc<PendingResponse>(network, 'thunder_getPendingTransactions', { address })
+  return (res.transactions ?? []).map(t => ({
+    hash: t.hash,
+    to: t.to,
+    value: BigInt(t.value),
+    nonce: BigInt(t.nonce),
+    kind: t.kind,
+    gasLimit: BigInt(t.gas_limit),
+    gasPrice: BigInt(t.gas_price),
+    data: hexToBytes((t.data ?? '0x').replace(/^0x/, '')),
+  }))
+}
+
+/** The gas price a replacement of a transaction priced `old` must offer:
+ *  10% more (the node's rule, at least 1 more), and no less than the
+ *  price the node asks for now. */
+export function speedUpPrice(old: bigint, current: bigint): bigint {
+  let bumped = old + (old * 10n) / 100n
+  if (bumped <= old) bumped = old + 1n
+  return bumped > current ? bumped : current
+}
+
+/** Sign the same transaction again, same nonce, at `gasPrice`, and submit
+ *  it: the node keeps whichever pays more, so this one runs instead. */
+export async function speedUp(network: Network, account: Account, tx: PendingTx, gasPrice: bigint): Promise<string> {
+  if (network.chainId === null) throw new Error(`${network.name} is not live yet`)
+  const kind = NODE_KINDS[tx.kind]
+  if (kind === undefined) throw new Error(`A ${tx.kind} transaction cannot be sped up`)
+  const signer = new Wallet(hexToBytes(account.privateKey))
+  const replacement = new Transaction(
+    network.chainId, tx.nonce, signer.address, parseAddress(tx.to), tx.value, tx.data,
+    tx.gasLimit, gasPrice, kind,
+  )
+  const signed = signer.signTransaction(replacement)
+  const res = await rpc<{ tx_hash: string }>(network, 'thunder_sendTransaction', { data: bytesToHex(signed.serialize()) })
   return res.tx_hash
 }
 
@@ -217,6 +300,23 @@ export interface StakingInfo {
   /** The most of all stake a delegation may lift a validator to, when the
    *  network enforces it now (enough validators); null otherwise. */
   shareCapPercent: number | null
+  /** Whether an unstake may take only part (the rest stays staked). */
+  partialUnstake: boolean
+}
+
+/** Why the node would refuse unstaking `amount` of what this account has
+ *  staked or delegated; null when it would take it. */
+export function partialUnstakeProblem(info: Pick<StakingInfo, 'delegation' | 'ownStake' | 'minStake'>, amount: bigint): string | null {
+  if (amount <= 0n) return 'Enter an amount to unstake.'
+  if (info.delegation) {
+    return amount > info.delegation.amount ? 'That is more than your delegation is worth.' : null
+  }
+  if (amount > info.ownStake) return 'That is more than you have staked.'
+  const left = info.ownStake - amount
+  if (left > 0n && left < info.minStake) {
+    return 'What is left would be below the minimum stake; unstake all of it instead, or less.'
+  }
+  return null
 }
 
 /** All stake voting: the validators' own stake and what is delegated to them. */
@@ -248,6 +348,7 @@ interface ValidatorsResponse {
 
 interface SystemInfoResponse {
   validator_share_cap?: { percent: number; min_validators: number; applies: boolean } | null
+  partial_unstake?: boolean
   params?: {
     min_stake?: number | string
     slash_percent?: number
@@ -295,6 +396,7 @@ export async function fetchStaking(network: Network, address: string): Promise<S
     minStake: BigInt(p.min_stake ?? 0),
     pool: info.system_contracts?.StakingPool ?? '',
     shareCapPercent: info.validator_share_cap?.applies ? info.validator_share_cap.percent : null,
+    partialUnstake: info.partial_unstake === true,
   }
 }
 

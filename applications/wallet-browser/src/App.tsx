@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { ArrowUpRight, ArrowDownLeft, Coins, LayoutGrid, ChevronDown, Settings as SettingsIcon, Lock, Copy, Check, X, AlertTriangle, Plus, Activity } from 'lucide-react'
+import { ArrowUpRight, ArrowDownLeft, Coins, LayoutGrid, ChevronDown, Settings as SettingsIcon, Lock, Copy, Check, X, AlertTriangle, Plus, Activity, Clock } from 'lucide-react'
 import Onboarding from './Onboarding'
 import QrCode from './QrCode'
 import Settings from './Settings'
@@ -8,7 +8,7 @@ import TxDetails from './TxDetails'
 import { Avatar, Empty, Loading, PageHeader } from './ui'
 import { shortAddress } from './lib/display'
 import { formatAmount, parseAmount } from './lib/amount'
-import { MAINNET, MAX_HISTORY, TESTNET, explorerTxUrl, fetchGasPrice, fetchHistory, fetchStaking, loadTestnet, maxFee, parseAddress, rpc, sendTx, type HistoryEntry, type TxRequest } from './lib/chain'
+import { MAINNET, MAX_HISTORY, TESTNET, explorerTxUrl, fetchGasPrice, fetchHistory, fetchPending, fetchStaking, loadTestnet, maxFee, parseAddress, rpc, sendTx, speedUp, speedUpPrice, type HistoryEntry, type PendingTx, type TxRequest } from './lib/chain'
 import { disconnectAddress } from './lib/dapp'
 import type { Account } from './lib/keys'
 import { addAccount, removeAccount } from './lib/vault'
@@ -46,6 +46,8 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
   const [balance, setBalance] = useState('0.00')
   const [isLoading, setIsLoading] = useState(false)
   const [transactions, setTransactions] = useState<HistoryEntry[]>([])
+  // This account's transactions still waiting in the node's mempool.
+  const [pending, setPending] = useState<PendingTx[]>([])
   const [isLoadingActivity, setIsLoadingActivity] = useState(false)
   const [stakedBalance, setStakedBalance] = useState(0n)
   const [modal, setModal] = useState<{ show: boolean, type: 'success' | 'error' | 'confirm', message: string, onConfirm?: () => void }>({ show: false, type: 'success', message: '' })
@@ -113,6 +115,7 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
     const fetchActivity = async () => {
       if (!wallet || network.id !== 'testnet') {
         setTransactions([])
+        setPending([])
         return
       }
 
@@ -120,6 +123,8 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
         // Only set loading on first fetch
         if (transactions.length === 0) setIsLoadingActivity(true)
         setTransactions(await fetchHistory(network, wallet.address, historyLimit))
+        // Older nodes do not list waiting transactions: show none.
+        setPending(await fetchPending(network, wallet.address).catch(() => []))
       } catch (err) {
         console.error('Failed to fetch activity', err)
       } finally {
@@ -164,6 +169,48 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
       }
     })
   }
+
+  // Sign the waiting transaction again, same nonce, at a higher gas price:
+  // the node keeps the one that pays more.
+  const confirmSpeedUp = async (tx: PendingTx) => {
+    const price = speedUpPrice(tx.gasPrice, await fetchGasPrice(network))
+    setModal({
+      show: true,
+      type: 'confirm',
+      message: `Speed up transaction ${tx.nonce}? Gas price ${tx.gasPrice} → ${price}; network fee up to ${formatAmount(tx.gasLimit * price)} THDR.`,
+      onConfirm: async () => {
+        setModal({ show: false, type: 'confirm', message: '' })
+        setIsLoading(true)
+        try {
+          const hash = await speedUp(network, wallet, tx, price)
+          setPending(p => p.map(t => (t.nonce === tx.nonce ? { ...t, hash, gasPrice: price } : t)))
+          setModal({ show: true, type: 'success', message: `Sped up. Transaction: ${hash}` })
+        } catch (err) {
+          setModal({ show: true, type: 'error', message: errorMessage(err) })
+        } finally {
+          setIsLoading(false)
+        }
+      }
+    })
+  }
+
+  const renderPending = () => pending.map(tx => (
+    <div className="list-item" key={`pending-${tx.nonce}`}>
+      <div className="list-item-left">
+        <div className="list-item-icon out"><Clock size={18} /></div>
+        <div style={{ minWidth: 0 }}>
+          <div className="list-item-title">Pending</div>
+          <div className="list-item-subtitle">{tx.kind} · nonce {tx.nonce.toString()} · gas price {tx.gasPrice.toString()}</div>
+        </div>
+      </div>
+      <div className="list-item-right">
+        <div className="list-item-title num">−{formatAmount(tx.value, 4)} THDR</div>
+        <button className="btn-ghost btn-sm" disabled={isLoading} title="Pay a higher gas price so a block takes it sooner" onClick={() => void confirmSpeedUp(tx)}>
+          Speed up
+        </button>
+      </div>
+    </div>
+  ))
 
   const handleSend = (e: React.FormEvent) => {
     e.preventDefault()
@@ -213,6 +260,7 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
 
   const renderHistory = () => (
     <>
+      {renderPending()}
       {transactions.map((tx: HistoryEntry, idx: number) => {
         const isSender = tx.from.toLowerCase() === wallet?.address.toLowerCase()
         const failed = tx.status === 'failed'
@@ -268,7 +316,7 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
     <div className="activity-list">
       {isLoadingActivity && transactions.length === 0 ? (
         <><div className="skeleton" /><div className="skeleton" /><div className="skeleton" /></>
-      ) : transactions.length > 0 ? (
+      ) : transactions.length > 0 || pending.length > 0 ? (
         renderHistory()
       ) : (
         <Empty icon={<Activity size={20} />} title={emptyTitle}>Transactions you send or receive show up here.</Empty>

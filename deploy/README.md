@@ -141,6 +141,17 @@ Edit `/etc/thunder/node.env`:
 - `THUNDER_GENESIS_HASH`: the network id from step 4.
 - `THUNDER_EXTRA_ARGS`: a `--bootnode IP:30303` for every other host. On the
   RPC host also `--faucet` and `--rpc-cors-origin https://your-site`.
+  The faucet pays one address, and one client (IP address, or IPv6 /64),
+  once per `--faucet-cooldown`, and at most `--faucet-hourly` THDR an hour
+  in all. Behind a load balancer on another host, name it with
+  `--rpc-trusted-proxy <ip>` so the faucet reads the client from
+  `X-Forwarded-For`; nginx on the same host is trusted already. The
+  backup RPC node in `nginx/thunder-rpc.conf` (10.0.0.12) is reached from
+  the nginx host's private address: if it runs the faucet, give it
+  `--rpc-trusted-proxy` with that address, or every request counts as one
+  client.
+  `--max-pending-per-sender` (default 5, at most 1000) lets one account keep
+  more transactions waiting, for an exchange or a service that sends many.
 
 ## 6. Firewall (every host)
 
@@ -346,6 +357,8 @@ nothing.
 | `stake-adds-up` | A stake below `min_stake` stays in the pool, and a later stake that brings the total to the minimum makes the account a validator with the total. Before, only the last stake counted. |
 | `validator-commitment` | Every block keeps a hash of the validator set, the unbonding queue and the slashed validators in the state, so the state root covers them. A node that derived them differently fails at the next block instead of drifting, and a node whose stored records do not match refuses to start. |
 | `validator-share-cap` | Once there are at least 4 validators, a delegation that would lift a validator above 33% of all stake fails (the fee is still paid). Wallets read the cap from `thunder_getSystemInfo` (`validator_share_cap`) and refuse such a delegation before sending it. |
+| `partial-unstake` | An Unstake may name an amount (data `withdraw` followed by the amount as a little-endian u64): that much of the own stake, or of the delegation, starts unbonding and the rest keeps earning. The own stake left must be 0 or at least `min_stake`; the last validator may take out part of its stake. Before the height, nodes refuse such an Unstake rather than run it as an unstake of everything. `thunder_getSystemInfo` says whether it is on (`partial_unstake`). |
+| `stake-share-cap` | The 33% cap of `validator-share-cap` also holds for a validator topping up its own stake. Rewards still add up past it: the cap stops new coins and takes none away. |
 
 A network made with this release's `node genesis` has all of them at 0.
 A running network keeps its old rules until it schedules them as above.

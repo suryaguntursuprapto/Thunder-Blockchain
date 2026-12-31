@@ -13,7 +13,7 @@ use crate::crypto::{self, Address, Hash, PublicKey, ADDRESS_LEN};
 use crate::state_hash::StateHash;
 use crate::storage::Storage;
 use crate::transaction::{Transaction, TransactionKind};
-use crate::upgrades::FeatureSet;
+use crate::upgrades::{Feature, FeatureSet};
 use thunder_vm::{CompiledContract, ExecutionContext, ThunderVm};
 
 /// Storage layout helper shared with native code that touches contract maps.
@@ -145,6 +145,20 @@ pub struct BlockContext {
     /// delegations (there are at least `MIN_VALIDATORS_FOR_SHARE_CAP`
     /// validators); None when nothing limits them.
     pub share_cap_total: Option<u64>,
+    /// What a validator's own stake may not fall below after a partial
+    /// unstake (`Feature::PartialUnstake`); 0 when the network has none.
+    pub min_stake: u64,
+}
+
+/// What an Unstake set unbonding: from each pool, and from the delegation
+/// (with its validator). The coins stay in StakingPool or GenesisPool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Unstaked {
+    pub genesis: u64,
+    pub pool: u64,
+    pub delegated: Option<(Address, u64)>,
+    /// Whether all of the own stake and delegation left (a full unstake).
+    pub all: bool,
 }
 
 /// Most of all stake one validator may reach through delegations, once the
@@ -168,6 +182,8 @@ pub struct Receipt {
     pub error: Option<String>,
     /// Events the contract code emitted, in order. None when it failed.
     pub logs: Vec<Log>,
+    /// For a successful Unstake: what it set unbonding.
+    pub unstaked: Option<Unstaked>,
 }
 
 /// An event emitted by contract code (`emit Name(args)`): the contract,
@@ -177,6 +193,20 @@ pub struct Log {
     pub address: Address,
     pub topics: Vec<[u8; 32]>,
     pub data: [u8; 32],
+}
+
+/// Topic 0 of the log StakingPool records when a delegation ends: topic 1
+/// is the validator, the data the amount set unbonding. Native code writes
+/// it, not the contract, so explorers can tell an undelegation from an
+/// unstake. Logs are kept per node and are not part of any root.
+pub fn undelegate_topic() -> [u8; 32] {
+    thunder_vm::word_bytes(Word::from(thunder_vm::abi::event_id("Undelegate")))
+}
+
+/// How much of a stake record to take.
+enum Cut {
+    Percent(u64),
+    Amount(u64),
 }
 
 /// Why execution failed, and how much execution gas it burned.
@@ -274,6 +304,8 @@ pub struct WorldState {
     slot_journal: Option<SlotJournal>,
     /// Events emitted by the transaction executing now.
     tx_logs: Vec<Log>,
+    /// What the Unstake executing now set unbonding.
+    tx_unstaked: Option<Unstaked>,
     code_journal: Option<Vec<Hash>>,
     /// Decoded contracts by code hash, so a call does not decode its code.
     contracts: Mutex<HashMap<Hash, Arc<CompiledContract>>>,
@@ -316,6 +348,7 @@ impl WorldState {
             codes: HashMap::new(),
             slot_journal: None,
             tx_logs: Vec::new(),
+            tx_unstaked: None,
             code_journal: None,
             contracts: Mutex::new(HashMap::new()),
             new_keys: HashMap::new(),
@@ -553,6 +586,7 @@ impl WorldState {
         self.slot_journal = Some(HashMap::new());
         self.code_journal = Some(Vec::new());
         self.tx_logs.clear();
+        self.tx_unstaked = None;
         // A bug that panics during execution becomes a failed transaction (and
         // is rolled back) instead of poisoning the state lock.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -563,6 +597,7 @@ impl WorldState {
         let slot_journal = self.slot_journal.take().unwrap_or_default();
         let code_journal = self.code_journal.take().unwrap_or_default();
         let mut logs = std::mem::take(&mut self.tx_logs);
+        let mut unstaked = self.tx_unstaked.take();
 
         let (success, exec_gas, error) = match outcome {
             Ok(gas) => (true, gas, None),
@@ -588,6 +623,7 @@ impl WorldState {
                 }
                 self.system_contracts = system_contracts_before;
                 logs.clear();
+                unstaked = None;
                 (false, failure.gas_used, Some(failure.reason))
             }
         };
@@ -608,6 +644,7 @@ impl WorldState {
             fee,
             error,
             logs,
+            unstaked,
         })
     }
 
@@ -749,6 +786,24 @@ impl WorldState {
         } else {
             "StakingPool"
         };
+        if let (Some(total), true) = (
+            block.share_cap_total,
+            block.features.contains(Feature::StakeShareCap),
+        ) {
+            let weight = self.own_stake(&tx.from) as u128
+                + self.delegation_pool(&tx.from).amount as u128
+                + tx.value as u128;
+            let limit = (total as u128 + tx.value as u128) * MAX_VALIDATOR_SHARE_PERCENT as u128;
+            if weight * 100 > limit {
+                return Err(ExecFailure::new(
+                    0,
+                    format!(
+                        "this stake would lift the validator above {MAX_VALIDATOR_SHARE_PERCENT}% \
+                         of all stake"
+                    ),
+                ));
+            }
+        }
         let (pool_addr, compiled) = self.system_pool(pool_name)?;
         let start_pc = *compiled
             .function_table
@@ -774,6 +829,18 @@ impl WorldState {
         if staked == 0 && genesis == 0 && !delegating {
             return Err(ExecFailure::new(0, "no staked balance"));
         }
+        if let Some(amount) = tx
+            .unstake_amount()
+            .filter(|_| block.features.contains(Feature::PartialUnstake))
+        {
+            return self.execute_partial_unstake(tx, block, gas_limit, amount, genesis, staked);
+        }
+        let mut unstaked = Unstaked {
+            genesis,
+            pool: staked,
+            delegated: None,
+            all: true,
+        };
         let mut gas_used = 0;
         if staked > 0 {
             let (pool_addr, compiled) = self.system_pool("StakingPool")?;
@@ -798,10 +865,64 @@ impl WorldState {
                     "out of gas ending the delegation",
                 ));
             }
-            self.undelegate(&tx.from);
+            unstaked.delegated = self.undelegate(&tx.from, None);
             gas_used += UNDELEGATE_GAS;
         }
+        self.tx_unstaked = Some(unstaked);
         Ok(gas_used)
+    }
+
+    /// `amount` of the sender's delegation, or else of its own stake (from
+    /// StakingPool first, then GenesisPool), starts unbonding. Own stake
+    /// left must reach the minimum: below it the validator could not vote.
+    fn execute_partial_unstake(
+        &mut self,
+        tx: &Transaction,
+        block: &BlockContext,
+        gas_limit: u64,
+        amount: u64,
+        genesis: u64,
+        staked: u64,
+    ) -> Result<u64, ExecFailure> {
+        if gas_limit < UNDELEGATE_GAS {
+            return Err(ExecFailure::new(
+                gas_limit,
+                format!("out of gas: a partial unstake needs {UNDELEGATE_GAS} execution gas"),
+            ));
+        }
+        let fail = |reason: String| Err(ExecFailure::new(UNDELEGATE_GAS, reason));
+        if amount == 0 {
+            return fail("the amount to unstake must be greater than 0".into());
+        }
+        let mut unstaked = Unstaked::default();
+        if let Some((_, worth)) = self.delegated_amount(&tx.from) {
+            if amount > worth {
+                return fail(format!(
+                    "the delegation is worth {worth}, less than {amount}"
+                ));
+            }
+            unstaked.delegated = self.undelegate(&tx.from, Some(amount));
+            unstaked.all = amount == worth;
+        } else {
+            let own = genesis.saturating_add(staked);
+            if amount > own {
+                return fail(format!("the own stake is {own}, less than {amount}"));
+            }
+            let left = own - amount;
+            if left > 0 && left < block.min_stake {
+                return fail(format!(
+                    "{left} would be left, below the minimum stake {}: unstake all instead",
+                    block.min_stake
+                ));
+            }
+            unstaked.pool = amount.min(staked);
+            unstaked.genesis = amount - unstaked.pool;
+            self.reduce_stake_by("StakingPool", &tx.from, unstaked.pool, false);
+            self.reduce_stake_by("GenesisPool", &tx.from, unstaked.genesis, false);
+            unstaked.all = left == 0;
+        }
+        self.tx_unstaked = Some(unstaked);
+        Ok(UNDELEGATE_GAS)
     }
 
     /// Run contract code at `contract_addr` with `args`, then store the slots
@@ -917,6 +1038,18 @@ impl WorldState {
         percent: u64,
         burn: bool,
     ) -> u64 {
+        self.reduce_stake(name, staker, Cut::Percent(percent), burn)
+    }
+
+    /// `reduce_stake_record` by an amount, at most the record.
+    fn reduce_stake_by(&mut self, name: &str, staker: &Address, amount: u64, burn: bool) -> u64 {
+        if amount == 0 {
+            return 0;
+        }
+        self.reduce_stake(name, staker, Cut::Amount(amount), burn)
+    }
+
+    fn reduce_stake(&mut self, name: &str, staker: &Address, amount: Cut, burn: bool) -> u64 {
         let Ok((pool_addr, compiled)) = self.system_pool(name) else {
             return 0;
         };
@@ -932,7 +1065,10 @@ impl WorldState {
             stored_amount(state.slot(&pool_addr, key).as_ref()).unwrap_or(0)
         };
         let stake = read(self, &stake_key);
-        let cut = (stake as u128 * percent.min(100) as u128 / 100) as u64;
+        let cut = match amount {
+            Cut::Percent(percent) => (stake as u128 * percent.min(100) as u128 / 100) as u64,
+            Cut::Amount(amount) => amount.min(stake),
+        };
         let mut pool = self.get_account(&pool_addr);
         if cut == 0 || (burn && pool.balance < cut) {
             return 0;
@@ -1143,16 +1279,36 @@ impl WorldState {
     /// End `delegator`'s delegation. What its shares were worth stays in
     /// StakingPool, unbonding, until the node releases it. Returns the
     /// validator and that amount.
-    fn undelegate(&mut self, delegator: &Address) -> Option<(Address, u64)> {
-        let delegation = self.delegation_of(delegator)?;
+    /// `part`: how much to take, at most what the delegation is worth;
+    /// None for all of it. The shares burned are rounded up, so the
+    /// delegators who stay never lose by it.
+    fn undelegate(&mut self, delegator: &Address, part: Option<u64>) -> Option<(Address, u64)> {
+        let mut delegation = self.delegation_of(delegator)?;
         let staking_pool = self.staking_pool_address().ok()?;
         let mut pool = self.delegation_pool(&delegation.validator);
-        let amount = pool.value_of(delegation.shares);
+        let worth = pool.value_of(delegation.shares);
+        let (amount, burned) = match part {
+            Some(amount) if amount < worth => {
+                // amount < worth ≤ shares × pool / total, so this is at most
+                // the delegation's shares.
+                let burned = (amount as u128 * pool.shares).div_ceil(pool.amount as u128);
+                (amount, burned.min(delegation.shares))
+            }
+            _ => (worth, delegation.shares),
+        };
         pool.amount -= amount;
-        pool.shares -= delegation.shares;
+        pool.shares -= burned;
         self.set_delegation_pool(&staking_pool, &delegation.validator, pool);
-        self.set_delegation(&staking_pool, delegator, None);
-        Some((delegation.validator, amount))
+        delegation.shares -= burned;
+        let validator = delegation.validator;
+        let left = (delegation.shares > 0).then_some(delegation);
+        self.set_delegation(&staking_pool, delegator, left);
+        self.tx_logs.push(Log {
+            address: staking_pool,
+            topics: vec![undelegate_topic(), validator],
+            data: thunder_vm::word_bytes(Word::from(amount)),
+        });
+        Some((validator, amount))
     }
 
     /// New coins for the delegators of `validator`, added to its pool: every
@@ -1457,6 +1613,7 @@ mod tests {
         features: FeatureSet::NONE,
         base_fee: 1,
         share_cap_total: None,
+        min_stake: 0,
     };
 
     /// Install a contract with `init`, `ok` (stores 42 at slot 0) and `fail`

@@ -5,7 +5,7 @@ import { Wallet } from '@thunder-sdk/wallet'
 import { parseJsonExact } from '@thunder-sdk/json'
 import { formatAmount, parseAmount } from '../lib/amount'
 import {
-  checkServiceUrl, exceedsShareCap, explorerTxUrl, fetchHistory, fetchStaking, loadTestnet, shareAfter, permissionFor, resetTestnet, saveTestnet, signTx, parseAddress, TESTNET,
+  checkServiceUrl, CALL_GAS, partialUnstakeData, partialUnstakeProblem, exceedsShareCap, fetchPending, speedUp, speedUpPrice, explorerTxUrl, fetchHistory, fetchStaking, loadTestnet, shareAfter, permissionFor, resetTestnet, saveTestnet, signTx, parseAddress, TESTNET,
 } from '../lib/chain'
 import { connectSite, connectedAddress, connectedSites, disconnectAddress, disconnectSite, parseDappTx } from '../lib/dapp'
 import { localKv, sessionKv } from '../lib/kv'
@@ -217,6 +217,70 @@ describe('history', () => {
       const sent = JSON.parse((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body as string)
       expect(sent.method).toBe('thunder_getTransactionsByAddress')
       expect(sent.params).toEqual({ address: '0x01', limit: 50 })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})
+
+describe('partial unstake', () => {
+  it('names the amount after "withdraw", as the node reads it', () => {
+    const account = accountFromMnemonic(M12)
+    const tx = signTx(account, 100n, 2n, { kind: 'unstake', to: TO, value: 0n, amount: 258n })
+    expect(new TextDecoder().decode(tx.data.slice(0, 8))).toBe('withdraw')
+    expect([...tx.data.slice(8)]).toEqual([2, 1, 0, 0, 0, 0, 0, 0])
+    expect(tx.value).toBe(0n)
+    expect(() => partialUnstakeData(0n)).toThrow()
+    expect(() => partialUnstakeData(1n << 64n)).toThrow()
+    // Without an amount: everything, as before.
+    const all = signTx(account, 100n, 2n, { kind: 'unstake', to: TO, value: 0n })
+    expect(new TextDecoder().decode(all.data)).toBe('withdraw_all')
+  })
+
+  it('refuses what the node would', () => {
+    const own = { delegation: null, ownStake: 5_000n, minStake: 1_000n }
+    expect(partialUnstakeProblem(own, 1_500n)).toBeNull()
+    expect(partialUnstakeProblem(own, 5_000n)).toBeNull()
+    expect(partialUnstakeProblem(own, 4_500n)).toContain('minimum')
+    expect(partialUnstakeProblem(own, 5_001n)).toContain('more than')
+    expect(partialUnstakeProblem(own, 0n)).not.toBeNull()
+    const delegated = { delegation: { validator: TO, amount: 300n }, ownStake: 0n, minStake: 1_000n }
+    expect(partialUnstakeProblem(delegated, 299n)).toBeNull()
+    expect(partialUnstakeProblem(delegated, 301n)).toContain('delegation')
+  })
+})
+
+describe('speed up', () => {
+  it('asks for 10% more, at least 1 more, and no less than the node asks', () => {
+    expect(speedUpPrice(100n, 1n)).toBe(110n)
+    expect(speedUpPrice(5n, 1n)).toBe(6n)
+    expect(speedUpPrice(1n, 1n)).toBe(2n)
+    expect(speedUpPrice(100n, 500n)).toBe(500n)
+  })
+
+  it('signs the same transaction again at the new price', async () => {
+    const account = accountFromMnemonic(M12)
+    const network = { ...TESTNET, chainId: 100n }
+    const pending = '{"jsonrpc":"2.0","id":1,"result":{"transactions":[' +
+      `{"hash":"0x01","from":"${account.address}","to":"${TO}","value":18446744073709551615,"nonce":3,"kind":"ContractCall",` +
+      `"gas_limit":${CALL_GAS},"gas_price":5,"data":"0x70696e67","status":"pending"}],"replace_bump_percent":10}}`
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const { method } = JSON.parse(init.body as string)
+      return new Response(method === 'thunder_sendTransaction'
+        ? '{"jsonrpc":"2.0","id":1,"result":{"tx_hash":"0x02"}}'
+        : pending)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const [tx] = await fetchPending(network, account.address)
+      expect(tx).toMatchObject({ nonce: 3n, gasPrice: 5n, value: 18446744073709551615n, kind: 'ContractCall' })
+      expect(await speedUp(network, account, tx, speedUpPrice(tx.gasPrice, 1n))).toBe('0x02')
+      const sent = JSON.parse((fetchMock.mock.calls[1] as unknown as [string, RequestInit])[1].body as string)
+      expect(sent.method).toBe('thunder_sendTransaction')
+      // Byte for byte what the wallet signs for that call, at 6 instead of 5.
+      const expected = signTx(account, 100n, 3n, { kind: 'call', to: TO, value: 18446744073709551615n, functionName: 'ping' }, 6n)
+      expect(sent.params.data).toBe(bytesToHex(expected.serialize()))
+      await expect(speedUp(network, account, { ...tx, kind: 'Mystery' }, 6n)).rejects.toThrow('cannot be sped up')
     } finally {
       vi.unstubAllGlobals()
     }

@@ -109,7 +109,27 @@ fn tx_json(
         "logs": outcome.map(|o| o.logs.iter().map(log_json).collect::<Vec<_>>()),
         // The validator a Stake delegates to; null for every other transaction.
         "delegate_to": tx.delegates_to().map(|v| thunder_core::crypto::address_to_hex(&v)),
+        // The validator an Unstake ended a delegation to, from StakingPool's
+        // Undelegate log; null otherwise.
+        "undelegated_from": undelegated_from(tx, outcome).map(|v| thunder_core::crypto::address_to_hex(&v)),
+        // What a partial unstake takes; null for one that takes everything.
+        "unstake_amount": tx.unstake_amount().map(|a| a.to_string()),
     })
+}
+
+fn undelegated_from(
+    tx: &thunder_core::transaction::Transaction,
+    outcome: Option<&thunder_network::node::TxOutcome>,
+) -> Option<thunder_core::crypto::Address> {
+    if tx.kind != TransactionKind::Unstake {
+        return None;
+    }
+    let topic = thunder_core::state::undelegate_topic();
+    outcome?
+        .logs
+        .iter()
+        .find(|log| log.topics.len() == 2 && log.topics[0] == topic)
+        .map(|log| log.topics[1])
 }
 
 /// Largest contract source the RPC compiles. Deployed code is at most about
@@ -230,6 +250,8 @@ pub struct RpcContext {
     /// How much one faucet request may ask for, and how often.
     pub faucet_limits: FaucetLimits,
     pub peer_count: Arc<std::sync::atomic::AtomicUsize>,
+    /// Proxies, besides loopback, whose X-Forwarded-For names the client.
+    pub trusted_proxies: Vec<std::net::IpAddr>,
 }
 
 /// Choices of the node operator for the RPC server.
@@ -246,6 +268,9 @@ pub struct RpcOptions {
     pub cors_origins: Vec<String>,
     /// Number of connected peers, kept up to date by the P2P layer.
     pub peer_count: Arc<std::sync::atomic::AtomicUsize>,
+    /// Proxies, besides loopback, whose X-Forwarded-For names the client
+    /// (e.g. a load balancer on another host).
+    pub trusted_proxies: Vec<std::net::IpAddr>,
 }
 
 // ── Faucet limits ──────────────────────────────────────────────────────────
@@ -265,8 +290,11 @@ pub const FAUCET_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(
 pub struct FaucetLimits {
     /// Largest payout of one request, in nano-THDR.
     pub max_amount: u64,
-    /// How long one address waits between payouts; zero for no wait.
+    /// How long one address, and one client, waits between payouts; zero
+    /// for no wait.
     pub cooldown: std::time::Duration,
+    /// Most nano-THDR the faucet pays out in any hour, to everyone together.
+    pub hourly_budget: u64,
 }
 
 impl Default for FaucetLimits {
@@ -274,8 +302,66 @@ impl Default for FaucetLimits {
         Self {
             max_amount: FAUCET_MAX_AMOUNT,
             cooldown: FAUCET_COOLDOWN,
+            hourly_budget: FAUCET_HOURLY_BUDGET,
         }
     }
+}
+
+/// Default hourly faucet budget: twenty of the largest payouts.
+pub const FAUCET_HOURLY_BUDGET: u64 = 20 * FAUCET_MAX_AMOUNT;
+const FAUCET_BUDGET_WINDOW: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Who is asking, for limits per client. New addresses cost nothing, so a
+/// limit per recipient alone can be dodged; addresses of a network cost
+/// something. An IPv6 client usually holds a whole /64, so that is one
+/// client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClientId(std::net::IpAddr);
+
+impl ClientId {
+    pub fn of(ip: std::net::IpAddr) -> Self {
+        match ip {
+            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => Self(std::net::IpAddr::V4(v4)),
+                None => {
+                    let mut octets = v6.octets();
+                    octets[8..].fill(0);
+                    Self(std::net::IpAddr::V6(octets.into()))
+                }
+            },
+            v4 => Self(v4),
+        }
+    }
+}
+
+/// The client behind a request that came from `peer`. A proxy (loopback,
+/// such as nginx on the same host or ThunderScan's API, or one listed in
+/// `trusted`) passes the client on in X-Forwarded-For; anyone else could
+/// write any address there, so it is only read from those. Each proxy
+/// appends the address it saw: the rightmost one not of a proxy is the
+/// client.
+pub fn client_ip(
+    peer: std::net::IpAddr,
+    forwarded_for: Option<&str>,
+    trusted: &[std::net::IpAddr],
+) -> std::net::IpAddr {
+    let is_proxy = |ip: &std::net::IpAddr| ip.is_loopback() || trusted.contains(ip);
+    if !is_proxy(&peer) {
+        return peer;
+    }
+    let mut client = peer;
+    for hop in forwarded_for.unwrap_or("").rsplit(',') {
+        match hop.trim().parse::<std::net::IpAddr>() {
+            Ok(ip) => {
+                client = ip;
+                if !is_proxy(&ip) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    client
 }
 
 /// nano-THDR as THDR, exactly: 1500000000 → "1.5".
@@ -305,25 +391,43 @@ fn faucet_amount(value: Option<&serde_json::Value>, max: u64) -> Result<u64, ()>
 pub const FAUCET_GLOBAL_MAX_PER_WINDOW: usize = 30;
 pub const FAUCET_GLOBAL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Tracks faucet payouts so the faucet cannot be drained by repeated requests.
+/// Tracks faucet payouts so the faucet cannot be drained by repeated
+/// requests: per recipient, per client, per minute and per hour.
+#[derive(Debug)]
 pub struct FaucetLimiter {
     cooldown: std::time::Duration,
+    hourly_budget: u64,
     last_payout: std::collections::HashMap<thunder_core::crypto::Address, std::time::Instant>,
+    last_client: std::collections::HashMap<ClientId, std::time::Instant>,
     recent: std::collections::VecDeque<std::time::Instant>,
+    /// Payouts of the last hour, oldest first.
+    paid: std::collections::VecDeque<(std::time::Instant, u64)>,
 }
 
 impl Default for FaucetLimiter {
     fn default() -> Self {
-        Self::new(FAUCET_COOLDOWN)
+        Self::new(FaucetLimits::default())
     }
 }
 
+/// A reserved payout, to hand back with `release` if it was not sent.
+#[derive(Debug, Clone, Copy)]
+pub struct FaucetTicket {
+    addr: thunder_core::crypto::Address,
+    client: Option<ClientId>,
+    amount: u64,
+    at: std::time::Instant,
+}
+
 impl FaucetLimiter {
-    pub fn new(cooldown: std::time::Duration) -> Self {
+    pub fn new(limits: FaucetLimits) -> Self {
         Self {
-            cooldown,
+            cooldown: limits.cooldown,
+            hourly_budget: limits.hourly_budget,
             last_payout: Default::default(),
+            last_client: Default::default(),
             recent: Default::default(),
+            paid: Default::default(),
         }
     }
 
@@ -337,12 +441,14 @@ impl FaucetLimiter {
         (elapsed < self.cooldown).then(|| self.cooldown - elapsed)
     }
 
-    /// Record a payout for `addr` if allowed, otherwise explain why not.
-    pub fn try_acquire(
-        &mut self,
-        addr: &thunder_core::crypto::Address,
-        now: std::time::Instant,
-    ) -> Result<(), String> {
+    /// What the faucet can still pay out this hour.
+    pub fn budget_left(&mut self, now: std::time::Instant) -> u64 {
+        self.forget_before(now);
+        let spent: u64 = self.paid.iter().map(|(_, a)| a).sum();
+        self.hourly_budget.saturating_sub(spent)
+    }
+
+    fn forget_before(&mut self, now: std::time::Instant) {
         while let Some(t) = self.recent.front() {
             if now.duration_since(*t) >= FAUCET_GLOBAL_WINDOW {
                 self.recent.pop_front();
@@ -350,8 +456,41 @@ impl FaucetLimiter {
                 break;
             }
         }
+        while let Some((t, _)) = self.paid.front() {
+            if now.duration_since(*t) >= FAUCET_BUDGET_WINDOW {
+                self.paid.pop_front();
+            } else {
+                break;
+            }
+        }
+        let cooldown = self.cooldown;
+        self.last_payout
+            .retain(|_, t| now.duration_since(*t) < cooldown);
+        self.last_client
+            .retain(|_, t| now.duration_since(*t) < cooldown);
+    }
+
+    /// Reserve a payout of `amount` to `addr` for `client` (None for one
+    /// with no network address, such as a call inside the node), or explain
+    /// why not.
+    pub fn try_acquire(
+        &mut self,
+        addr: &thunder_core::crypto::Address,
+        client: Option<ClientId>,
+        amount: u64,
+        now: std::time::Instant,
+    ) -> Result<FaucetTicket, String> {
+        self.forget_before(now);
         if self.recent.len() >= FAUCET_GLOBAL_MAX_PER_WINDOW {
             return Err("Faucet is busy, try again in a minute".to_string());
+        }
+        if amount > self.budget_left(now) {
+            let minutes = self.paid.front().map_or(60, |(t, _)| {
+                (FAUCET_BUDGET_WINDOW - now.duration_since(*t)).as_secs() / 60 + 1
+            });
+            return Err(format!(
+                "The faucet has paid out its hourly budget: try a smaller amount, or again in {minutes} minute(s)"
+            ));
         }
         if let Some(wait) = self.wait_for(addr, now) {
             let minutes = wait.as_secs() / 60 + 1;
@@ -360,19 +499,40 @@ impl FaucetLimiter {
                 minutes
             ));
         }
-        // Drop expired entries so the map cannot grow without bound.
-        let cooldown = self.cooldown;
-        self.last_payout
-            .retain(|_, t| now.duration_since(*t) < cooldown);
+        if let Some(at) = client.and_then(|c| self.last_client.get(&c)) {
+            let minutes = (self.cooldown - now.duration_since(*at)).as_secs() / 60 + 1;
+            return Err(format!(
+                "Faucet cooldown: this network already received coins; try again in {minutes} minute(s)"
+            ));
+        }
         self.last_payout.insert(*addr, now);
+        if let Some(client) = client {
+            self.last_client.insert(client, now);
+        }
         self.recent.push_back(now);
-        Ok(())
+        self.paid.push_back((now, amount));
+        Ok(FaucetTicket {
+            addr: *addr,
+            client,
+            amount,
+            at: now,
+        })
     }
 
     /// Undo a payout reservation (e.g. when the tx was rejected).
-    pub fn release(&mut self, addr: &thunder_core::crypto::Address) {
-        self.last_payout.remove(addr);
+    pub fn release(&mut self, ticket: FaucetTicket) {
+        self.last_payout.remove(&ticket.addr);
+        if let Some(client) = ticket.client {
+            self.last_client.remove(&client);
+        }
         self.recent.pop_back();
+        if let Some(i) = self
+            .paid
+            .iter()
+            .rposition(|&(t, a)| t == ticket.at && a == ticket.amount)
+        {
+            self.paid.remove(i);
+        }
     }
 }
 
@@ -384,13 +544,14 @@ impl RpcContext {
             faucet_enabled: false,
             faucet_limits: FaucetLimits::default(),
             peer_count: Arc::default(),
+            trusted_proxies: Vec::new(),
         }
     }
 
     /// Use these faucet limits from now on; payouts so far are forgotten.
     pub fn set_faucet_limits(&mut self, limits: FaucetLimits) {
         self.faucet_limits = limits;
-        self.faucet = std::sync::Mutex::new(FaucetLimiter::new(limits.cooldown));
+        self.faucet = std::sync::Mutex::new(FaucetLimiter::new(limits));
     }
 }
 
@@ -402,6 +563,16 @@ pub struct RpcHandler;
 impl RpcHandler {
     /// Route a JSON-RPC request to the appropriate handler asynchronously.
     pub async fn handle(request: &JsonRpcRequest, ctx: Arc<RwLock<RpcContext>>) -> JsonRpcResponse {
+        Self::handle_from(request, ctx, None).await
+    }
+
+    /// `handle` for a request from `client`, the network the HTTP server
+    /// saw it come from (None inside the node), for limits per client.
+    pub async fn handle_from(
+        request: &JsonRpcRequest,
+        ctx: Arc<RwLock<RpcContext>>,
+        client: Option<ClientId>,
+    ) -> JsonRpcResponse {
         let context = ctx.read().await;
 
         match request.method.as_str() {
@@ -426,10 +597,8 @@ impl RpcHandler {
                 let p = node.params;
                 // Whether the next block limits delegations, and from how
                 // many validators on: wallets warn before a refused one.
-                let cap_on = node
-                    .upgrades()
-                    .features_at(node.height() + 1)
-                    .contains(thunder_core::upgrades::Feature::ValidatorShareCap);
+                let next = node.upgrades().features_at(node.height() + 1);
+                let cap_on = next.contains(thunder_core::upgrades::Feature::ValidatorShareCap);
                 let share_cap = cap_on.then(|| {
                     let min = thunder_core::state::MIN_VALIDATORS_FOR_SHARE_CAP;
                     serde_json::json!({
@@ -444,6 +613,9 @@ impl RpcHandler {
                         "chain_id": node.chain_id,
                         "network_id": format!("0x{}", hex::encode(node.network_id())),
                         "validator_share_cap": share_cap,
+                        // Whether an Unstake may name an amount (the rest
+                        // stays staked) in the next block.
+                        "partial_unstake": next.contains(thunder_core::upgrades::Feature::PartialUnstake),
                         "params": {
                             "min_stake": p.min_stake.to_string(),
                             "epoch_rounds": p.epoch_rounds,
@@ -764,14 +936,15 @@ impl RpcHandler {
                 };
                 match thunder_core::crypto::address_from_hex(recipient_hex) {
                     Ok(to_addr) => {
-                        if let Err(e) = context
-                            .faucet
-                            .lock()
-                            .unwrap()
-                            .try_acquire(&to_addr, std::time::Instant::now())
-                        {
-                            return JsonRpcResponse::error(request.id, -32005, &e);
-                        }
+                        let ticket = match context.faucet.lock().unwrap().try_acquire(
+                            &to_addr,
+                            client,
+                            requested_amount,
+                            std::time::Instant::now(),
+                        ) {
+                            Ok(ticket) => ticket,
+                            Err(e) => return JsonRpcResponse::error(request.id, -32005, &e),
+                        };
 
                         let mut n = context.node.write().unwrap();
                         let faucet_addr = n.key_pair.address();
@@ -796,7 +969,7 @@ impl RpcHandler {
                                 serde_json::json!({ "tx_hash": format!("0x{}", hash), "amount": requested_amount.to_string() }),
                             ),
                             Err(e) => {
-                                context.faucet.lock().unwrap().release(&to_addr);
+                                context.faucet.lock().unwrap().release(ticket);
                                 JsonRpcResponse::error(request.id, -32001, &e)
                             }
                         }
@@ -835,15 +1008,59 @@ impl RpcHandler {
                 let address = node.key_pair.address();
                 let balance = node.state.read().unwrap().get_balance(&address);
                 let limits = context.faucet_limits;
+                let budget_left = context
+                    .faucet
+                    .lock()
+                    .unwrap()
+                    .budget_left(std::time::Instant::now());
                 JsonRpcResponse::success(
                     request.id,
                     serde_json::json!({
                         "enabled": true,
                         "max_amount": limits.max_amount.to_string(),
                         "cooldown_secs": limits.cooldown.as_secs(),
+                        "hourly_budget": limits.hourly_budget.to_string(),
+                        "budget_left": budget_left.to_string(),
                         "address": thunder_core::crypto::address_to_hex(&address),
                         "balance": balance.to_string(),
                         "wait_secs": wait.map(|w| w.as_secs() + u64::from(w.subsec_nanos() > 0)),
+                    }),
+                )
+            }
+
+            // One address's waiting transactions, in nonce order, with their
+            // data: what a wallet needs to sign a replacement that pays more
+            // (same nonce, a higher gas price).
+            "thunder_getPendingTransactions" => {
+                let Some(address) = request
+                    .params
+                    .get("address")
+                    .and_then(|v| v.as_str())
+                    .and_then(|hex| thunder_core::crypto::address_from_hex(hex).ok())
+                else {
+                    return JsonRpcResponse::error(request.id, -32602, "invalid address");
+                };
+                let pending: Vec<thunder_core::transaction::Transaction> = {
+                    let node = context.node.read().unwrap();
+                    let first = node.state.read().unwrap().get_account(&address).nonce;
+                    (first..)
+                        .map_while(|nonce| node.mempool.get_by_nonce(&address, nonce))
+                        .map(|(_, tx)| tx.clone())
+                        .collect()
+                };
+                let transactions: Vec<serde_json::Value> = pending
+                    .iter()
+                    .map(|tx| {
+                        let mut json = tx_json(tx, None, None);
+                        json["data"] = serde_json::json!(format!("0x{}", hex::encode(&tx.data)));
+                        json
+                    })
+                    .collect();
+                JsonRpcResponse::success(
+                    request.id,
+                    serde_json::json!({
+                        "transactions": transactions,
+                        "replace_bump_percent": thunder_network::node::REPLACE_PRICE_BUMP_PERCENT,
                     }),
                 )
             }
@@ -1403,6 +1620,7 @@ struct Counters {
 /// JSON-RPC error instead of a plain-text HTTP rejection.
 async fn rpc_endpoint(
     State(state): State<ServerState>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -1436,7 +1654,15 @@ async fn rpc_endpoint(
     // A panic here (a bug, or node state left unusable by an earlier panic)
     // becomes an error the caller can read, not a dropped connection.
     let id = request.id;
-    match std::panic::AssertUnwindSafe(RpcHandler::handle(&request, state.ctx))
+    let client = match peer {
+        Some(axum::Extension(axum::extract::ConnectInfo(addr))) => {
+            let forwarded = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
+            let trusted = state.ctx.read().await.trusted_proxies.clone();
+            Some(ClientId::of(client_ip(addr.ip(), forwarded, &trusted)))
+        }
+        None => None,
+    };
+    match std::panic::AssertUnwindSafe(RpcHandler::handle_from(&request, state.ctx, client))
         .catch_unwind()
         .await
     {
@@ -1695,14 +1921,16 @@ pub async fn start_server(
     let mut context = RpcContext::new(shared_node);
     context.faucet_enabled = options.faucet;
     context.set_faucet_limits(options.faucet_limits);
+    context.trusted_proxies = options.trusted_proxies.clone();
     context.peer_count = options.peer_count.clone();
     let context = Arc::new(RwLock::new(context));
     let cors = cors_layer(&options.cors_origins)?;
     if options.faucet {
         tracing::warn!(
-            "Faucet enabled: anyone who reaches the RPC can request this node's coins (up to {} THDR, every {} min per address)",
+            "Faucet enabled: anyone who reaches the RPC can request this node's coins (up to {} THDR, every {} min per address and per client, at most {} THDR an hour in all)",
             thdr(options.faucet_limits.max_amount),
-            options.faucet_limits.cooldown.as_secs() / 60
+            options.faucet_limits.cooldown.as_secs() / 60,
+            thdr(options.faucet_limits.hourly_budget)
         );
     }
 
@@ -1715,7 +1943,11 @@ pub async fn start_server(
     }
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("Starting Thunder JSON-RPC node on http://{} ⚡", addr);
-    axum::serve(listener, router(context, cors)).await
+    axum::serve(
+        listener,
+        router(context, cors).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
@@ -1797,6 +2029,70 @@ mod tests {
         let req = make_request("thunder_nodeStatus", serde_json::json!({}));
         let status = RpcHandler::handle(&req, ctx).await.result.unwrap();
         assert_eq!(status["network_id"], network_id);
+    }
+
+    #[tokio::test]
+    async fn test_pending_transactions_come_with_what_a_replacement_needs() {
+        use thunder_core::crypto::KeyPair;
+        let ctx = get_ctx().await;
+        let user = KeyPair::generate();
+        let sent = {
+            let c = ctx.read().await;
+            let mut node = c.node.write().unwrap();
+            node.state.write().unwrap().set_account(
+                &user.address(),
+                thunder_core::state::Account::with_balance(10_000_000),
+            );
+            let chain_id = node.chain_id;
+            let mut sent = Vec::new();
+            for nonce in 0..2 {
+                let mut tx = thunder_core::transaction::Transaction::new_call(
+                    chain_id,
+                    nonce,
+                    user.address(),
+                    [7; 32],
+                    0,
+                    vec![0xab, nonce as u8],
+                    50_000,
+                    5,
+                );
+                tx.sign(&user);
+                node.add_transaction(tx.clone()).unwrap();
+                sent.push(tx);
+            }
+            sent
+        };
+        let address = thunder_core::crypto::address_to_hex(&user.address());
+        let req = make_request(
+            "thunder_getPendingTransactions",
+            serde_json::json!({ "address": address }),
+        );
+        let res = RpcHandler::handle(&req, ctx.clone()).await.result.unwrap();
+        let txs = res["transactions"].as_array().unwrap();
+        assert_eq!(txs.len(), 2);
+        for (json, tx) in txs.iter().zip(&sent) {
+            assert_eq!(json["nonce"], tx.nonce);
+            assert_eq!(json["gas_price"], 5);
+            assert_eq!(json["data"], format!("0x{}", hex::encode(&tx.data)));
+            assert_eq!(json["status"], "pending");
+        }
+        assert_eq!(res["replace_bump_percent"], 10);
+        // Taken out again: the shared node must not keep making blocks for it.
+        {
+            let c = ctx.read().await;
+            let mut node = c.node.write().unwrap();
+            for tx in &sent {
+                node.mempool.remove(&tx.hash());
+            }
+        }
+        let bad = make_request(
+            "thunder_getPendingTransactions",
+            serde_json::json!({ "address": "0x12" }),
+        );
+        assert_eq!(
+            RpcHandler::handle(&bad, ctx).await.error.unwrap().code,
+            -32602
+        );
     }
 
     #[tokio::test]
@@ -2071,6 +2367,30 @@ mod tests {
         // A validator's own stake delegates to nobody.
         let own = Transaction::new_stake(100, 0, [1; 32], [2; 32], 5, 0, 50_000, 1);
         assert!(tx_json(&own, None, None)["delegate_to"].is_null());
+
+        // An unstake that ended a delegation names its validator, from the
+        // Undelegate log; one that did not, or another kind, names none.
+        let mut unstake = own.clone();
+        unstake.kind = TransactionKind::Unstake;
+        let outcome = |logs| thunder_network::node::TxOutcome {
+            success: true,
+            gas_used: 1,
+            fee: 1,
+            error: None,
+            logs,
+        };
+        let log = thunder_core::state::Log {
+            address: [2; 32],
+            topics: vec![thunder_core::state::undelegate_topic(), validator],
+            data: [0; 32],
+        };
+        let json = tx_json(&unstake, None, Some(&outcome(vec![log.clone()])));
+        assert_eq!(
+            json["undelegated_from"],
+            thunder_core::crypto::address_to_hex(&validator)
+        );
+        assert!(tx_json(&unstake, None, Some(&outcome(vec![])))["undelegated_from"].is_null());
+        assert!(tx_json(&own, None, Some(&outcome(vec![log])))["undelegated_from"].is_null());
     }
 
     #[tokio::test]
@@ -2245,23 +2565,104 @@ mod tests {
         let mut limiter = FaucetLimiter::default();
         let now = std::time::Instant::now();
         let a = [1u8; 32];
-        assert!(limiter.try_acquire(&a, now).is_ok());
+        assert!(limiter.try_acquire(&a, None, 1, now).is_ok());
         // Same address within cooldown is refused.
-        assert!(limiter.try_acquire(&a, now).is_err());
+        assert!(limiter.try_acquire(&a, None, 1, now).is_err());
         // After cooldown it is allowed again.
-        assert!(limiter.try_acquire(&a, now + FAUCET_COOLDOWN).is_ok());
+        assert!(limiter
+            .try_acquire(&a, None, 1, now + FAUCET_COOLDOWN)
+            .is_ok());
 
         // Global cap per window.
         let mut limiter = FaucetLimiter::default();
         for i in 0..FAUCET_GLOBAL_MAX_PER_WINDOW {
             let mut addr = [0u8; 32];
             addr[..8].copy_from_slice(&(i as u64).to_le_bytes());
-            assert!(limiter.try_acquire(&addr, now).is_ok());
+            assert!(limiter.try_acquire(&addr, None, 1, now).is_ok());
         }
-        assert!(limiter.try_acquire(&[0xffu8; 32], now).is_err());
+        assert!(limiter.try_acquire(&[0xffu8; 32], None, 1, now).is_err());
         assert!(limiter
-            .try_acquire(&[0xffu8; 32], now + FAUCET_GLOBAL_WINDOW)
+            .try_acquire(&[0xffu8; 32], None, 1, now + FAUCET_GLOBAL_WINDOW)
             .is_ok());
+    }
+
+    #[test]
+    fn test_new_addresses_do_not_dodge_the_faucet_limits() {
+        let now = std::time::Instant::now();
+        let ip = |s: &str| Some(ClientId::of(s.parse().unwrap()));
+        let mut limiter = FaucetLimiter::default();
+        // One client, a fresh address each time: only the first is paid.
+        assert!(limiter
+            .try_acquire(&[1; 32], ip("203.0.113.7"), 1, now)
+            .is_ok());
+        let err = limiter
+            .try_acquire(&[2; 32], ip("203.0.113.7"), 1, now)
+            .unwrap_err();
+        assert!(err.contains("network"), "{err}");
+        // An IPv6 client holds its whole /64.
+        assert!(limiter
+            .try_acquire(&[3; 32], ip("2001:db8::1"), 1, now)
+            .is_ok());
+        assert!(limiter
+            .try_acquire(&[4; 32], ip("2001:db8::ffff:2"), 1, now)
+            .is_err());
+        assert!(limiter
+            .try_acquire(&[5; 32], ip("2001:db8:0:1::1"), 1, now)
+            .is_ok());
+        // A payout that was not sent hands its place back.
+        let ticket = limiter
+            .try_acquire(&[6; 32], ip("198.51.100.1"), 1, now)
+            .unwrap();
+        limiter.release(ticket);
+        assert!(limiter
+            .try_acquire(&[6; 32], ip("198.51.100.1"), 1, now)
+            .is_ok());
+
+        // Everyone together stays within the hourly budget.
+        let mut limiter = FaucetLimiter::new(FaucetLimits {
+            max_amount: 10,
+            cooldown: std::time::Duration::ZERO,
+            hourly_budget: 25,
+        });
+        for i in 0..2u8 {
+            assert!(limiter.try_acquire(&[i; 32], None, 10, now).is_ok());
+        }
+        assert_eq!(limiter.budget_left(now), 5);
+        let err = limiter.try_acquire(&[9; 32], None, 10, now).unwrap_err();
+        assert!(err.contains("hourly budget"), "{err}");
+        assert!(limiter.try_acquire(&[9; 32], None, 5, now).is_ok());
+        let later = now + std::time::Duration::from_secs(3600);
+        assert_eq!(limiter.budget_left(later), 25);
+    }
+
+    #[test]
+    fn test_the_client_is_read_from_proxies_only() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let lb = ip("10.0.0.5");
+        // Straight from the internet: a forged header is ignored.
+        assert_eq!(
+            client_ip(ip("203.0.113.7"), Some("1.2.3.4"), &[]),
+            ip("203.0.113.7")
+        );
+        // Through nginx on this host, or a trusted load balancer.
+        assert_eq!(
+            client_ip(ip("127.0.0.1"), Some("203.0.113.7"), &[]),
+            ip("203.0.113.7")
+        );
+        assert_eq!(client_ip(lb, Some("203.0.113.7"), &[lb]), ip("203.0.113.7"));
+        // The client wrote its own header first; proxies appended theirs.
+        assert_eq!(
+            client_ip(
+                ip("127.0.0.1"),
+                Some("1.2.3.4, 203.0.113.7, 10.0.0.5"),
+                &[lb]
+            ),
+            ip("203.0.113.7")
+        );
+        // An untrusted host's header counts for nothing.
+        assert_eq!(client_ip(lb, Some("203.0.113.7"), &[]), lb);
+        // No header from a local process: the local machine is the client.
+        assert_eq!(client_ip(ip("127.0.0.1"), None, &[]), ip("127.0.0.1"));
     }
 
     #[tokio::test]
@@ -2321,7 +2722,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let origins: Vec<String> = origins.iter().map(|o| o.to_string()).collect();
-        let app = router(get_ctx().await, cors_layer(&origins).unwrap());
+        let app = router(get_ctx().await, cors_layer(&origins).unwrap())
+            .into_make_service_with_connect_info::<SocketAddr>();
         tokio::spawn(async move { axum::serve(listener, app).await });
         addr
     }
@@ -2455,6 +2857,7 @@ mod tests {
         ctx.write().await.set_faucet_limits(FaucetLimits {
             max_amount: 2_500_000_000,
             cooldown: std::time::Duration::ZERO,
+            hourly_budget: FAUCET_HOURLY_BUDGET,
         });
         let to = |b: &str| format!("0x{}", b.repeat(32));
         let ask = |address: String, amount: serde_json::Value| {

@@ -153,6 +153,22 @@ enum NodeCommands {
         /// (a cap of 30 payouts a minute across all addresses still applies).
         #[arg(long, default_value_t = 60, value_name = "MINUTES")]
         faucet_cooldown: u64,
+        /// Most THDR the faucet pays out per hour, to everyone together.
+        /// One client (IP address, or IPv6 /64) is also paid at most once
+        /// per cooldown, whatever address it asks for.
+        #[arg(long, default_value = "20000", value_name = "THDR")]
+        faucet_hourly: String,
+        /// Address of a proxy (a load balancer on another host) whose
+        /// X-Forwarded-For header names the client, for the faucet's limits
+        /// per client. Loopback (nginx on this host) is always trusted.
+        /// Can be repeated.
+        #[arg(long = "rpc-trusted-proxy", value_name = "IP")]
+        rpc_trusted_proxies: Vec<std::net::IpAddr>,
+        /// Transactions one sender may have waiting in this node's mempool
+        /// (1 to 1000). Raise it for an exchange or a service that sends
+        /// many at once.
+        #[arg(long, default_value_t = thunder_network::node::MAX_PENDING_PER_SENDER, value_name = "COUNT")]
+        max_pending_per_sender: usize,
         /// Web origin whose pages may call the RPC from a browser, such as
         /// https://explorer.example. Can be repeated; "*" allows every site.
         /// By default no web page can; browser extensions are not affected.
@@ -802,6 +818,9 @@ fn main() {
                 faucet,
                 faucet_max,
                 faucet_cooldown,
+                faucet_hourly,
+                rpc_trusted_proxies,
+                max_pending_per_sender,
                 rpc_cors_origins,
             } => {
                 // Checked before anything starts, so a typo cannot leave a
@@ -816,6 +835,13 @@ fn main() {
                         cooldown: std::time::Duration::from_secs(
                             faucet_cooldown.saturating_mul(60),
                         ),
+                        hourly_budget: match parse_thdr(&faucet_hourly) {
+                            Ok(budget) if budget >= max_amount => budget,
+                            _ => {
+                                eprintln!("  ❌ --faucet-hourly must be an amount of THDR at least --faucet-max");
+                                std::process::exit(2);
+                            }
+                        },
                     },
                 };
 
@@ -911,13 +937,17 @@ fn main() {
                 let config = NodeConfig {
                     data_dir: data_dir.clone(),
                 };
-                let node = match Node::open(key_pair, config, &genesis) {
+                let mut node = match Node::open(key_pair, config, &genesis) {
                     Ok(node) => node,
                     Err(e) => {
                         eprintln!("  ❌ Cannot open {}: {}", data_dir, e);
                         std::process::exit(1);
                     }
                 };
+                if let Err(e) = node.set_max_pending_per_sender(max_pending_per_sender) {
+                    eprintln!("  ❌ --max-pending-per-sender: {e}");
+                    std::process::exit(2);
+                }
 
                 let network_id = hex_id(&node.network_id());
                 println!("  Status       : ✅ Node ready");
@@ -993,6 +1023,7 @@ fn main() {
                         faucet_limits,
                         cors_origins: rpc_cors_origins,
                         peer_count,
+                        trusted_proxies: rpc_trusted_proxies,
                     },
                 ));
                 if let Err(e) = served {

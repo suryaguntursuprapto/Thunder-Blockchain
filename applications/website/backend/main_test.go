@@ -37,6 +37,8 @@ type fakeNode struct {
 	network byte
 	// Answer like a node from before delegation existed.
 	noDelegation bool
+	// X-Forwarded-For of the last call of each method.
+	forwarded map[string]string
 }
 
 // switchNetwork makes the node answer for another network, as when a testnet
@@ -65,6 +67,10 @@ func (f *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.params = map[string]map[string]any{}
 	}
 	f.params[req.Method] = req.Params
+	if f.forwarded == nil {
+		f.forwarded = map[string]string{}
+	}
+	f.forwarded[req.Method] = r.Header.Get("X-Forwarded-For")
 	network, noDelegation := f.network, f.noDelegation
 	f.mu.Unlock()
 	if network == 0 {
@@ -459,6 +465,14 @@ func TestFaucetPassesTheExactAmountToTheNode(t *testing.T) {
 	}
 	if _, sent := node.params["thunder_requestFaucet"]["amount"]; sent {
 		t.Fatal("an amount was made up for the node")
+	}
+	// The node limits each visitor, so it is told who asked; the API's own
+	// calls name nobody.
+	if got := node.forwarded["thunder_requestFaucet"]; got == "" || strings.Contains(got, ",") {
+		t.Fatalf("faucet request forwarded for %q", got)
+	}
+	if got := node.forwarded["thunder_faucetInfo"]; got != "" {
+		t.Fatalf("an API call was forwarded for %q", got)
 	}
 	if code, body := do(t, app, "POST", "/api/faucet", `{"address":"`+address+`","amount":"1.5e3"}`); code != 400 || !strings.Contains(body, "9 decimals") {
 		t.Fatalf("bad amount: %d %s", code, body)

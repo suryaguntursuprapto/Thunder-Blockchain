@@ -227,6 +227,35 @@ impl Transaction {
         }
     }
 
+    /// Create a new **unsigned** partial unstake: `amount` of the sender's
+    /// own stake, or of its delegation, starts unbonding and the rest stays
+    /// staked. Needs `Feature::PartialUnstake`; before it, any Unstake takes
+    /// everything.
+    pub fn new_partial_unstake(
+        chain_id: u64,
+        nonce: u64,
+        from: Address,
+        to: Address,
+        amount: u64,
+        gas_limit: u64,
+        gas_price: u64,
+    ) -> Self {
+        Self {
+            data: [PARTIAL_UNSTAKE_TAG.as_slice(), &amount.to_le_bytes()].concat(),
+            ..Self::new_unstake(chain_id, nonce, from, to, gas_limit, gas_price)
+        }
+    }
+
+    /// How much a partial unstake takes; None for an Unstake that takes all,
+    /// and for every other kind.
+    pub fn unstake_amount(&self) -> Option<u64> {
+        if self.kind != TransactionKind::Unstake {
+            return None;
+        }
+        let amount = self.data.strip_prefix(PARTIAL_UNSTAKE_TAG.as_slice())?;
+        Some(u64::from_le_bytes(amount.try_into().ok()?))
+    }
+
     /// Record of unbonded stake the chain pays back to `to`. `nonce` is the
     /// block height, so every release has its own hash.
     pub fn new_stake_release(chain_id: u64, nonce: u64, to: Address, amount: u64) -> Self {
@@ -394,6 +423,8 @@ pub const CALL_DATA_GAS_PER_BYTE: u64 = 16;
 pub const CODE_GAS_PER_BYTE: u64 = 200;
 /// Most data a stake or unstake may carry.
 pub const MAX_STAKE_DATA_BYTES: usize = 32;
+/// A partial unstake's data: this, then the amount as a u64, little-endian.
+pub const PARTIAL_UNSTAKE_TAG: &[u8; 8] = b"withdraw";
 
 /// A transaction whose signature has been checked. Only `check` makes one,
 /// so code holding it can skip the check (and do it before taking a lock).

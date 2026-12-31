@@ -372,6 +372,7 @@ impl Genesis {
             base_fee: thunder_core::fees::MIN_BASE_FEE,
             // Genesis stakes are no delegations.
             share_cap_total: None,
+            min_stake: 0,
         };
         let mut transactions = Vec::new();
 

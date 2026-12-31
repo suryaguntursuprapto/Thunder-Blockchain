@@ -74,6 +74,11 @@ export function TxPage() {
                 </Row>
               )}
               <Row label="Value"><Amount nano={t.value} decimals={9} /></Row>
+              {t.unstake_amount && (
+                <Row label="Unstaked" hint="A partial unstake: this much starts unbonding, the rest stays staked">
+                  <Amount nano={t.unstake_amount} decimals={9} />
+                </Row>
+              )}
               {t.fee !== null ? (
                 <Row label="Fee"><span><Amount nano={t.fee} decimals={9} /><span className="ts-faint"> · {count(t.gas_used)} of {count(t.gas_limit)} gas</span></span></Row>
               ) : !isSystemKind(t.kind) && (

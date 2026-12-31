@@ -458,7 +458,10 @@ func (s *server) routes(app *fiber.App) {
 			return c.Status(400).JSON(fiber.Map{"error": "Invalid address"})
 		}
 		params["address"] = address
-		raw, err := s.node.call("thunder_requestFaucet", params)
+		// The visitor, as the API sees it (behind THUNDER_TRUSTED_PROXIES,
+		// the forwarded address): the node's per-client limit applies to
+		// them, not to the API's own address.
+		raw, err := s.node.callFor(c.IP(), "thunder_requestFaucet", params)
 		if err != nil {
 			return fail(c, err)
 		}

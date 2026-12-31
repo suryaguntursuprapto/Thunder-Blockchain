@@ -24,6 +24,10 @@ export interface Tx {
   error: string | null
   /** The validator a Stake delegates to; null (or absent, from older nodes) otherwise. */
   delegate_to?: string | null
+  /** The validator an Unstake ended a delegation to. */
+  undelegated_from?: string | null
+  /** What a partial unstake takes, nano-THDR; null when it takes everything. */
+  unstake_amount?: string | null
 }
 
 export interface Block {
