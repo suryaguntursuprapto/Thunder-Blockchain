@@ -164,16 +164,23 @@ func sendRaw(c *fiber.Ctx, raw json.RawMessage) error {
 	return c.Send(raw)
 }
 
+// currentHeight returns the node's tip. It also notices when the node now
+// serves another network (a reset testnet, or the RPC URL pointed at another
+// chain): blocks cached from the old network would otherwise be shown for it.
 func (s *server) currentHeight() (uint64, error) {
-	raw, err := s.height.get(func() (json.RawMessage, error) { return s.node.call("thunder_blockNumber", nil) })
+	raw, err := s.height.get(func() (json.RawMessage, error) { return s.node.call("thunder_nodeStatus", nil) })
 	if err != nil {
 		return 0, err
 	}
 	var h struct {
-		Height uint64 `json:"height"`
+		Height    uint64 `json:"height"`
+		NetworkID string `json:"network_id"`
 	}
 	if err := json.Unmarshal(raw, &h); err != nil {
 		return 0, err
+	}
+	if s.blocks.useNetwork(h.NetworkID) {
+		log.Printf("node now serves network %s: cached blocks dropped", h.NetworkID)
 	}
 	return h.Height, nil
 }

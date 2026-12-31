@@ -110,11 +110,27 @@ func (m *memo) get(fetch func() (json.RawMessage, error)) (json.RawMessage, erro
 }
 
 // blockCache holds blocks below the tip. Those are final, so they never
-// change and need no expiry.
+// change and need no expiry, as long as the node stays on the same network:
+// heights are only meaningful within one network.
 type blockCache struct {
-	mu     sync.Mutex
-	max    int
-	blocks map[uint64]json.RawMessage
+	mu      sync.Mutex
+	max     int
+	network string
+	blocks  map[uint64]json.RawMessage
+}
+
+// useNetwork records the network the node serves. When it differs from the
+// one the cached blocks came from, they are dropped; it reports whether so.
+func (c *blockCache) useNetwork(id string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if id == c.network {
+		return false
+	}
+	changed := c.network != "" || len(c.blocks) > 0
+	c.network = id
+	clear(c.blocks)
+	return changed
 }
 
 func newBlockCache(max int) *blockCache {

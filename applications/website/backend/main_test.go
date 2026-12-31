@@ -33,6 +33,16 @@ type fakeNode struct {
 	goodSource string
 	// Parameters of the last call of each method.
 	params map[string]map[string]any
+	// Byte the network id and block hashes are made of; 0 means 0x5b.
+	network byte
+}
+
+// switchNetwork makes the node answer for another network, as when a testnet
+// is reset behind the same RPC URL.
+func (f *fakeNode) switchNetwork(b byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.network = b
 }
 
 func (f *fakeNode) count(method string) int {
@@ -53,16 +63,21 @@ func (f *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.params = map[string]map[string]any{}
 	}
 	f.params[req.Method] = req.Params
+	network := f.network
 	f.mu.Unlock()
+	if network == 0 {
+		network = 0x5b
+	}
+	networkID := "0x" + strings.Repeat(fmt.Sprintf("%02x", network), 32)
 	result := ""
 	switch req.Method {
 	case "thunder_blockNumber":
 		result = `{"height":30}`
 	case "thunder_getBlock":
 		h := uint64(req.Params["height"].(float64))
-		result = fmt.Sprintf(`{"height":%d,"transactions":[{"hash":"0x%02x","value":"%s"}]}`, h, h, bigValue)
+		result = fmt.Sprintf(`{"height":%d,"network":"%s","transactions":[{"hash":"0x%02x","value":"%s"}]}`, h, networkID, h, bigValue)
 	case "thunder_nodeStatus":
-		result = `{"chain_id":4242,"network_id":"0x` + strings.Repeat("5b", 32) + `","height":30,"epoch":2,"round":7,"mempool":1,"peers":3,"committee_size":2}`
+		result = `{"chain_id":4242,"network_id":"` + networkID + `","height":30,"epoch":2,"round":7,"mempool":1,"peers":3,"committee_size":2}`
 	case "thunder_getValidators":
 		result = `{"validators":[{"stake":"9007199254740993"},{"stake":"1"}],"epoch":2,"slashed":["0xaa"]}`
 	case "thunder_getSystemInfo":
@@ -214,8 +229,47 @@ func TestLatestBlocksAreExactAndCached(t *testing.T) {
 	if got := node.count("thunder_getBlock"); got > 35 {
 		t.Errorf("%d block calls for 5 requests", got)
 	}
-	if got := node.count("thunder_blockNumber"); got != 1 {
+	if got := node.count("thunder_nodeStatus"); got != 1 {
 		t.Errorf("%d height calls, want 1", got)
+	}
+}
+
+// Heights only mean something within one network: when the node behind the
+// URL is reset, the explorer must stop showing the old network's blocks.
+func TestCachedBlocksAreDroppedWhenTheNetworkChanges(t *testing.T) {
+	app, s, node := withNode(t)
+	networkOf := func(height int) string {
+		t.Helper()
+		code, body := do(t, app, "GET", fmt.Sprintf("/api/block/%d", height), "")
+		if code != 200 {
+			t.Fatalf("got %d %s", code, body)
+		}
+		var b struct {
+			Network string `json:"network"`
+		}
+		if err := json.Unmarshal([]byte(body), &b); err != nil {
+			t.Fatal(err)
+		}
+		return b.Network
+	}
+	old := networkOf(3)
+	if again := networkOf(3); again != old {
+		t.Fatalf("cached block changed: %s then %s", old, again)
+	}
+	before := node.count("thunder_getBlock")
+
+	node.switchNetwork(0x77)
+	time.Sleep(1100 * time.Millisecond) // the height is remembered for a second
+	want := "0x" + strings.Repeat("77", 32)
+	if got := networkOf(3); got != want {
+		t.Fatalf("block 3 still from %s after the reset, want %s", got, want)
+	}
+	if node.count("thunder_getBlock") == before {
+		t.Error("block 3 was not fetched again from the new network")
+	}
+	// The same network again: the cache is kept.
+	if s.blocks.useNetwork(want) {
+		t.Error("the cache was dropped without a change of network")
 	}
 }
 
