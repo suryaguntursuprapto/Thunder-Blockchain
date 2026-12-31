@@ -118,11 +118,16 @@ export function parseAddress(text: string): Uint8Array {
 }
 
 export interface TxRequest {
-  kind: 'transfer' | 'call' | 'stake'
+  /** stake: a validator's own stake. delegate: stake on behalf of
+   *  `validator`. unstake: all of the sender's stake and delegation leave. */
+  kind: 'transfer' | 'call' | 'stake' | 'delegate' | 'unstake'
+  /** The recipient; for staking kinds, the StakingPool contract. */
   to: string
   value: bigint
   /** Contract function to run, for kind 'call'. */
   functionName?: string
+  /** The validator to delegate to, for kind 'delegate'. */
+  validator?: string
 }
 
 export const gasLimitFor = (kind: TxRequest['kind']) => (kind === 'transfer' ? TRANSFER_GAS : CALL_GAS)
@@ -147,6 +152,9 @@ const KINDS = {
   transfer: TransactionKind.Transfer,
   call: TransactionKind.ContractCall,
   stake: TransactionKind.Stake,
+  // A delegation is a Stake whose data names the validator.
+  delegate: TransactionKind.Stake,
+  unstake: TransactionKind.Unstake,
 }
 
 /** Build and sign on this device. The private key never leaves the wallet. */
@@ -155,6 +163,11 @@ export function signTx(account: Account, chainId: bigint, nonce: bigint, req: Tx
   let data = new Uint8Array(0)
   if (req.kind === 'call') data = new TextEncoder().encode(req.functionName ?? '')
   if (req.kind === 'stake') data = new Uint8Array(4) // lock duration in days, u32 LE: none
+  if (req.kind === 'delegate') data = parseAddress(req.validator ?? '')
+  if (req.kind === 'unstake') {
+    if (req.value !== 0n) throw new Error('An unstake carries no amount')
+    data = new TextEncoder().encode('withdraw_all')
+  }
   const tx = new Transaction(
     chainId, nonce, signer.address, parseAddress(req.to), req.value, data,
     gasLimitFor(req.kind), gasPrice, KINDS[req.kind],
@@ -173,6 +186,90 @@ export async function sendTx(network: Network, account: Account, req: TxRequest,
   const tx = signTx(account, network.chainId, BigInt(nonce), req, price)
   const res = await rpc<{ tx_hash: string }>(network, 'thunder_sendTransaction', { data: bytesToHex(tx.serialize()) })
   return res.tx_hash
+}
+
+// ── Staking and delegation ─────────────────────────────────────────────────
+
+export interface ValidatorInfo {
+  address: string
+  /** Its own stake and what is delegated to it: its vote. nano-THDR. */
+  stake: bigint
+  delegated: bigint
+  /** Votes in the current epoch. */
+  inCommittee: boolean
+}
+
+export interface StakingInfo {
+  validators: ValidatorInfo[]
+  /** This account's own stake (as a validator). */
+  ownStake: bigint
+  /** Whom this account delegates to, and what its shares are worth now. */
+  delegation: { validator: string; amount: bigint } | null
+  /** Unstaked coins of this account not paid out yet. */
+  unbonding: { amount: bigint; releaseEpoch: number }[]
+  epoch: number
+  commissionPercent: number
+  slashPercent: number
+  unbondingEpochs: number
+  minStake: bigint
+  /** The StakingPool contract, which every staking transaction goes to. */
+  pool: string
+}
+
+interface ValidatorsResponse {
+  validators?: { address: string; stake: number | string; delegated?: number | string; in_committee?: boolean }[]
+  unbonding?: { address: string; amount: number | string; release_epoch: number }[]
+  epoch?: number
+}
+
+interface SystemInfoResponse {
+  params?: {
+    min_stake?: number | string
+    slash_percent?: number
+    unbonding_epochs?: number
+    delegation_commission_percent?: number
+  }
+  system_contracts?: { StakingPool?: string }
+}
+
+interface DelegationResponse {
+  delegation?: { validator: string; amount: number | string } | null
+  commission_percent?: number
+}
+
+const sameAddress = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
+
+/** Everything the staking page shows, for `address`. */
+export async function fetchStaking(network: Network, address: string): Promise<StakingInfo> {
+  const [vals, info, mine] = await Promise.all([
+    rpc<ValidatorsResponse>(network, 'thunder_getValidators'),
+    rpc<SystemInfoResponse>(network, 'thunder_getSystemInfo'),
+    rpc<DelegationResponse>(network, 'thunder_getDelegation', { address }),
+  ])
+  const validators: ValidatorInfo[] = (vals.validators ?? []).map(v => ({
+    address: v.address,
+    stake: BigInt(v.stake),
+    delegated: BigInt(v.delegated ?? 0),
+    inCommittee: v.in_committee ?? false,
+  }))
+  const me = validators.find(v => sameAddress(v.address, address))
+  const p = info.params ?? {}
+  return {
+    validators,
+    ownStake: me ? me.stake - me.delegated : 0n,
+    delegation: mine.delegation
+      ? { validator: mine.delegation.validator, amount: BigInt(mine.delegation.amount) }
+      : null,
+    unbonding: (vals.unbonding ?? [])
+      .filter(u => sameAddress(u.address, address))
+      .map(u => ({ amount: BigInt(u.amount), releaseEpoch: u.release_epoch })),
+    epoch: vals.epoch ?? 0,
+    commissionPercent: mine.commission_percent ?? p.delegation_commission_percent ?? 0,
+    slashPercent: p.slash_percent ?? 0,
+    unbondingEpochs: p.unbonding_epochs ?? 0,
+    minStake: BigInt(p.min_stake ?? 0),
+    pool: info.system_contracts?.StakingPool ?? '',
+  }
 }
 
 export interface HistoryEntry {

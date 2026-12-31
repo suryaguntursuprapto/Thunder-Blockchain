@@ -5,7 +5,7 @@ import { Wallet } from '@thunder-sdk/wallet'
 import { parseJsonExact } from '@thunder-sdk/json'
 import { formatAmount, parseAmount } from '../lib/amount'
 import {
-  checkServiceUrl, explorerTxUrl, fetchHistory, loadTestnet, permissionFor, resetTestnet, saveTestnet, signTx, parseAddress, TESTNET,
+  checkServiceUrl, explorerTxUrl, fetchHistory, fetchStaking, loadTestnet, permissionFor, resetTestnet, saveTestnet, signTx, parseAddress, TESTNET,
 } from '../lib/chain'
 import { connectSite, connectedAddress, connectedSites, disconnectAddress, disconnectSite, parseDappTx } from '../lib/dapp'
 import { localKv, sessionKv } from '../lib/kv'
@@ -76,6 +76,22 @@ describe('transactions', () => {
   it.each([['transfer', 0, 0], ['call', 1, 4], ['stake', 3, 4]] as const)('encodes %s on the wire', (kind, index, dataLength) => {
     const tx = signTx(account, 100n, 0n, { kind, to: TO, value: 1n, functionName: 'ping' })
     expect(tx.serialize()[KIND_OFFSET + dataLength]).toBe(index)
+  })
+
+  it('names the validator in a delegation and carries no amount in an unstake', () => {
+    const validator = '0x' + 'cd'.repeat(32)
+    const delegation = signTx(account, 100n, 0n, { kind: 'delegate', to: TO, value: 9n, validator })
+    expect(delegation.kind).toBe(3) // Stake
+    expect('0x' + bytesToHex(delegation.data)).toBe(validator)
+    expect(delegation.value).toBe(9n)
+    // The node reads a 32-byte stake as a delegation: a bad address must not get there.
+    expect(() => signTx(account, 100n, 0n, { kind: 'delegate', to: TO, value: 9n, validator: '0x12' })).toThrow()
+    expect(() => signTx(account, 100n, 0n, { kind: 'delegate', to: TO, value: 9n })).toThrow()
+
+    const unstake = signTx(account, 100n, 1n, { kind: 'unstake', to: TO, value: 0n })
+    expect(unstake.kind).toBe(4) // Unstake
+    expect(new TextDecoder().decode(unstake.data)).toBe('withdraw_all')
+    expect(() => signTx(account, 100n, 1n, { kind: 'unstake', to: TO, value: 1n })).toThrow()
   })
 
   it('rejects malformed recipients instead of padding them', () => {
@@ -201,6 +217,48 @@ describe('history', () => {
       const sent = JSON.parse((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body as string)
       expect(sent.method).toBe('thunder_getTransactionsByAddress')
       expect(sent.params).toEqual({ address: '0x01', limit: 50 })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})
+
+describe('staking', () => {
+  it('reads own stake, delegation and unbonding coins from the node', async () => {
+    const me = '0x' + '01'.repeat(32)
+    const validator = '0x' + '02'.repeat(32)
+    const results: Record<string, unknown> = {
+      thunder_getValidators: {
+        epoch: 7,
+        validators: [
+          { address: me.toUpperCase().replace('0X', '0x'), stake: '5000', delegated: '1000', in_committee: true },
+          { address: validator, stake: 18446744073709551615n.toString(), delegated: '3', in_committee: false },
+        ],
+        unbonding: [
+          { address: me, amount: '40', release_epoch: 9 },
+          { address: validator, amount: '50', release_epoch: 9 },
+        ],
+      },
+      thunder_getSystemInfo: {
+        params: { min_stake: '1000', slash_percent: 10, unbonding_epochs: 2, delegation_commission_percent: 10 },
+        system_contracts: { StakingPool: '0x' + '0f'.repeat(32) },
+      },
+      thunder_getDelegation: { delegation: { validator, amount: '700' }, commission_percent: 12 },
+    }
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const { method } = JSON.parse(init.body as string)
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: results[method] }))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const info = await fetchStaking(TESTNET, me)
+      expect(info.ownStake).toBe(4000n) // its vote less what is delegated to it
+      expect(info.delegation).toEqual({ validator, amount: 700n })
+      expect(info.unbonding).toEqual([{ amount: 40n, releaseEpoch: 9 }])
+      expect(info.validators[1].stake).toBe(18446744073709551615n)
+      expect(info).toMatchObject({ epoch: 7, commissionPercent: 12, slashPercent: 10, unbondingEpochs: 2, minStake: 1000n, pool: '0x' + '0f'.repeat(32) })
+      const asked = fetchMock.mock.calls.map(c => JSON.parse((c[1] as RequestInit).body as string))
+      expect(asked.find(r => r.method === 'thunder_getDelegation').params).toEqual({ address: me })
     } finally {
       vi.unstubAllGlobals()
     }

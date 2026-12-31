@@ -1,13 +1,14 @@
 import { useState, useEffect } from 'react'
-import { ArrowUpRight, ArrowDownLeft, Coins, LayoutGrid, ChevronDown, Settings as SettingsIcon, Lock, Copy, Check, X, AlertTriangle, Plus, Activity, Info } from 'lucide-react'
+import { ArrowUpRight, ArrowDownLeft, Coins, LayoutGrid, ChevronDown, Settings as SettingsIcon, Lock, Copy, Check, X, AlertTriangle, Plus, Activity } from 'lucide-react'
 import Onboarding from './Onboarding'
 import QrCode from './QrCode'
 import Settings from './Settings'
+import Staking from './Staking'
 import TxDetails from './TxDetails'
 import { Avatar, Empty, Loading, PageHeader } from './ui'
 import { shortAddress } from './lib/display'
 import { formatAmount, parseAmount } from './lib/amount'
-import { MAINNET, MAX_HISTORY, TESTNET, explorerTxUrl, fetchGasPrice, fetchHistory, loadTestnet, maxFee, parseAddress, rpc, sendTx, type HistoryEntry, type TxRequest } from './lib/chain'
+import { MAINNET, MAX_HISTORY, TESTNET, explorerTxUrl, fetchGasPrice, fetchHistory, fetchStaking, loadTestnet, maxFee, parseAddress, rpc, sendTx, type HistoryEntry, type TxRequest } from './lib/chain'
 import { disconnectAddress } from './lib/dapp'
 import type { Account } from './lib/keys'
 import { addAccount, removeAccount } from './lib/vault'
@@ -32,7 +33,6 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
 
   const [activeTab, setActiveTab] = useState<Tab>('tokens')
   const [view, setView] = useState<View>('home')
-  const [poolAddress, setPoolAddress] = useState('')
   // The transaction opened from a history list, and the screen to go back to.
   const [openTx, setOpenTx] = useState<{ tx: HistoryEntry; from: View } | null>(null)
 
@@ -88,12 +88,10 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
           const { balance } = await rpc<{ balance?: number | string }>(network, 'thunder_getBalance', { address: wallet.address })
           setBalance(formatAmount(BigInt(balance ?? 0), 4))
 
-          const { validators } = await rpc<{ validators?: { address: string; stake: number | string }[] }>(network, 'thunder_getValidators')
-          const mine = validators?.find(v => v.address.toLowerCase() === wallet.address.toLowerCase())
-          setStakedBalance(BigInt(mine?.stake ?? 0))
-
-          const info = await rpc<{ system_contracts?: { StakingPool?: string } }>(network, 'thunder_getSystemInfo')
-          setPoolAddress(info.system_contracts?.StakingPool ?? '')
+          // Own stake, delegation and unbonding coins: all still the user's.
+          const staking = await fetchStaking(network, wallet.address)
+          const unbonding = staking.unbonding.reduce((sum, u) => sum + u.amount, 0n)
+          setStakedBalance(staking.ownStake + (staking.delegation?.amount ?? 0n) + unbonding)
         } else {
           setBalance('0.00')
           setStakedBalance(0n)
@@ -140,8 +138,6 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
   const [sendTo, setSendTo] = useState('')
   const [sendAmount, setSendAmount] = useState('')
 
-  // Stake Form State
-  const [stakeAmount, setStakeAmount] = useState('')
 
   const [copied, setCopied] = useState(false)
 
@@ -181,19 +177,6 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
         setSendAmount('')
         setView('home')
         setActiveTab('activity')
-      })
-    } catch (err) {
-      setModal({ show: true, type: 'error', message: errorMessage(err) })
-    }
-  }
-
-  const handleDepositPool = () => {
-    try {
-      if (!poolAddress) throw new Error('Staking pool is not yet available on this network.')
-      const value = parseAmount(stakeAmount)
-      void confirmAndSend({ kind: 'stake', to: poolAddress, value }, `Deposit ${formatAmount(value)} THDR into Thunder System Staking Pool?`, `Submitted a deposit of ${formatAmount(value)} THDR.`, () => {
-        setStakeAmount('')
-        setView('home')
       })
     } catch (err) {
       setModal({ show: true, type: 'error', message: errorMessage(err) })
@@ -376,46 +359,16 @@ function App({ wallets, onWalletsChange, onLock }: AppProps) {
     )
   }
 
-  if (view === 'stake') {
+  if (view === 'stake' && wallet) {
     return (
       <div className="app-container">
-        <PageHeader title="Staking Pool" onBack={() => setView('home')} />
-        <main className="main-content">
-          <div className="stack grow">
-            <div className="callout info">
-              <Info size={16} />
-              <span>Stake THDR in the system staking pool to help secure the network.</span>
-            </div>
-            <div className="list-item boxed">
-              <div className="list-item-left">
-                <div className="list-item-icon" style={{ background: 'var(--cyan-soft)', color: 'var(--cyan)' }}><Coins size={18} /></div>
-                <div style={{ minWidth: 0 }}>
-                  <div className="list-item-title">{poolAddress ? 'Thunder System Staking Pool' : 'Detecting the staking pool…'}</div>
-                  <div className="list-item-subtitle mono">{poolAddress ? shortAddress(poolAddress, 10, 8) : 'Asking the node'}</div>
-                </div>
-              </div>
-            </div>
-            {stakedBalance > 0n && (
-              <div className="field-hint" style={{ padding: '0 4px' }}>
-                <span>You have staked</span><span className="num" style={{ color: 'var(--cyan)' }}>{formatAmount(stakedBalance)} THDR</span>
-              </div>
-            )}
-            <div className="field" style={{ marginTop: 4 }}>
-              <label className="field-label" htmlFor="stake-amount">Amount to deposit</label>
-              <div className="input-affix">
-                <input
-                  id="stake-amount" className="input-field input-lg num" type="text" inputMode="decimal" placeholder="0.0"
-                  value={stakeAmount} onChange={e => setStakeAmount(e.target.value)} autoComplete="off"
-                />
-                <span className="affix">THDR</span>
-              </div>
-              <div className="field-hint"><span>Available</span><span className="num">{balance} THDR</span></div>
-            </div>
-          </div>
-          <button className="btn-primary btn-block" onClick={handleDepositPool} disabled={!poolAddress || !stakeAmount.trim()}>
-            Deposit to Pool
-          </button>
-        </main>
+        <Staking
+          network={network}
+          wallet={wallet}
+          balance={balance}
+          onBack={() => setView('home')}
+          confirmAndSend={confirmAndSend}
+        />
         {renderModal()}
       </div>
     )

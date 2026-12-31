@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { Contract, ThunderProvider, Wallet } from '@thunder-sdk/index'
 import { hexToBytes } from '@noble/hashes/utils'
-import { TESTNET, rpc, sendTx, type Network } from '../lib/chain'
+import { TESTNET, fetchStaking, rpc, sendTx, type Network } from '../lib/chain'
 import { accountFromMnemonic, accountFromPrivateKey, newMnemonic } from '../lib/keys'
 
 // Needs a running node and a funded key:
@@ -40,6 +40,31 @@ describe.skipIf(!secret)('against a live node', () => {
     const left = await until(() => balance(user.address), b => b < 5_000_000_000n)
     expect(left).toBeLessThan(4_000_000_000n)
     expect(left).toBeGreaterThan(3_999_000_000n)
+  }, 60_000)
+
+  // The funder must be a validator (the node's own key on a private network).
+  it('delegates to a validator and undelegates', async () => {
+    const funder = accountFromPrivateKey(secret!)
+    const user = accountFromMnemonic(newMnemonic())
+    await sendTx(network, funder, { kind: 'transfer', to: user.address, value: 5_000_000_000n })
+    await until(() => balance(user.address), b => b === 5_000_000_000n)
+    const before = await fetchStaking(network, funder.address)
+    const validator = before.validators.find(v => v.address === funder.address)
+    expect(validator, 'the funder must be a validator').toBeDefined()
+
+    await sendTx(network, user, { kind: 'delegate', to: before.pool, value: 2_000_000_000n, validator: funder.address })
+    const delegated = await until(() => fetchStaking(network, user.address), s => s.delegation !== null)
+    expect(delegated.delegation!.validator).toBe(funder.address)
+    expect(delegated.delegation!.amount).toBeGreaterThanOrEqual(2_000_000_000n)
+    const theirs = delegated.validators.find(v => v.address === funder.address)!
+    expect(theirs.delegated).toBeGreaterThanOrEqual(2_000_000_000n)
+    expect(theirs.stake - theirs.delegated).toBe(validator!.stake - validator!.delegated)
+
+    await sendTx(network, user, { kind: 'unstake', to: before.pool, value: 0n })
+    const after = await until(() => fetchStaking(network, user.address), s => s.delegation === null)
+    expect(after.unbonding).toHaveLength(1)
+    expect(after.unbonding[0].amount).toBeGreaterThanOrEqual(2_000_000_000n)
+    expect(after.unbonding[0].releaseEpoch).toBe(after.epoch + after.unbondingEpochs)
   }, 60_000)
 
   it('deploys and calls a contract through the SDK', async () => {
