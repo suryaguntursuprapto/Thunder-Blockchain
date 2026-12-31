@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use crate::crypto::{self, Address, Hash, PublicKey};
+use crate::crypto::{self, Address, Hash, PublicKey, ADDRESS_LEN};
 use crate::state_hash::StateHash;
 use crate::storage::Storage;
 use crate::transaction::{Transaction, TransactionKind};
@@ -46,6 +46,72 @@ pub fn stored_amount(bytes: Option<&Vec<u8>>) -> Option<u64> {
 
 /// Lowest gas price a transaction may offer.
 pub const MIN_GAS_PRICE: u64 = 1;
+
+/// Execution gas of a delegation (two new state entries) and of ending one.
+pub const DELEGATE_GAS: u64 = 2 * thunder_vm::vm::SSTORE_NEW_GAS;
+pub const UNDELEGATE_GAS: u64 = 2 * thunder_vm::vm::SSTORE_UPDATE_GAS;
+
+// Native records, kept as slots of a contract under keys no contract code
+// can reach: its own keys are 32 bytes, these are longer.
+/// Slot of every contract holding the address that deployed it.
+const CREATOR_KEY: &[u8] = b"thunder:creator";
+/// StakingPool slot of a validator's delegation pool, then its address.
+const DELEGATION_POOL_KEY: &[u8] = b"thunder:delegation-pool:";
+/// StakingPool slot of a delegator's delegation, then its address.
+const DELEGATION_KEY: &[u8] = b"thunder:delegation:";
+
+/// Coins delegated to one validator, shared among its delegators.
+///
+/// Delegators own shares, not amounts: rewards added to the pool and slashes
+/// taken from it change what every share is worth, without touching each
+/// delegator's record.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DelegationPool {
+    /// Nano-THDR held for the pool by StakingPool.
+    pub amount: u64,
+    pub shares: u128,
+    /// Set when the validator is slashed: it takes no new delegations.
+    pub closed: bool,
+}
+
+impl DelegationPool {
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = self.amount.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&self.shares.to_le_bytes());
+        bytes.push(self.closed as u8);
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Self {
+        if bytes.len() != 25 {
+            return Self::default();
+        }
+        Self {
+            amount: u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+            shares: u128::from_le_bytes(bytes[8..24].try_into().unwrap()),
+            closed: bytes[24] != 0,
+        }
+    }
+
+    /// What `shares` of this pool are worth now.
+    pub fn value_of(&self, shares: u128) -> u64 {
+        if self.shares == 0 {
+            return 0;
+        }
+        (shares.saturating_mul(self.amount as u128) / self.shares) as u64
+    }
+}
+
+/// One account's delegation: to whom, and its shares of that pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Delegation {
+    pub validator: Address,
+    pub shares: u128,
+}
+
+fn prefixed(prefix: &[u8], address: &Address) -> Vec<u8> {
+    [prefix, address.as_slice()].concat()
+}
 
 /// Highest gas limit of a single transaction. Execution holds the node's state
 /// lock, so an unlimited budget would let one transaction stall the node.
@@ -576,6 +642,8 @@ impl WorldState {
         }
 
         self.set_code(&contract_addr, tx.data.clone());
+        // Its creator receives a share of the fees of calls to it.
+        self.set_slot(&contract_addr, CREATOR_KEY, tx.from.to_vec());
         self.move_value(&tx.from, &contract_addr, tx.value)?;
 
         match compiled.function_table.get("init") {
@@ -648,6 +716,15 @@ impl WorldState {
         if tx.value == 0 {
             return Err(ExecFailure::new(0, "stake amount must be greater than 0"));
         }
+        if tx.data.len() == ADDRESS_LEN {
+            return self.execute_delegate(tx, gas_limit);
+        }
+        if self.delegation_of(&tx.from).is_some() {
+            return Err(ExecFailure::new(
+                0,
+                "an account that delegates cannot stake as a validator: unstake first",
+            ));
+        }
         // The genesis stake goes into GenesisPool, which has no withdraw
         // function: it is locked by the contract itself. Only the genesis
         // block may target it; every later stake goes to StakingPool.
@@ -678,7 +755,8 @@ impl WorldState {
     ) -> Result<u64, ExecFailure> {
         let genesis = self.pool_stake("GenesisPool", &tx.from);
         let staked = self.pool_stake("StakingPool", &tx.from);
-        if staked == 0 && genesis == 0 {
+        let delegating = self.delegation_of(&tx.from).is_some();
+        if staked == 0 && genesis == 0 && !delegating {
             return Err(ExecFailure::new(0, "no staked balance"));
         }
         let mut gas_used = 0;
@@ -697,6 +775,16 @@ impl WorldState {
         if genesis > 0 {
             // GenesisPool has no withdraw function: its record is cleared here.
             self.reduce_stake_record("GenesisPool", &tx.from, 100, false);
+        }
+        if delegating {
+            if gas_limit.saturating_sub(gas_used) < UNDELEGATE_GAS {
+                return Err(ExecFailure::new(
+                    gas_limit,
+                    "out of gas ending the delegation",
+                ));
+            }
+            self.undelegate(&tx.from);
+            gas_used += UNDELEGATE_GAS;
         }
         Ok(gas_used)
     }
@@ -861,6 +949,197 @@ impl WorldState {
         let burned = amount.min(pool.balance);
         pool.balance -= burned;
         self.set_account(&pool_addr, pool);
+        burned
+    }
+
+    // ── Contract creators and delegation ─────────────────────────────────
+
+    /// The account that deployed `contract`, if it was deployed by a
+    /// transaction.
+    pub fn contract_creator(&self, contract: &Address) -> Option<Address> {
+        let bytes = self.slot(contract, CREATOR_KEY)?;
+        <[u8; 32]>::try_from(bytes.as_slice()).ok()
+    }
+
+    fn staking_pool_address(&self) -> Result<Address, ExecFailure> {
+        self.system_contracts
+            .get("StakingPool")
+            .copied()
+            .ok_or_else(|| ExecFailure::new(0, "StakingPool contract not registered"))
+    }
+
+    /// What `address` has staked itself, in both pools.
+    pub fn own_stake(&self, address: &Address) -> u64 {
+        self.pool_stake("GenesisPool", address)
+            .saturating_add(self.pool_stake("StakingPool", address))
+    }
+
+    /// The coins delegated to `validator`.
+    pub fn delegation_pool(&self, validator: &Address) -> DelegationPool {
+        let Ok(staking_pool) = self.staking_pool_address() else {
+            return DelegationPool::default();
+        };
+        self.slot(&staking_pool, &prefixed(DELEGATION_POOL_KEY, validator))
+            .map(|bytes| DelegationPool::decode(&bytes))
+            .unwrap_or_default()
+    }
+
+    fn set_delegation_pool(
+        &mut self,
+        staking_pool: &Address,
+        validator: &Address,
+        pool: DelegationPool,
+    ) {
+        // All zero (empty and open) clears the entry.
+        self.set_slot(
+            staking_pool,
+            &prefixed(DELEGATION_POOL_KEY, validator),
+            pool.encode(),
+        );
+    }
+
+    /// `delegator`'s delegation, if it has one.
+    pub fn delegation_of(&self, delegator: &Address) -> Option<Delegation> {
+        let staking_pool = self.staking_pool_address().ok()?;
+        let bytes = self.slot(&staking_pool, &prefixed(DELEGATION_KEY, delegator))?;
+        if bytes.len() != ADDRESS_LEN + 16 {
+            return None;
+        }
+        Some(Delegation {
+            validator: bytes[..ADDRESS_LEN].try_into().unwrap(),
+            shares: u128::from_le_bytes(bytes[ADDRESS_LEN..].try_into().unwrap()),
+        })
+    }
+
+    /// The validator `delegator` delegates to and what its shares are worth.
+    pub fn delegated_amount(&self, delegator: &Address) -> Option<(Address, u64)> {
+        let delegation = self.delegation_of(delegator)?;
+        let pool = self.delegation_pool(&delegation.validator);
+        Some((delegation.validator, pool.value_of(delegation.shares)))
+    }
+
+    fn set_delegation(
+        &mut self,
+        staking_pool: &Address,
+        delegator: &Address,
+        delegation: Option<Delegation>,
+    ) {
+        let value = delegation.map_or_else(Vec::new, |d| {
+            [d.validator.as_slice(), &d.shares.to_le_bytes()].concat()
+        });
+        self.set_slot(staking_pool, &prefixed(DELEGATION_KEY, delegator), value);
+    }
+
+    /// A Stake whose data is a validator's address: the coins go to
+    /// StakingPool, as shares of that validator's delegation pool.
+    fn execute_delegate(&mut self, tx: &Transaction, gas_limit: u64) -> Result<u64, ExecFailure> {
+        if gas_limit < DELEGATE_GAS {
+            return Err(ExecFailure::new(
+                gas_limit,
+                format!("out of gas: a delegation needs {DELEGATE_GAS} execution gas"),
+            ));
+        }
+        let fail = |reason: String| Err(ExecFailure::new(DELEGATE_GAS, reason));
+        let validator: Address = tx
+            .data
+            .as_slice()
+            .try_into()
+            .expect("checked by the caller");
+        let name = crypto::address_to_hex(&validator);
+        if validator == tx.from {
+            return fail("an account cannot delegate to itself".into());
+        }
+        if self.own_stake(&tx.from) > 0 {
+            return fail(
+                "an account with a stake of its own cannot delegate: unstake first".into(),
+            );
+        }
+        if self.own_stake(&validator) == 0 {
+            return fail(format!("{name} has no stake: it is not a validator"));
+        }
+        let previous = self.delegation_of(&tx.from);
+        if let Some(previous) = previous.filter(|d| d.validator != validator) {
+            return fail(format!(
+                "already delegating to {}: unstake first",
+                crypto::address_to_hex(&previous.validator)
+            ));
+        }
+        let staking_pool = self.staking_pool_address()?;
+        let mut pool = self.delegation_pool(&validator);
+        if pool.closed {
+            return fail(format!("{name} was slashed and takes no delegations"));
+        }
+        if pool.shares > 0 && pool.amount == 0 {
+            return fail(format!("the delegations to {name} were slashed to nothing"));
+        }
+        let new_shares = if pool.shares == 0 {
+            tx.value as u128
+        } else {
+            tx.value as u128 * pool.shares / pool.amount as u128
+        };
+        if new_shares == 0 {
+            return fail("the amount is too small to buy a share of this pool".into());
+        }
+        self.move_value(&tx.from, &staking_pool, tx.value)
+            .map_err(|f| ExecFailure::new(DELEGATE_GAS, f.reason))?;
+        pool.amount = pool.amount.saturating_add(tx.value);
+        pool.shares += new_shares;
+        self.set_delegation_pool(&staking_pool, &validator, pool);
+        let shares = previous.map_or(0, |d| d.shares) + new_shares;
+        self.set_delegation(
+            &staking_pool,
+            &tx.from,
+            Some(Delegation { validator, shares }),
+        );
+        Ok(DELEGATE_GAS)
+    }
+
+    /// End `delegator`'s delegation. What its shares were worth stays in
+    /// StakingPool, unbonding, until the node releases it. Returns the
+    /// validator and that amount.
+    fn undelegate(&mut self, delegator: &Address) -> Option<(Address, u64)> {
+        let delegation = self.delegation_of(delegator)?;
+        let staking_pool = self.staking_pool_address().ok()?;
+        let mut pool = self.delegation_pool(&delegation.validator);
+        let amount = pool.value_of(delegation.shares);
+        pool.amount -= amount;
+        pool.shares -= delegation.shares;
+        self.set_delegation_pool(&staking_pool, &delegation.validator, pool);
+        self.set_delegation(&staking_pool, delegator, None);
+        Some((delegation.validator, amount))
+    }
+
+    /// New coins for the delegators of `validator`, added to its pool: every
+    /// share is worth more. Returns false (and adds nothing) without
+    /// delegators.
+    pub fn add_delegation_rewards(&mut self, validator: &Address, amount: u64) -> bool {
+        let Ok(staking_pool) = self.staking_pool_address() else {
+            return false;
+        };
+        let mut pool = self.delegation_pool(validator);
+        if pool.shares == 0 || amount == 0 {
+            return false;
+        }
+        pool.amount = pool.amount.saturating_add(amount);
+        self.set_delegation_pool(&staking_pool, validator, pool);
+        let mut account = self.get_account(&staking_pool);
+        account.balance = account.balance.saturating_add(amount);
+        self.set_account(&staking_pool, account);
+        true
+    }
+
+    /// Burn `percent`% of what is delegated to `validator`, and close its
+    /// pool to new delegations. Returns the amount burned.
+    pub fn slash_delegations(&mut self, validator: &Address, percent: u64) -> u64 {
+        let Ok(staking_pool) = self.staking_pool_address() else {
+            return 0;
+        };
+        let mut pool = self.delegation_pool(validator);
+        let cut = (pool.amount as u128 * percent.min(100) as u128 / 100) as u64;
+        let burned = self.burn_pool_funds("StakingPool", cut);
+        pool.amount -= burned;
+        pool.closed = true;
+        self.set_delegation_pool(&staking_pool, validator, pool);
         burned
     }
 

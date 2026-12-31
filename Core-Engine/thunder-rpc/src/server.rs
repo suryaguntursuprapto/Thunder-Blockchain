@@ -433,6 +433,9 @@ impl RpcHandler {
                             "block_subsidy": p.block_subsidy.to_string(),
                             "slash_percent": p.slash_percent,
                             "unbonding_epochs": p.unbonding_epochs,
+                            "treasury": p.treasury.as_ref().map(thunder_core::crypto::address_to_hex),
+                            "developer_share_percent": p.developer_share_percent,
+                            "delegation_commission_percent": p.delegation_commission_percent,
                         },
                         "system_contracts": contracts_json,
                     }),
@@ -987,15 +990,19 @@ impl RpcHandler {
             "thunder_getValidators" => {
                 let node = context.node.read().unwrap();
                 let committee = node.consensus.committee();
+                let state = node.state.read().unwrap();
                 let vals: Vec<serde_json::Value> = node
                     .validator_set
                     .active_validators()
                     .into_iter()
                     .map(|val| {
+                        let pool = state.delegation_pool(&val.address);
                         serde_json::json!({
                             "address": thunder_core::crypto::address_to_hex(&val.address),
                             "public_key": format!("0x{}", hex::encode(&val.public_key)),
+                            // Its own and its delegators' coins: its vote.
                             "stake": val.stake.to_string(),
+                            "delegated": pool.amount.to_string(),
                             "is_active": true,
                             // Votes in the current epoch.
                             "in_committee": committee.get(&val.address).is_some(),
@@ -1015,10 +1022,12 @@ impl RpcHandler {
                         serde_json::json!({
                             "address": thunder_core::crypto::address_to_hex(&u.address),
                             "amount": u.amount().to_string(),
+                            "delegated_to": u.delegated_to.as_ref().map(thunder_core::crypto::address_to_hex),
                             "release_epoch": u.release_epoch,
                         })
                     })
                     .collect();
+                drop(state);
                 JsonRpcResponse::success(
                     request.id,
                     serde_json::json!({
@@ -1106,6 +1115,40 @@ impl RpcHandler {
                 })
                 .await
                 .unwrap_or_else(|_| JsonRpcResponse::error(id, -32603, "internal error"))
+            }
+
+            // Whom an account delegates to, and what its shares are worth.
+            "thunder_getDelegation" => {
+                let Some(address) = request
+                    .params
+                    .get("address")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| thunder_core::crypto::address_from_hex(s).ok())
+                else {
+                    return JsonRpcResponse::error(request.id, -32602, "invalid address");
+                };
+                let node = context.node.read().unwrap();
+                let state = node.state.read().unwrap();
+                let delegation = state.delegation_of(&address).map(|d| {
+                    let pool = state.delegation_pool(&d.validator);
+                    serde_json::json!({
+                        "validator": thunder_core::crypto::address_to_hex(&d.validator),
+                        "amount": pool.value_of(d.shares).to_string(),
+                        "shares": d.shares.to_string(),
+                    })
+                });
+                let pool = state.delegation_pool(&address);
+                JsonRpcResponse::success(
+                    request.id,
+                    serde_json::json!({
+                        // What this account delegates, if anything.
+                        "delegation": delegation,
+                        // What is delegated to it, as a validator.
+                        "delegated_to_it": pool.amount.to_string(),
+                        "accepts_delegations": !pool.closed && state.own_stake(&address) > 0,
+                        "commission_percent": node.params.delegation_commission_percent,
+                    }),
+                )
             }
 
             "thunder_getCode" => {

@@ -176,6 +176,33 @@ impl Transaction {
         }
     }
 
+    /// Create a new **unsigned** delegation: `amount` staked through
+    /// StakingPool (`pool`) on behalf of `validator`, which votes with it and
+    /// shares its rewards. Unstake ends it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_delegate(
+        chain_id: u64,
+        nonce: u64,
+        from: Address,
+        pool: Address,
+        validator: Address,
+        amount: u64,
+        gas_limit: u64,
+        gas_price: u64,
+    ) -> Self {
+        Self {
+            data: validator.to_vec(),
+            ..Self::new_stake(chain_id, nonce, from, pool, amount, 0, gas_limit, gas_price)
+        }
+    }
+
+    /// Whether this is a delegation (a Stake naming a validator), and to whom.
+    pub fn delegates_to(&self) -> Option<Address> {
+        (self.kind == TransactionKind::Stake)
+            .then(|| self.data.as_slice().try_into().ok())
+            .flatten()
+    }
+
     /// Create a new **unsigned** unstake transaction.
     pub fn new_unstake(
         chain_id: u64,

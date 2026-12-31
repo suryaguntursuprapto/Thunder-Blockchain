@@ -201,7 +201,7 @@ enum NodeCommands {
         /// Decided rounds per epoch; a new stake votes from the next epoch.
         #[arg(long, default_value_t = thunder_consensus::abft::EPOCH_ROUNDS)]
         epoch_rounds: u64,
-        /// New coins per block (half go to a validator, half are burned).
+        /// New coins per block (half to a validator, half to --treasury).
         #[arg(long, value_name = "THDR", value_parser = parse_thdr, default_value = "0.01")]
         block_subsidy: u64,
         /// Percent of its stake a validator loses for signing conflicting events.
@@ -210,6 +210,19 @@ enum NodeCommands {
         /// Epochs unstaked coins stay slashable before they are paid out.
         #[arg(long, default_value_t = thunder_network::genesis::DEFAULT_UNBONDING_EPOCHS)]
         unbonding_epochs: u64,
+        /// Account (0x address) of the development fund: it receives the half
+        /// of each block's subsidy and tips not paid to the validator. Without
+        /// it, that half is never created (subsidy) or burned (tips). Use a key
+        /// kept offline, ideally held by several people.
+        #[arg(long, value_name = "ADDRESS")]
+        treasury: Option<String>,
+        /// Percent of the base fee of a successful contract call paid to the
+        /// contract's deployer; the rest of the base fee is burned.
+        #[arg(long, default_value_t = thunder_network::genesis::DEFAULT_DEVELOPER_SHARE_PERCENT)]
+        developer_share: u64,
+        /// Percent of its delegators' part of a reward a validator keeps.
+        #[arg(long, default_value_t = thunder_network::genesis::DEFAULT_DELEGATION_COMMISSION_PERCENT)]
+        delegation_commission: u64,
         #[arg(long, default_value = "genesis.json")]
         out: String,
         /// Start time of the network, in Unix seconds. Default: now. It is
@@ -274,7 +287,20 @@ enum TxCommands {
         #[arg(short, long, default_value_t = 200_000)]
         gas_limit: u64,
     },
-    /// Unstake coins to exit the validator set.
+    /// Delegate coins to a validator: they vote with it and earn a share of
+    /// its rewards (less its commission), and are slashed with it if it
+    /// cheats. One validator at a time; `tx unstake` ends it.
+    Delegate {
+        /// Address of the validator.
+        #[arg(short, long)]
+        validator: String,
+        /// In THDR, e.g. 2.5 (up to 9 decimals).
+        #[arg(short, long, value_parser = parse_thdr)]
+        amount: u64,
+        #[arg(short, long, default_value_t = 200_000)]
+        gas_limit: u64,
+    },
+    /// Unstake coins to exit the validator set, or end a delegation.
     Unstake {
         #[arg(short, long, default_value_t = 200_000)]
         gas_limit: u64,
@@ -990,6 +1016,9 @@ fn main() {
                 block_subsidy,
                 slash_percent,
                 unbonding_epochs,
+                treasury,
+                developer_share,
+                delegation_commission,
                 out,
                 timestamp,
             } => {
@@ -1010,6 +1039,18 @@ fn main() {
                 genesis.params.block_subsidy = block_subsidy;
                 genesis.params.slash_percent = slash_percent;
                 genesis.params.unbonding_epochs = unbonding_epochs;
+                genesis.params.treasury = match treasury.as_deref().map(parse_address).transpose() {
+                    Ok(treasury) => treasury,
+                    Err(e) => {
+                        eprintln!("❌ --treasury: {}", e);
+                        std::process::exit(2);
+                    }
+                };
+                if genesis.params.treasury.is_none() {
+                    println!("⚠ No --treasury: half of every block's subsidy and tips is burned.");
+                }
+                genesis.params.developer_share_percent = developer_share;
+                genesis.params.delegation_commission_percent = delegation_commission;
                 let network_id = match genesis.network_id() {
                     Ok(id) => id,
                     Err(e) => {
@@ -1478,6 +1519,32 @@ fn run_tx(args: &RpcArgs, action: TxCommands) -> Result<(), String> {
             format!("Stake of {} THDR", format_thdr(amount)),
             send_stake(&signer, &key_pair, amount, duration, gas_limit)?,
         ),
+        TxCommands::Delegate {
+            validator,
+            amount,
+            gas_limit,
+        } => {
+            let validator = parse_address(&validator)?;
+            let pool = signer.rpc.system_contract("StakingPool")?;
+            let tx = thunder_core::transaction::Transaction::new_delegate(
+                signer.chain_id,
+                signer.nonce(&from)?,
+                from,
+                pool,
+                validator,
+                amount,
+                gas_limit,
+                signer.gas_price,
+            );
+            (
+                format!(
+                    "Delegation of {} THDR to {}",
+                    format_thdr(amount),
+                    thunder_core::crypto::address_to_hex(&validator)
+                ),
+                signer.send(tx, &key_pair)?,
+            )
+        }
         TxCommands::Unstake { gas_limit } => {
             let pool = signer.rpc.system_contract("StakingPool")?;
             let tx = thunder_core::transaction::Transaction::new_unstake(

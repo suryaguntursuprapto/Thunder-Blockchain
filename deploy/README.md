@@ -107,8 +107,26 @@ faucet's address if the RPC host runs one:
 thunder-cli node genesis --chain-id 4242 --out genesis.json \
     --validator <public-key-1> --validator <public-key-2> \
     --validator <public-key-3> --validator <public-key-4> \
-    --account <rpc-host-address>=1000000
+    --account <rpc-host-address>=1000000 \
+    --treasury <development-fund-address>
 ```
+
+Where each block's income goes is fixed here, for the life of the network:
+
+| Income | Goes to |
+| --- | --- |
+| Base fee (the price every transaction pays per gas) | Burned, except `--developer-share` percent (default 20) of a successful contract call's, paid to the account that deployed the contract |
+| Tips (above the base fee) and the block subsidy (`--block-subsidy`, 0.01 THDR) | Half to a validator picked by stake, half to `--treasury` |
+| The validator's half | Shared with its delegators by stake; the validator keeps `--delegation-commission` percent (default 10) of their part |
+
+Without `--treasury`, the treasury's half is burned (tips) or never created
+(subsidy). Keep the treasury key offline, held by more than one person: the
+chain has no multisig, so whoever holds that key holds the fund.
+
+Holders who do not run a validator delegate to one with
+`thunder-cli tx delegate --validator <address> --amount <THDR>` (one
+validator at a time; `tx unstake` ends it, with the usual unbonding). Their
+coins vote with that validator and are slashed with it if it cheats.
 
 It prints the **network id**. Copy `genesis.json` to every host:
 

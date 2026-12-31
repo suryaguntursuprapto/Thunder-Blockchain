@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use thunder_consensus::abft::EPOCH_ROUNDS;
 use thunder_consensus::pos::ValidatorSet;
 use thunder_core::block::Block;
-use thunder_core::crypto::{self, Hash, KeyPair};
+use thunder_core::crypto::{self, Address, Hash, KeyPair};
 use thunder_core::state::{BlockContext, WorldState};
 use thunder_core::transaction::{Transaction, TransactionKind};
 use thunder_core::upgrades::Schedule;
@@ -38,6 +38,11 @@ pub const DEFAULT_SLASH_PERCENT: u64 = 10;
 /// can be proven during its epoch and the next, so it must be at least 2.
 pub const DEFAULT_UNBONDING_EPOCHS: u64 = 2;
 pub const UNBONDING_EPOCHS_RANGE: std::ops::RangeInclusive<u64> = 2..=1_000;
+/// Percent of the base fee of a successful contract call that goes to the
+/// account that deployed the contract, instead of being burned.
+pub const DEFAULT_DEVELOPER_SHARE_PERCENT: u64 = 20;
+/// Percent of its delegators' part of a reward a validator keeps.
+pub const DEFAULT_DELEGATION_COMMISSION_PERCENT: u64 = 10;
 /// Total locked stake and spendable balance `Genesis::new` hands out.
 pub const DEFAULT_TOTAL_STAKE: u64 = 200_000_000 * NANO;
 pub const DEFAULT_TOTAL_BALANCE: u64 = 1_000_000_000 * NANO;
@@ -95,14 +100,61 @@ pub struct ChainParams {
     pub min_stake: u64,
     /// Decided rounds per epoch. A new stake votes from the next epoch.
     pub epoch_rounds: u64,
-    /// New nano-THDR per block. Half of it and of the block's fees goes to a
-    /// validator picked by stake; the other half is burned.
+    /// New nano-THDR per block. Half of it and of the block's tips goes to a
+    /// validator picked by stake (shared with its delegators); the other
+    /// half to `treasury`, or is burned without one.
     pub block_subsidy: u64,
     /// Percent of its stake a validator loses for signing conflicting events.
     pub slash_percent: u64,
     /// Unstaked coins are paid out at the end of the epoch this many epochs
     /// after the unstake. Until then they can still be slashed.
     pub unbonding_epochs: u64,
+    /// Account that receives the half of the subsidy and tips not paid to
+    /// the validator: the network's development fund. Without one, that half
+    /// is not created (subsidy) or burned (tips).
+    #[serde(
+        default,
+        with = "optional_address",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub treasury: Option<Address>,
+    /// Percent of the base fee of each successful contract call paid to the
+    /// account that deployed the contract; the rest of the base fee is burned.
+    #[serde(default = "default_developer_share")]
+    pub developer_share_percent: u64,
+    /// Percent of the delegators' part of a reward their validator keeps.
+    #[serde(default = "default_commission")]
+    pub delegation_commission_percent: u64,
+}
+
+fn default_developer_share() -> u64 {
+    DEFAULT_DEVELOPER_SHARE_PERCENT
+}
+
+fn default_commission() -> u64 {
+    DEFAULT_DELEGATION_COMMISSION_PERCENT
+}
+
+/// An optional address as a 0x hex string in the genesis file.
+mod optional_address {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use thunder_core::crypto::{self, Address};
+
+    pub fn serialize<S: Serializer>(value: &Option<Address>, s: S) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(address) => s.serialize_str(&crypto::address_to_hex(address)),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Address>, D::Error> {
+        match Option::<String>::deserialize(d)? {
+            None => Ok(None),
+            Some(text) => crypto::address_from_hex(&text)
+                .map(Some)
+                .map_err(|_| serde::de::Error::custom(format!("not an address: {text}"))),
+        }
+    }
 }
 
 impl Default for ChainParams {
@@ -113,6 +165,9 @@ impl Default for ChainParams {
             block_subsidy: DEFAULT_BLOCK_SUBSIDY,
             slash_percent: DEFAULT_SLASH_PERCENT,
             unbonding_epochs: DEFAULT_UNBONDING_EPOCHS,
+            treasury: None,
+            developer_share_percent: DEFAULT_DEVELOPER_SHARE_PERCENT,
+            delegation_commission_percent: DEFAULT_DELEGATION_COMMISSION_PERCENT,
         }
     }
 }
@@ -241,6 +296,12 @@ impl Genesis {
         }
         if p.slash_percent > 100 {
             return Err("params.slash_percent must be at most 100".into());
+        }
+        if p.developer_share_percent > 100 {
+            return Err("params.developer_share_percent must be at most 100".into());
+        }
+        if p.delegation_commission_percent > 100 {
+            return Err("params.delegation_commission_percent must be at most 100".into());
         }
         if !UNBONDING_EPOCHS_RANGE.contains(&p.unbonding_epochs) {
             return Err(format!(

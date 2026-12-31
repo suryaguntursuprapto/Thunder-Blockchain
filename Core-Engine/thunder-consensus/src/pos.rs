@@ -86,6 +86,19 @@ impl ValidatorSet {
     }
 
     /// Remove a validator from the active set and return their stake.
+    /// Take `amount` off a validator's stake (delegated coins leaving). It
+    /// stays registered, voting with what is left.
+    pub fn remove_stake(&mut self, address: &Address, amount: u64) -> Result<(), StakeError> {
+        let v = self
+            .validators
+            .get_mut(address)
+            .ok_or(StakeError::NotRegistered)?;
+        let taken = amount.min(v.stake);
+        v.stake -= taken;
+        self.total_stake = self.total_stake.saturating_sub(taken);
+        Ok(())
+    }
+
     pub fn unregister(&mut self, address: &Address) -> Result<u64, StakeError> {
         let v = self
             .validators

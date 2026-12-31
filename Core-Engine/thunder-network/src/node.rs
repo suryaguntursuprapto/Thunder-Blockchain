@@ -99,13 +99,19 @@ pub struct Unbonding {
     /// Nano-THDR held for it by GenesisPool and by StakingPool.
     pub genesis: u64,
     pub pool: u64,
+    /// Nano-THDR it had delegated (held by StakingPool), and to whom: they
+    /// are slashed with that validator.
+    pub delegated: u64,
+    pub delegated_to: Option<Address>,
     /// Paid out in the last block of this epoch.
     pub release_epoch: u64,
 }
 
 impl Unbonding {
     pub fn amount(&self) -> u64 {
-        self.genesis.saturating_add(self.pool)
+        self.genesis
+            .saturating_add(self.pool)
+            .saturating_add(self.delegated)
     }
 }
 
@@ -1098,15 +1104,24 @@ impl Node {
                 continue;
             }
             let percent = self.params.slash_percent;
+            let cut = |amount: u64| (amount as u128 * percent.min(100) as u128 / 100) as u64;
             let mut state = self.state.write().unwrap();
             let mut burned = state.slash_stake(&offender, percent);
+            // Its delegators chose it: they lose the same share.
+            burned += state.slash_delegations(&offender, percent);
             // Unstaking does not escape the punishment.
-            for entry in self.unbonding.iter_mut().filter(|e| e.address == offender) {
-                let cut = |amount: u64| (amount as u128 * percent.min(100) as u128 / 100) as u64;
-                let (genesis_cut, pool_cut) = (cut(entry.genesis), cut(entry.pool));
-                entry.genesis -= state.burn_pool_funds("GenesisPool", genesis_cut);
-                entry.pool -= state.burn_pool_funds("StakingPool", pool_cut);
-                burned += genesis_cut + pool_cut;
+            for entry in self.unbonding.iter_mut() {
+                if entry.address == offender {
+                    let (genesis_cut, pool_cut) = (cut(entry.genesis), cut(entry.pool));
+                    entry.genesis -= state.burn_pool_funds("GenesisPool", genesis_cut);
+                    entry.pool -= state.burn_pool_funds("StakingPool", pool_cut);
+                    burned += genesis_cut + pool_cut;
+                }
+                if entry.delegated_to == Some(offender) {
+                    let taken = state.burn_pool_funds("StakingPool", cut(entry.delegated));
+                    entry.delegated -= taken;
+                    burned += taken;
+                }
             }
             drop(state);
             let _ = self.validator_set.unregister(&offender);
@@ -1144,6 +1159,8 @@ impl Node {
         let valid = verify_signatures(candidates, &known, &stored);
         let mut transactions = Vec::new();
         let (mut tips, mut gas_used, mut tx_bytes) = (0u64, 0u64, 0u64);
+        // Each contract creator's share of the base fees of calls to it.
+        let mut developer_shares: BTreeMap<Address, u64> = BTreeMap::new();
         let mut gas_left = BLOCK_GAS_LIMIT;
         let mut bytes_left = MAX_BLOCK_BYTES;
         for (i, tx) in candidates.iter().enumerate() {
@@ -1161,6 +1178,7 @@ impl Node {
                 (
                     state.pool_stake("GenesisPool", &tx.from),
                     state.pool_stake("StakingPool", &tx.from),
+                    state.delegated_amount(&tx.from),
                 )
             });
             let signature = if valid[i] {
@@ -1183,14 +1201,32 @@ impl Node {
                     tips = tips.saturating_add(
                         receipt.gas_used.saturating_mul(tx.gas_price - ctx.base_fee),
                     );
+                    if receipt.success && tx.kind == TransactionKind::ContractCall {
+                        let creator = self.state.read().unwrap().contract_creator(&tx.to);
+                        if let Some(creator) = creator {
+                            let share = receipt.gas_used as u128
+                                * ctx.base_fee as u128
+                                * self.params.developer_share_percent.min(100) as u128
+                                / 100;
+                            *developer_shares.entry(creator).or_default() += share as u64;
+                        }
+                    }
                     if receipt.success {
-                        if let Some((genesis, pool)) = unstaking {
+                        if let Some((genesis, pool, delegation)) = unstaking {
+                            let (delegated_to, delegated) =
+                                delegation.map_or((None, 0), |(to, amount)| (Some(to), amount));
                             self.unbonding.push(Unbonding {
                                 address: tx.from,
                                 genesis,
                                 pool,
+                                delegated,
+                                delegated_to,
                                 release_epoch: self.consensus.epoch + self.params.unbonding_epochs,
                             });
+                            // Delegated coins stop voting with their validator.
+                            if let Some(validator) = delegated_to {
+                                let _ = self.validator_set.remove_stake(&validator, delegated);
+                            }
                         }
                         // The validator set only follows *successful* staking
                         // txs, so an underfunded Stake can never add stake.
@@ -1239,8 +1275,10 @@ impl Node {
             let mut paid: BTreeMap<Address, u64> = BTreeMap::new();
             let mut state = self.state.write().unwrap();
             for entry in &due {
-                for (pool, amount) in [("GenesisPool", entry.genesis), ("StakingPool", entry.pool)]
-                {
+                for (pool, amount) in [
+                    ("GenesisPool", entry.genesis),
+                    ("StakingPool", entry.pool.saturating_add(entry.delegated)),
+                ] {
                     if amount > 0 && state.release_stake(pool, &entry.address, amount).is_ok() {
                         *paid.entry(entry.address).or_default() += amount;
                     }
@@ -1260,7 +1298,8 @@ impl Node {
         // The base fee is burned. Half of the tips plus the block subsidy
         // goes to a validator picked by stake from the previous block hash;
         // the other half is burned too.
-        let reward = tips.saturating_add(self.params.block_subsidy) / 2;
+        let income = tips.saturating_add(self.params.block_subsidy);
+        let reward = income / 2;
         let committee = self.consensus.committee();
         let seed = [prev_hash.as_slice(), &round.to_le_bytes()].concat();
         let proposer = committee
@@ -1268,15 +1307,46 @@ impl Node {
             .and_then(|address| committee.get(&address))
             .cloned()
             .expect("a round is only decided by a committee");
-        credit_reward(&mut self.state.write().unwrap(), &proposer.address, reward);
-        // The height as nonce gives every reward its own hash, so the
-        // transaction index can find each of them.
-        transactions.push(Transaction::new_system_reward(
-            self.chain_id,
-            height,
-            proposer.address,
-            reward,
-        ));
+        // Everyone paid by this block, one record each.
+        let mut payouts: BTreeMap<Address, u64> = BTreeMap::new();
+        {
+            let mut state = self.state.write().unwrap();
+            let (own, delegators) = credit_reward(
+                &mut state,
+                &proposer.address,
+                reward,
+                self.params.delegation_commission_percent,
+            );
+            payouts.insert(proposer.address, own);
+            if delegators > 0 {
+                // The pool grew, and votes with its validator.
+                let _ = self.validator_set.add_stake(&proposer.address, delegators);
+                if let Some(pool) = state.system_contracts.get("StakingPool").copied() {
+                    *payouts.entry(pool).or_default() += delegators;
+                }
+            }
+            if let Some(treasury) = self.params.treasury {
+                let share = income - reward;
+                credit(&mut state, &treasury, share);
+                *payouts.entry(treasury).or_default() += share;
+            }
+            for (creator, share) in developer_shares {
+                credit(&mut state, &creator, share);
+                *payouts.entry(creator).or_default() += share;
+            }
+        }
+        // The height as nonce and one record per address give every reward
+        // its own hash, so the transaction index can find each of them.
+        for (address, amount) in payouts {
+            if amount > 0 || address == proposer.address {
+                transactions.push(Transaction::new_system_reward(
+                    self.chain_id,
+                    height,
+                    address,
+                    amount,
+                ));
+            }
+        }
 
         Some(Block {
             header: BlockHeader {
@@ -1421,6 +1491,12 @@ impl Node {
     fn update_validator_set(&mut self, tx: &Transaction) {
         match tx.kind {
             TransactionKind::Stake => {
+                if let Some(validator) = tx.delegates_to() {
+                    // Delegated coins vote with their validator once it is
+                    // registered; registering adds what was delegated before.
+                    let _ = self.validator_set.add_stake(&validator, tx.value);
+                    return;
+                }
                 if self.tombstoned.contains(&tx.from) {
                     // The coins stay in the pool and can be unstaked.
                     tracing::info!(
@@ -1443,8 +1519,17 @@ impl Node {
                         .unwrap()
                         .public_key(&tx.from)
                         .unwrap_or_else(|| tx.public_key.clone());
+                    let delegated = {
+                        let pool = self.state.read().unwrap().delegation_pool(&tx.from);
+                        if pool.shares > 0 {
+                            pool.amount
+                        } else {
+                            0
+                        }
+                    };
                     self.validator_set
                         .register(tx.from, key, tx.value, duration)
+                        .and_then(|()| self.validator_set.add_stake(&tx.from, delegated))
                 };
                 // Below the minimum stake the funds stay in the pool (and can
                 // be unstaked) but the sender does not become a validator.
@@ -1615,22 +1700,54 @@ fn event_key(epoch: u64, seq: u64) -> Vec<u8> {
 }
 
 /// Mint a block reward and record it in StakingPool's public counters.
-fn credit_reward(state: &mut WorldState, validator: &Address, reward: u64) {
-    let mut account = state.get_account(validator);
-    account.balance = account.balance.saturating_add(reward);
-    state.set_account(validator, account);
+/// Add `amount` to an account's balance.
+fn credit(state: &mut WorldState, address: &Address, amount: u64) {
+    if amount == 0 {
+        return;
+    }
+    let mut account = state.get_account(address);
+    account.balance = account.balance.saturating_add(amount);
+    state.set_account(address, account);
+}
+
+/// Pay a proposer's `reward`: its delegators get the part their stake earned,
+/// less the validator's `commission` percent, added to their pool; the
+/// validator gets the rest. Returns (validator's part, delegators' part).
+fn credit_reward(
+    state: &mut WorldState,
+    validator: &Address,
+    reward: u64,
+    commission: u64,
+) -> (u64, u64) {
+    let own = state.own_stake(validator) as u128;
+    let pool = state.delegation_pool(validator);
+    let delegated = if pool.shares > 0 {
+        pool.amount as u128
+    } else {
+        0
+    };
+    let earned = (reward as u128 * delegated)
+        .checked_div(own + delegated)
+        .unwrap_or(0);
+    let mut delegators = (earned * (100 - commission.min(100)) as u128 / 100) as u64;
+    if !state.add_delegation_rewards(validator, delegators) {
+        delegators = 0;
+    }
+    let own_part = reward - delegators;
+    credit(state, validator, own_part);
 
     let Some(pool_address) = state.system_contracts.get("StakingPool").copied() else {
-        return;
+        return (own_part, delegators);
     };
     use thunder_core::state::{slot_key, stake_key, stored, stored_amount};
-    for key in [
-        slot_key(2),             // total_rewards_distributed
-        stake_key(3, validator), // validator_rewards
+    for (key, amount) in [
+        (slot_key(2), reward),               // total_rewards_distributed
+        (stake_key(3, validator), own_part), // validator_rewards
     ] {
         let current = stored_amount(state.slot(&pool_address, &key).as_ref()).unwrap_or(u64::MAX);
-        state.set_slot(&pool_address, &key, stored(current.saturating_add(reward)));
+        state.set_slot(&pool_address, &key, stored(current.saturating_add(amount)));
     }
+    (own_part, delegators)
 }
 
 // ── Errors ─────────────────────────────────────────────────────────────────
@@ -1762,6 +1879,36 @@ mod tests {
         );
         tx.sign(kp);
         tx
+    }
+
+    fn delegate_tx(
+        node: &Node,
+        kp: &KeyPair,
+        nonce: u64,
+        to: &Address,
+        amount: u64,
+    ) -> Transaction {
+        let mut tx = Transaction::new_delegate(
+            DEFAULT_CHAIN_ID,
+            nonce,
+            kp.address(),
+            pool(node),
+            *to,
+            amount,
+            200_000,
+            1,
+        );
+        tx.sign(kp);
+        tx
+    }
+
+    /// What is delegated to `validator`, and its weight in the validator set.
+    fn delegated_to(node: &Node, validator: &Address) -> (u64, Option<u64>) {
+        let pool = node.state.read().unwrap().delegation_pool(validator);
+        (
+            pool.amount,
+            node.validator_set.get(validator).map(|v| v.stake),
+        )
     }
 
     fn unstake_tx(node: &Node, kp: &KeyPair, nonce: u64) -> Transaction {
@@ -2257,6 +2404,164 @@ mod tests {
     }
 
     #[test]
+    fn test_delegators_vote_with_their_validator_and_share_its_rewards() {
+        let mut node = short_epoch_node();
+        let me = node.key_pair.clone();
+        let own = genesis_stake(&node, &me);
+        let user = fund(&mut node, 10 * own);
+        node.add_transaction(delegate_tx(&node, &user, 0, &me.address(), own))
+            .unwrap();
+        produce_blocks(&mut node);
+        let (pooled, weight) = delegated_to(&node, &me.address());
+        assert!(
+            pooled >= own,
+            "the delegation, and its share of that block's reward"
+        );
+        assert_eq!(weight, Some(own + pooled), "delegated coins vote");
+
+        // A block's reward: the delegators' half of it, less commission.
+        let other = fund(&mut node, 1_000_000);
+        let mut transfer =
+            Transaction::new_transfer(DEFAULT_CHAIN_ID, 0, other.address(), [9; 32], 1, 21_000, 1);
+        transfer.sign(&other);
+        node.add_transaction(transfer).unwrap();
+        let validator_before = balance(&node, &me.address());
+        let block = produce_blocks(&mut node).pop().unwrap();
+        let (pooled_after, _) = delegated_to(&node, &me.address());
+        let reward = block.header.reward as u128;
+        let earned = reward * pooled as u128 / (own + pooled) as u128;
+        let commission = node.params.delegation_commission_percent as u128;
+        let to_delegators = (earned * (100 - commission) / 100) as u64;
+        assert!(to_delegators > 0);
+        assert_eq!(pooled_after - pooled, to_delegators);
+        assert_eq!(
+            balance(&node, &me.address()) - validator_before,
+            block.header.reward - to_delegators,
+            "the validator keeps the rest"
+        );
+        let staking_pool = pool(&node);
+        assert!(block
+            .transactions
+            .iter()
+            .any(|tx| tx.kind == TransactionKind::SystemReward
+                && (tx.to, tx.value) == (staking_pool, to_delegators)));
+
+        // A delegator cannot also stake, nor delegate to a second validator.
+        let refused = [
+            stake_tx(&node, &user, 1, 5_000),
+            delegate_tx(&node, &user, 2, &[4; 32], 5_000),
+        ];
+        for tx in refused {
+            let hash = tx.hash();
+            node.add_transaction(tx).unwrap();
+            produce_blocks(&mut node);
+            assert!(!node.transaction_outcome(&hash).unwrap().success);
+        }
+
+        // Unstaking takes what the shares are worth then, with its weight.
+        let (worth_before, _) = delegated_to(&node, &me.address());
+        node.add_transaction(unstake_tx(&node, &user, 3)).unwrap();
+        produce_blocks(&mut node);
+        let entry = node.unbonding[0].clone();
+        assert_eq!(entry.address, user.address());
+        assert_eq!(entry.delegated_to, Some(me.address()));
+        assert!(entry.delegated + 1 >= worth_before && entry.delegated <= worth_before);
+        let (left, weight) = delegated_to(&node, &me.address());
+        assert!(left <= 1, "only rounding is left");
+        assert_eq!(weight, Some(own + left));
+        assert_eq!(
+            node.state.read().unwrap().delegation_of(&user.address()),
+            None
+        );
+
+        let waiting = balance(&node, &user.address());
+        run_until(&mut node, |n| n.unbonding.is_empty());
+        assert_eq!(balance(&node, &user.address()), waiting + entry.delegated);
+    }
+
+    #[test]
+    fn test_the_treasury_and_contract_creators_are_paid() {
+        let kp = KeyPair::generate();
+        let mut genesis = test_genesis(&[&kp]);
+        let treasury = [0x77; 32];
+        genesis.params.treasury = Some(treasury);
+        let mut node = open(&temp_dir(), &kp, &genesis).unwrap();
+        let dev = fund(&mut node, 10_000_000_000);
+        let user = fund(&mut node, 10_000_000_000);
+
+        let code = thunder_lang::compile_source(
+            "contract Counter { state n: u256; fn bump() { self.n = self.n + 1; } }",
+        )
+        .unwrap();
+        let mut deploy = Transaction::new_deploy(
+            DEFAULT_CHAIN_ID,
+            0,
+            dev.address(),
+            bincode::serialize(&code).unwrap(),
+            3_000_000,
+            1,
+        );
+        deploy.sign(&dev);
+        node.add_transaction(deploy).unwrap();
+        produce_blocks(&mut node);
+        let contract = node
+            .state
+            .read()
+            .unwrap()
+            .derive_contract_address(&dev.address(), 0);
+        assert_eq!(
+            node.state.read().unwrap().contract_creator(&contract),
+            Some(dev.address())
+        );
+
+        let (dev_before, treasury_before) =
+            (balance(&node, &dev.address()), balance(&node, &treasury));
+        let mut call = Transaction::new_call(
+            DEFAULT_CHAIN_ID,
+            0,
+            user.address(),
+            contract,
+            0,
+            b"bump".to_vec(),
+            200_000,
+            1,
+        );
+        call.sign(&user);
+        let hash = call.hash();
+        node.add_transaction(call).unwrap();
+        let blocks = produce_blocks(&mut node);
+        let outcome = node.transaction_outcome(&hash).unwrap();
+        assert!(outcome.success, "{:?}", outcome.error);
+
+        let block = blocks
+            .iter()
+            .find(|b| b.transactions.iter().any(|tx| tx.hash() == hash))
+            .unwrap();
+        let share =
+            outcome.gas_used * block.header.base_fee * node.params.developer_share_percent / 100;
+        assert!(share > 0);
+        assert_eq!(balance(&node, &dev.address()), dev_before + share);
+        // It paid the base fee only (no tip): the treasury's half is the
+        // subsidy's other half, in every block.
+        let subsidy = node.params.block_subsidy;
+        assert_eq!(
+            balance(&node, &treasury),
+            treasury_before + blocks.len() as u64 * (subsidy - subsidy / 2)
+        );
+        let paid: Vec<(Address, u64)> = block
+            .transactions
+            .iter()
+            .filter(|tx| tx.kind == TransactionKind::SystemReward)
+            .map(|tx| (tx.to, tx.value))
+            .collect();
+        assert!(paid.contains(&(dev.address(), share)), "{paid:?}");
+        assert!(
+            paid.contains(&(treasury, subsidy - subsidy / 2)),
+            "{paid:?}"
+        );
+    }
+
+    #[test]
     fn test_unstaked_coins_unbond_before_they_are_paid_out() {
         let mut node = short_epoch_node();
         let start = 10_000_000u64;
@@ -2717,6 +3022,98 @@ mod tests {
             assert_eq!(entry.address, cheater.address());
             assert_eq!(entry.genesis, staked - cut, "the unbonding stake is cut");
             assert_eq!(balance(node, &genesis_pool), pool_before - cut, "burned");
+        }
+    }
+
+    #[test]
+    fn test_delegators_are_slashed_with_their_validator() {
+        let mut net = Network::new(4);
+        let cheater = net.keys[3].clone();
+        for _ in 0..6 {
+            net.step();
+        }
+        // One delegator stays, one leaves before the fork: both lose 10%.
+        let (stays, leaves) = (KeyPair::generate(), KeyPair::generate());
+        let amount = 1_000_000_000;
+        for kp in [&stays, &leaves] {
+            for node in &mut net.nodes {
+                node.state
+                    .write()
+                    .unwrap()
+                    .set_account(&kp.address(), Account::with_balance(10 * amount));
+            }
+        }
+        for kp in [&stays, &leaves] {
+            let tx = delegate_tx(&net.nodes[0], kp, 0, &cheater.address(), amount);
+            net.nodes[0].add_transaction(tx).unwrap();
+        }
+        let leaving = unstake_tx(&net.nodes[0], &leaves, 1);
+        let mut steps = 0;
+        while net.nodes.iter().any(|n| {
+            n.state
+                .read()
+                .unwrap()
+                .delegation_of(&leaves.address())
+                .is_none()
+        }) {
+            net.step();
+            steps += 1;
+            assert!(steps < 40, "the delegations never ran");
+        }
+        net.nodes[0].add_transaction(leaving).unwrap();
+        while net.nodes.iter().any(|n| n.unbonding.is_empty()) {
+            net.step();
+            steps += 1;
+            assert!(steps < 80, "the unstake never ran");
+        }
+        let pooled = delegated_to(&net.nodes[0], &cheater.address()).0;
+        let leaving_with = net.nodes[0].unbonding[0].delegated;
+
+        let original = net.nodes[0]
+            .consensus
+            .dag
+            .latest_event(&cheater.address())
+            .unwrap()
+            .event
+            .clone();
+        let fork = Event::new_signed(
+            &cheater,
+            &net.nodes[0].network_id(),
+            original.epoch,
+            original.self_parent,
+            original.other_parent,
+            vec![],
+            original.timestamp + 1,
+        );
+        net.nodes[0].add_event(fork).unwrap();
+        while net
+            .nodes
+            .iter()
+            .any(|n| !n.tombstoned.contains(&cheater.address()))
+        {
+            net.step();
+            steps += 1;
+            assert!(steps < 160, "the fork was never punished");
+        }
+
+        let percent = net.nodes[0].params.slash_percent;
+        for node in &net.nodes {
+            let pool = node
+                .state
+                .read()
+                .unwrap()
+                .delegation_pool(&cheater.address());
+            assert!(pool.closed, "it takes no new delegations");
+            assert!(
+                pool.amount <= pooled - pooled * percent / 100,
+                "the pool is cut"
+            );
+            let entry = node
+                .unbonding
+                .iter()
+                .find(|e| e.address == leaves.address())
+                .unwrap();
+            assert_eq!(entry.delegated, leaving_with - leaving_with * percent / 100);
         }
     }
 
