@@ -19,7 +19,6 @@ use thunder_network::genesis::{
 };
 use thunder_network::node::{Node, NodeConfig};
 use thunder_network::p2p::{P2p, P2pConfig};
-use thunder_vm::opcode::Instruction;
 use thunder_vm::vm::{ExecutionContext, ThunderVm};
 
 // ── CLI Definition ─────────────────────────────────────────────────────────
@@ -300,6 +299,10 @@ enum TxCommands {
         amount: u64,
         #[arg(short, long, default_value_t = 200_000)]
         gas_limit: u64,
+        /// An argument of the function, in order: a whole number, decimal or
+        /// 0x hex (an address is 0x hex). Repeat for each argument.
+        #[arg(long = "arg", value_parser = parse_arg)]
+        args: Vec<thunder_vm::Word>,
     },
 }
 
@@ -327,6 +330,9 @@ enum ContractCommands {
         /// Function to call.
         #[arg(short, long, default_value = "init")]
         function: String,
+        /// An argument of the function, in order (see `tx call --arg`).
+        #[arg(long = "arg", value_parser = parse_arg)]
+        args: Vec<thunder_vm::Word>,
     },
     /// Verify a deployed contract's source code by sending it to the Explorer Backend.
     Verify {
@@ -426,6 +432,13 @@ const NANO_PER_THDR: u64 = 1_000_000_000;
 
 /// Parse an amount in THDR ("2.5", "1000", "0.000000001") into nano-THDR,
 /// exactly: no floating point.
+/// A contract argument: decimal, or 0x hex of at most 32 bytes.
+fn parse_arg(text: &str) -> Result<thunder_vm::Word, String> {
+    text.trim().parse::<thunder_vm::Word>().map_err(|_| {
+        format!("'{text}' is not a whole number from 0 to 2^256-1 (decimal or 0x hex)")
+    })
+}
+
 fn parse_thdr(text: &str) -> Result<u64, String> {
     let text = text.trim();
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
@@ -1161,7 +1174,11 @@ fn main() {
                     }
                 }
             }
-            ContractCommands::Run { file, function } => {
+            ContractCommands::Run {
+                file,
+                function,
+                args,
+            } => {
                 println!("⚡ Running {}.{}()", file, function);
                 println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 
@@ -1175,7 +1192,19 @@ fn main() {
                             );
 
                             // Find the function entry point.
+                            let params = compiled
+                                .function_params
+                                .get(&function)
+                                .copied()
+                                .unwrap_or(0);
                             if let Some(&entry) = compiled.function_table.get(&function) {
+                                if args.len() != params {
+                                    println!(
+                                        "  ❌ {function}() takes {params} arguments, not {}: give each with --arg",
+                                        args.len()
+                                    );
+                                    std::process::exit(1);
+                                }
                                 let ctx = ExecutionContext {
                                     caller: [1u8; 32],
                                     contract_address: [2u8; 32],
@@ -1184,22 +1213,17 @@ fn main() {
                                     block_height: 1,
                                 };
 
-                                // Run VM starting at the function entry point.
-                                let instructions = compiled.instructions.clone();
-                                // Prepend a jump to the function entry.
-                                let mut exec_instructions = vec![Instruction::with_operand(
-                                    thunder_vm::opcode::OpCode::Jump,
-                                    (entry + 1) as u64,
-                                )];
-                                exec_instructions.extend(instructions);
-
+                                // Start at the function itself: calls inside
+                                // the code jump to absolute positions.
                                 let mut vm = ThunderVm::new(
-                                    exec_instructions,
+                                    compiled.instructions.clone(),
                                     ctx,
                                     10_000_000,
-                                    10, // base fee
+                                    1,
                                     BTreeMap::new(),
                                 );
+                                vm.set_pc(entry);
+                                vm.set_args(&args);
 
                                 match vm.execute() {
                                     Ok(result) => {
@@ -1215,10 +1239,16 @@ fn main() {
                                         } else {
                                             println!("  ✅ Execution successful!");
                                         }
-                                        if !result.logs.is_empty() {
+                                        for log in &result.logs {
+                                            let topics: Vec<String> = log
+                                                .topics
+                                                .iter()
+                                                .map(|t| format!("{t:#x}"))
+                                                .collect();
                                             println!(
-                                                "  Logs         : {} events emitted",
-                                                result.logs.len()
+                                                "  Event        : topics [{}], data {:#x}",
+                                                topics.join(", "),
+                                                log.data
                                             );
                                         }
                                         if !result.storage.is_empty() {
@@ -1476,6 +1506,7 @@ fn run_tx(args: &RpcArgs, action: TxCommands) -> Result<(), String> {
             function,
             amount,
             gas_limit,
+            args,
             ..
         } => {
             let tx = thunder_core::transaction::Transaction::new_call(
@@ -1484,7 +1515,7 @@ fn run_tx(args: &RpcArgs, action: TxCommands) -> Result<(), String> {
                 from,
                 to.expect("checked"),
                 amount,
-                function.clone().into_bytes(),
+                thunder_vm::abi::encode_call(&function, &args),
                 gas_limit,
                 signer.gas_price,
             );

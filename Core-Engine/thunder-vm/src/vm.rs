@@ -48,6 +48,13 @@ pub const SSTORE_UPDATE_GAS: u64 = 5_000;
 pub const SSTORE_SAME_GAS: u64 = 100;
 /// Maximum topics per log entry.
 pub const MAX_LOG_TOPICS: usize = 16;
+/// Most log entries one execution may emit. Logs are kept with the
+/// transaction's outcome on every node, so they are bounded like state.
+pub const MAX_LOGS: usize = 1_024;
+/// Gas per topic of a log entry, on top of the `Log` opcode's base cost.
+pub const LOG_TOPIC_GAS: u64 = 375;
+/// Gas for the data word of a log entry: 8 per byte kept.
+pub const LOG_DATA_GAS: u64 = 8 * WORD_BYTES as u64;
 /// Bytes in a word.
 pub const WORD_BYTES: usize = 32;
 
@@ -172,8 +179,10 @@ struct CallFrame {
 
 // ── Log Entry ──────────────────────────────────────────────────────────────
 
-/// An emitted event/log.
-#[derive(Debug, Clone)]
+/// An emitted event/log. Topics are in the order the code pushed them; code
+/// compiled from ThunderScript puts the event's id (`abi::event_topic`)
+/// first.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogEntry {
     pub topics: Vec<Word>,
     pub data: Word,
@@ -607,10 +616,16 @@ impl<'a> ThunderVm<'a> {
                 if topic_count > MAX_LOG_TOPICS {
                     return Err(VmError::LimitExceeded("log topics"));
                 }
+                if self.logs.len() >= MAX_LOGS {
+                    return Err(VmError::LimitExceeded("logs"));
+                }
+                self.charge(topic_count as u64 * LOG_TOPIC_GAS + LOG_DATA_GAS)?;
                 let mut topics = Vec::with_capacity(topic_count);
                 for _ in 0..topic_count {
                     topics.push(self.pop()?);
                 }
+                // Popped last first: put them back in the order pushed.
+                topics.reverse();
                 let data = self.pop()?;
                 self.logs.push(LogEntry { topics, data });
             }
@@ -1394,15 +1409,40 @@ mod tests {
     fn test_log_event() {
         let program = vec![
             Instruction::with_operand(OpCode::Push, 42),   // data
-            Instruction::with_operand(OpCode::Push, 1001), // topic
-            Instruction::with_operand(OpCode::Push, 1),    // topic_count
+            Instruction::with_operand(OpCode::Push, 1001), // first topic
+            Instruction::with_operand(OpCode::Push, 1002), // second topic
+            Instruction::with_operand(OpCode::Push, 2),    // topic_count
             Instruction::new(OpCode::Log),
             Instruction::new(OpCode::Halt),
         ];
         let mut vm = ThunderVm::new(program, default_ctx(), 100_000, 1, BTreeMap::new());
         let result = vm.execute().unwrap();
         assert_eq!(result.logs.len(), 1);
-        assert_eq!(result.logs[0].topics, vec![w(1001)]);
+        assert_eq!(
+            result.logs[0].topics,
+            vec![w(1001), w(1002)],
+            "in the order pushed"
+        );
         assert_eq!(result.logs[0].data, w(42));
+        let log_gas = crate::gas::gas_cost(OpCode::Log);
+        assert_eq!(
+            result.gas_used,
+            4 * crate::gas::gas_cost(OpCode::Push)
+                + log_gas
+                + 2 * LOG_TOPIC_GAS
+                + LOG_DATA_GAS
+                + crate::gas::gas_cost(OpCode::Halt)
+        );
+    }
+
+    #[test]
+    fn test_logs_are_bounded() {
+        let mut program = Vec::new();
+        for _ in 0..=MAX_LOGS {
+            program.push(Instruction::with_operand(OpCode::Push, 0));
+            program.push(Instruction::with_operand(OpCode::Push, 0));
+            program.push(Instruction::new(OpCode::Log));
+        }
+        assert!(matches!(run(program), Err(VmError::LimitExceeded("logs"))));
     }
 }

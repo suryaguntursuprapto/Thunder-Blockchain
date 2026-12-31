@@ -12,6 +12,21 @@
 use crate::vm::WORD_BYTES;
 use crate::Word;
 
+/// The first topic of every event a ThunderScript contract emits: the first
+/// 8 bytes of SHA3-256 of the event's name, as a number. `emit Transfer(a,
+/// b, amount)` logs topics `[event_topic("Transfer"), a, b]` and data
+/// `amount`.
+pub fn event_topic(name: &str) -> Word {
+    Word::from(event_id(name))
+}
+
+/// `event_topic` as the number it is.
+pub fn event_id(name: &str) -> u64 {
+    use sha3::{Digest, Sha3_256};
+    let digest = Sha3_256::digest(name.as_bytes());
+    u64::from_be_bytes(digest[..8].try_into().unwrap())
+}
+
 /// Most arguments one call may pass.
 pub const MAX_CALL_ARGS: usize = 64;
 

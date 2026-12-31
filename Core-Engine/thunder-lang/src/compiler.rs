@@ -259,10 +259,7 @@ impl Compiler {
                 self.compile_expression(condition)?;
                 self.emit(Instruction::new(OpCode::Require));
             }
-            Statement::Emit {
-                event_name: _,
-                args,
-            } => {
+            Statement::Emit { event_name, args } => {
                 // Push data (last arg or 0).
                 if let Some(last) = args.last() {
                     self.compile_expression(last)?;
@@ -270,12 +267,23 @@ impl Compiler {
                     self.emit(Instruction::with_operand(OpCode::Push, 0));
                 }
 
-                // Push topics (all args except the last are topics).
+                // Topics: the event's id, then every argument but the last.
                 let topic_args = if args.len() > 1 {
                     &args[..args.len() - 1]
                 } else {
                     &[]
                 };
+                if 1 + topic_args.len() > thunder_vm::vm::MAX_LOG_TOPICS {
+                    return Err(CompileError::General(format!(
+                        "event '{event_name}' has {} arguments; at most {} are allowed",
+                        args.len(),
+                        thunder_vm::vm::MAX_LOG_TOPICS
+                    )));
+                }
+                self.emit(Instruction::with_operand(
+                    OpCode::Push,
+                    thunder_vm::abi::event_id(event_name),
+                ));
                 for arg in topic_args {
                     self.compile_expression(arg)?;
                 }
@@ -283,7 +291,7 @@ impl Compiler {
                 // Push topic count.
                 self.emit(Instruction::with_operand(
                     OpCode::Push,
-                    topic_args.len() as u64,
+                    1 + topic_args.len() as u64,
                 ));
                 self.emit(Instruction::new(OpCode::Log));
             }
@@ -635,6 +643,41 @@ mod tests {
             return Err("reverted".into());
         }
         Ok(result.return_value)
+    }
+
+    #[test]
+    fn test_events_log_their_id_then_their_arguments() {
+        let source = "contract T { fn t() { emit Transfer(7, 8, 100); emit Ping(); } }";
+        let compiled = compile_source(source).unwrap();
+        let ctx = thunder_vm::ExecutionContext {
+            caller: [1; 32],
+            contract_address: [2; 32],
+            value: 0,
+            timestamp: 1,
+            block_height: 1,
+        };
+        let mut vm =
+            thunder_vm::ThunderVm::new(compiled.instructions, ctx, 1_000_000, 1, BTreeMap::new());
+        vm.set_pc(compiled.function_table["t"]);
+        let logs = vm.execute().unwrap().logs;
+        let topic = thunder_vm::abi::event_topic;
+        assert_eq!(logs.len(), 2);
+        assert_eq!(
+            logs[0].topics,
+            vec![topic("Transfer"), Word::from(7), Word::from(8)]
+        );
+        assert_eq!(logs[0].data, Word::from(100));
+        assert_eq!(logs[1].topics, vec![topic("Ping")]);
+        assert_eq!(logs[1].data, Word::ZERO);
+        assert_ne!(topic("Transfer"), topic("Ping"));
+
+        let too_many = format!(
+            "contract T {{ fn t() {{ emit E({}); }} }}",
+            ["1"; 17].join(", ")
+        );
+        assert!(compile_source(&too_many)
+            .unwrap_err()
+            .contains("at most 16"));
     }
 
     #[test]

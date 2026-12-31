@@ -106,7 +106,80 @@ fn tx_json(
         "gas_used": outcome.map(|o| o.gas_used),
         "fee": outcome.map(|o| o.fee.to_string()),
         "error": outcome.and_then(|o| o.error.clone()),
+        "logs": outcome.map(|o| o.logs.iter().map(log_json).collect::<Vec<_>>()),
     })
+}
+
+/// A contract event as JSON: 0x-hex address, topics and data.
+fn log_json(log: &thunder_core::state::Log) -> serde_json::Value {
+    serde_json::json!({
+        "address": thunder_core::crypto::address_to_hex(&log.address),
+        "topics": log.topics.iter().map(|t| format!("0x{}", hex::encode(t))).collect::<Vec<_>>(),
+        "data": format!("0x{}", hex::encode(log.data)),
+    })
+}
+
+/// Most blocks one `thunder_getLogs` call reads.
+pub const MAX_LOG_BLOCK_RANGE: u64 = 1_000;
+/// Most events one `thunder_getLogs` call returns.
+pub const MAX_LOGS_RETURNED: usize = 10_000;
+
+/// Which events `thunder_getLogs` returns.
+struct LogFilter {
+    address: Option<thunder_core::crypto::Address>,
+    /// Each position: any topic (`None`) or one of these.
+    topics: Vec<Option<Vec<[u8; 32]>>>,
+}
+
+impl LogFilter {
+    fn from_params(params: &serde_json::Value) -> Result<Self, String> {
+        let address = match params.get("address") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .and_then(|s| thunder_core::crypto::address_from_hex(s).ok())
+                    .ok_or("\"address\" must be a 0x address")?,
+            ),
+        };
+        let word = |v: &serde_json::Value| {
+            parse_word(v)
+                .map(thunder_vm::word_bytes)
+                .ok_or("a topic must be a number, a decimal string or a 0x string")
+        };
+        let topics = match params.get("topics") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::Array(positions)) => {
+                if positions.len() > thunder_vm::vm::MAX_LOG_TOPICS {
+                    return Err("too many topic positions".into());
+                }
+                positions
+                    .iter()
+                    .map(|p| match p {
+                        serde_json::Value::Null => Ok(None),
+                        serde_json::Value::Array(any) => {
+                            any.iter().map(word).collect::<Result<_, _>>().map(Some)
+                        }
+                        one => word(one).map(|w| Some(vec![w])),
+                    })
+                    .collect::<Result<_, _>>()?
+            }
+            Some(_) => return Err("\"topics\" must be an array".into()),
+        };
+        Ok(Self { address, topics })
+    }
+
+    fn matches(&self, log: &thunder_core::state::Log) -> bool {
+        self.address.is_none_or(|a| a == log.address)
+            && self
+                .topics
+                .iter()
+                .enumerate()
+                .all(|(i, wanted)| match wanted {
+                    None => true,
+                    Some(any) => log.topics.get(i).is_some_and(|t| any.contains(t)),
+                })
+    }
 }
 
 // ── RPC Context (Infura Foundation) ────────────────────────────────────────
@@ -889,6 +962,84 @@ impl RpcHandler {
                 )
             }
 
+            // Events of a block range, oldest first, filtered by contract
+            // and topics (position by position; null matches anything).
+            "thunder_getLogs" => {
+                let filter = match LogFilter::from_params(&request.params) {
+                    Ok(filter) => filter,
+                    Err(e) => return JsonRpcResponse::error(request.id, -32602, &e),
+                };
+                let block_param = |name: &str| request.params.get(name).and_then(|v| v.as_u64());
+                let (latest, storage, height) = {
+                    let node = context.node.read().unwrap();
+                    let storage = node.state.read().unwrap().shared_storage();
+                    (node.latest_block().clone(), storage, node.height())
+                };
+                // The range asked for is checked, then cut at the latest block.
+                let to = block_param("to_block").unwrap_or(height);
+                let from = block_param("from_block")
+                    .unwrap_or_else(|| to.saturating_sub(MAX_LOG_BLOCK_RANGE - 1));
+                if from > to {
+                    return JsonRpcResponse::error(
+                        request.id,
+                        -32602,
+                        "\"from_block\" is above \"to_block\"",
+                    );
+                }
+                if to - from >= MAX_LOG_BLOCK_RANGE {
+                    return JsonRpcResponse::error(
+                        request.id,
+                        -32602,
+                        &format!("ask for at most {MAX_LOG_BLOCK_RANGE} blocks at a time"),
+                    );
+                }
+                let to = to.min(height);
+                let id = request.id;
+                tokio::task::spawn_blocking(move || {
+                    let mut logs = Vec::new();
+                    for h in from..=to {
+                        let block = if h == latest.header.height {
+                            Some(latest.clone())
+                        } else {
+                            thunder_network::node::stored_block(&storage, h)
+                        };
+                        let Some(block) = block else { continue };
+                        for tx in block.transactions.iter().filter(|tx| !tx.kind.is_system()) {
+                            let hash = tx.hash();
+                            let Some(outcome) = thunder_network::node::stored_outcome(&storage, &hash)
+                            else {
+                                continue;
+                            };
+                            for (index, log) in outcome.logs.iter().enumerate() {
+                                if !filter.matches(log) {
+                                    continue;
+                                }
+                                if logs.len() == MAX_LOGS_RETURNED {
+                                    return JsonRpcResponse::error(
+                                        id,
+                                        -32602,
+                                        &format!(
+                                            "more than {MAX_LOGS_RETURNED} events: ask for fewer blocks"
+                                        ),
+                                    );
+                                }
+                                let mut entry = log_json(log);
+                                entry["block_height"] = h.into();
+                                entry["tx_hash"] = hash_hex(&hash).into();
+                                entry["log_index"] = index.into();
+                                logs.push(entry);
+                            }
+                        }
+                    }
+                    JsonRpcResponse::success(
+                        id,
+                        serde_json::json!({ "from_block": from, "to_block": to, "logs": logs }),
+                    )
+                })
+                .await
+                .unwrap_or_else(|_| JsonRpcResponse::error(id, -32603, "internal error"))
+            }
+
             "thunder_getCode" => {
                 let address_str = request
                     .params
@@ -1568,6 +1719,117 @@ mod tests {
             .error
             .is_some());
         assert!(RpcHandler::handle(&call("nope"), ctx).await.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_contract_events_can_be_read_back() {
+        use thunder_core::crypto::KeyPair;
+        use thunder_core::transaction::Transaction;
+        use thunder_vm::abi::{encode_call, event_topic};
+        let ctx = get_ctx().await;
+        let user = KeyPair::generate();
+        let contract = [6u8; 32];
+        let compiled =
+            thunder_lang::compile_source("contract E { fn ping(x: u256) { emit Pinged(x, 5); } }")
+                .unwrap();
+        let tx = {
+            let c = ctx.read().await;
+            let mut node = c.node.write().unwrap();
+            {
+                let mut state = node.state.write().unwrap();
+                state.set_account(
+                    &user.address(),
+                    thunder_core::state::Account::with_balance(10_000_000_000),
+                );
+                state.set_code(&contract, bincode::serialize(&compiled).unwrap());
+            }
+            let data = encode_call("ping", &[thunder_vm::Word::from(3)]);
+            let mut tx = Transaction::new_call(
+                node.chain_id,
+                0,
+                user.address(),
+                contract,
+                0,
+                data,
+                200_000,
+                1,
+            );
+            tx.sign(&user);
+            node.add_transaction(tx.clone()).unwrap();
+            for _ in 0..20 {
+                if !node.needs_event() {
+                    break;
+                }
+                node.create_event().unwrap();
+                node.process_consensus();
+            }
+            tx
+        };
+        let ask = |method: &str, params: serde_json::Value| {
+            let ctx = ctx.clone();
+            let req = make_request(method, params);
+            async move { RpcHandler::handle(&req, ctx).await }
+        };
+        let word = |v: thunder_vm::Word| format!("0x{}", hex::encode(thunder_vm::word_bytes(v)));
+        let pinged = word(event_topic("Pinged"));
+
+        let found = ask(
+            "thunder_getTransactionByHash",
+            serde_json::json!({ "hash": hash_hex(&tx.hash()) }),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(found["status"], "success", "{found}");
+        let expected = serde_json::json!({
+            "address": thunder_core::crypto::address_to_hex(&contract),
+            "topics": [pinged, word(thunder_vm::Word::from(3))],
+            "data": word(thunder_vm::Word::from(5)),
+        });
+        assert_eq!(found["logs"], serde_json::json!([expected]));
+
+        let address = thunder_core::crypto::address_to_hex(&contract);
+        let logs = ask(
+            "thunder_getLogs",
+            serde_json::json!({ "address": address, "topics": [pinged.clone()] }),
+        )
+        .await
+        .result
+        .unwrap();
+        let logs = logs["logs"].as_array().unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0]["tx_hash"], hash_hex(&tx.hash()));
+        assert_eq!(logs[0]["log_index"], 0);
+        assert_eq!(logs[0]["data"], expected["data"]);
+
+        // Another topic, any first topic but a wrong second, another contract.
+        for params in [
+            serde_json::json!({ "topics": ["0x01"] }),
+            serde_json::json!({ "topics": [null, 4] }),
+            serde_json::json!({ "address": thunder_core::crypto::address_to_hex(&[7u8; 32]) }),
+        ] {
+            let res = ask("thunder_getLogs", params.clone()).await.result.unwrap();
+            assert!(res["logs"].as_array().unwrap().is_empty(), "{params}");
+        }
+        let res = ask(
+            "thunder_getLogs",
+            serde_json::json!({ "topics": [null, [3, 4]] }),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(
+            res["logs"].as_array().unwrap().len(),
+            1,
+            "one of several topics"
+        );
+
+        let too_wide = ask(
+            "thunder_getLogs",
+            serde_json::json!({ "from_block": 0, "to_block": MAX_LOG_BLOCK_RANGE }),
+        )
+        .await;
+        assert!(too_wide.error.unwrap().message.contains("at most"));
     }
 
     #[tokio::test]

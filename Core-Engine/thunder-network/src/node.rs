@@ -88,6 +88,8 @@ pub struct TxOutcome {
     /// Fee actually paid: gas_used × gas_price.
     pub fee: u64,
     pub error: Option<String>,
+    /// Events the contract code emitted, in order.
+    pub logs: Vec<thunder_core::state::Log>,
 }
 
 /// Unstaked coins waiting to be paid out. Until then they can be slashed.
@@ -1207,6 +1209,7 @@ impl Node {
                             gas_used: receipt.gas_used,
                             fee: receipt.fee,
                             error: receipt.error,
+                            logs: receipt.logs,
                         },
                     ));
                     transactions.push(tx.clone());

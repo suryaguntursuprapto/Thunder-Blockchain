@@ -85,6 +85,17 @@ pub struct Receipt {
     /// Fee actually paid: gas_used × gas_price.
     pub fee: u64,
     pub error: Option<String>,
+    /// Events the contract code emitted, in order. None when it failed.
+    pub logs: Vec<Log>,
+}
+
+/// An event emitted by contract code (`emit Name(args)`): the contract,
+/// its topics in order, and one data word.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Log {
+    pub address: Address,
+    pub topics: Vec<[u8; 32]>,
+    pub data: [u8; 32],
 }
 
 /// Why execution failed, and how much execution gas it burned.
@@ -180,6 +191,8 @@ pub struct WorldState {
     /// While executing a transaction: the previous entry of every slot it
     /// wrote and the code it stored, for the rollback.
     slot_journal: Option<SlotJournal>,
+    /// Events emitted by the transaction executing now.
+    tx_logs: Vec<Log>,
     code_journal: Option<Vec<Hash>>,
     /// Decoded contracts by code hash, so a call does not decode its code.
     contracts: Mutex<HashMap<Hash, Arc<CompiledContract>>>,
@@ -221,6 +234,7 @@ impl WorldState {
             slots: HashMap::new(),
             codes: HashMap::new(),
             slot_journal: None,
+            tx_logs: Vec::new(),
             code_journal: None,
             contracts: Mutex::new(HashMap::new()),
             new_keys: HashMap::new(),
@@ -457,6 +471,7 @@ impl WorldState {
         self.journal = Some(HashMap::new());
         self.slot_journal = Some(HashMap::new());
         self.code_journal = Some(Vec::new());
+        self.tx_logs.clear();
         // A bug that panics during execution becomes a failed transaction (and
         // is rolled back) instead of poisoning the state lock.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -466,6 +481,7 @@ impl WorldState {
         let journal = self.journal.take().unwrap_or_default();
         let slot_journal = self.slot_journal.take().unwrap_or_default();
         let code_journal = self.code_journal.take().unwrap_or_default();
+        let mut logs = std::mem::take(&mut self.tx_logs);
 
         let (success, exec_gas, error) = match outcome {
             Ok(gas) => (true, gas, None),
@@ -490,6 +506,7 @@ impl WorldState {
                     }
                 }
                 self.system_contracts = system_contracts_before;
+                logs.clear();
                 (false, failure.gas_used, Some(failure.reason))
             }
         };
@@ -509,6 +526,7 @@ impl WorldState {
             gas_used,
             fee,
             error,
+            logs,
         })
     }
 
@@ -744,6 +762,11 @@ impl WorldState {
             self.move_value(&contract_addr, &transfer.to, transfer.amount)
                 .map_err(|f| ExecFailure::new(gas_used, f.reason))?;
         }
+        self.tx_logs.extend(result.logs.into_iter().map(|log| Log {
+            address: contract_addr,
+            topics: log.topics.into_iter().map(thunder_vm::word_bytes).collect(),
+            data: thunder_vm::word_bytes(log.data),
+        }));
         Ok(gas_used)
     }
 
@@ -1369,6 +1392,69 @@ mod tests {
         let mut tx = Transaction::new_call(1, nonce, sender.address(), to, 0, data, 200_000, 1);
         tx.sign(sender);
         tx
+    }
+
+    #[test]
+    fn test_a_call_reports_its_events_unless_it_fails() {
+        // ping(): log topic 7, data 9. fail(): the same log, then revert.
+        let log = || {
+            vec![
+                Instruction::with_operand(OpCode::Push, 9),
+                Instruction::with_operand(OpCode::Push, 7),
+                Instruction::with_operand(OpCode::Push, 1),
+                Instruction::new(OpCode::Log),
+            ]
+        };
+        let mut instructions = log();
+        instructions.push(Instruction::new(OpCode::Halt));
+        let fail_at = instructions.len();
+        instructions.extend(log());
+        instructions.push(Instruction::with_operand(OpCode::Push, 0));
+        instructions.push(Instruction::new(OpCode::Require));
+        let compiled = CompiledContract {
+            name: "Events".to_string(),
+            instructions,
+            function_table: BTreeMap::from([
+                ("ping".to_string(), 0),
+                ("fail".to_string(), fail_at),
+            ]),
+            state_slots: Default::default(),
+            function_params: Default::default(),
+        };
+        let mut state = temp_state();
+        let contract = [5u8; 32];
+        state.set_code(&contract, bincode::serialize(&compiled).unwrap());
+        let sender = funded(&mut state, 10_000_000);
+
+        let ok = state
+            .apply_transaction(&call(&sender, 0, contract, b"ping".to_vec()), &BLOCK)
+            .unwrap();
+        assert!(ok.success, "{:?}", ok.error);
+        let word = |v: u64| thunder_vm::word_bytes(Word::from(v));
+        assert_eq!(
+            ok.logs,
+            vec![Log {
+                address: contract,
+                topics: vec![word(7)],
+                data: word(9),
+            }]
+        );
+
+        let failed = state
+            .apply_transaction(&call(&sender, 1, contract, b"fail".to_vec()), &BLOCK)
+            .unwrap();
+        assert!(!failed.success);
+        assert!(failed.logs.is_empty(), "a failed call emitted nothing");
+
+        // A plain transfer has no events, and the last call's are gone.
+        let mut transfer =
+            Transaction::new_transfer(1, 2, sender.address(), [8u8; 32], 1, 21_000, 1);
+        transfer.sign(&sender);
+        assert!(state
+            .apply_transaction(&transfer, &BLOCK)
+            .unwrap()
+            .logs
+            .is_empty());
     }
 
     #[test]
