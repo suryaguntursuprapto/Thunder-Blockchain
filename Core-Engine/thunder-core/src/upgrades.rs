@@ -29,18 +29,38 @@ pub enum Feature {
     /// Changes nothing. Lets operators rehearse an upgrade on a testnet:
     /// scheduling, the rolling binary update, and the switch at the height.
     Noop,
+    /// A stake below the minimum stays in the pool; a later stake that brings
+    /// the total to the minimum registers the validator with the total.
+    /// Before, only the last stake counted, so it never registered.
+    StakeAddsUp,
+    /// A hash of the validator set, the unbonding queue and the slashed
+    /// validators is kept in the state, so the state root (and the block
+    /// hash) covers them: a node that derived them differently is caught at
+    /// the next block, and a state snapshot can be checked whole.
+    ValidatorCommitment,
+    /// Once there are enough validators, a delegation may not lift a
+    /// validator above `MAX_VALIDATOR_SHARE_PERCENT` of all stake.
+    ValidatorShareCap,
 }
 
 impl Feature {
     /// Every feature this version knows. A new network starts with all of
     /// them on (`Schedule::all_from_genesis`).
-    pub const ALL: [Feature; 1] = [Feature::Noop];
+    pub const ALL: [Feature; 4] = [
+        Feature::Noop,
+        Feature::StakeAddsUp,
+        Feature::ValidatorCommitment,
+        Feature::ValidatorShareCap,
+    ];
 
     /// The feature's name in genesis files and in peer messages. Never
     /// change it: nodes compare schedules by name.
     pub fn name(self) -> &'static str {
         match self {
             Feature::Noop => "noop",
+            Feature::StakeAddsUp => "stake-adds-up",
+            Feature::ValidatorCommitment => "validator-commitment",
+            Feature::ValidatorShareCap => "validator-share-cap",
         }
     }
 

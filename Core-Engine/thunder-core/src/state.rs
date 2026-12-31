@@ -55,6 +55,9 @@ pub const UNDELEGATE_GAS: u64 = 2 * thunder_vm::vm::SSTORE_UPDATE_GAS;
 // can reach: its own keys are 32 bytes, these are longer.
 /// Slot of every contract holding the address that deployed it.
 const CREATOR_KEY: &[u8] = b"thunder:creator";
+/// StakingPool slot holding the node's validator commitment
+/// (`Feature::ValidatorCommitment`).
+const VALIDATORS_KEY: &[u8] = b"thunder:validators";
 /// StakingPool slot of a validator's delegation pool, then its address.
 const DELEGATION_POOL_KEY: &[u8] = b"thunder:delegation-pool:";
 /// StakingPool slot of a delegator's delegation, then its address.
@@ -138,7 +141,19 @@ pub struct BlockContext {
     pub features: FeatureSet,
     /// The lowest gas price a transaction of this block may offer.
     pub base_fee: u64,
+    /// All stake voting now, when `Feature::ValidatorShareCap` limits
+    /// delegations (there are at least `MIN_VALIDATORS_FOR_SHARE_CAP`
+    /// validators); None when nothing limits them.
+    pub share_cap_total: Option<u64>,
 }
+
+/// Most of all stake one validator may reach through delegations, once the
+/// network has `MIN_VALIDATORS_FOR_SHARE_CAP` validators. A third keeps any
+/// one validator from halting the chain alone.
+pub const MAX_VALIDATOR_SHARE_PERCENT: u64 = 33;
+/// Below this many validators any one holds a large share anyway, and a cap
+/// would only stop delegation.
+pub const MIN_VALIDATORS_FOR_SHARE_CAP: usize = 4;
 
 /// Result of executing a valid (block-includable) transaction.
 ///
@@ -717,7 +732,7 @@ impl WorldState {
             return Err(ExecFailure::new(0, "stake amount must be greater than 0"));
         }
         if tx.data.len() == ADDRESS_LEN {
-            return self.execute_delegate(tx, gas_limit);
+            return self.execute_delegate(tx, block, gas_limit);
         }
         if self.delegation_of(&tx.from).is_some() {
             return Err(ExecFailure::new(
@@ -974,6 +989,21 @@ impl WorldState {
             .saturating_add(self.pool_stake("StakingPool", address))
     }
 
+    /// Keep `hash`, the hash of the validator records the node holds outside
+    /// the state, in the state: the state root then covers them.
+    pub fn set_validator_commitment(&mut self, hash: Hash) {
+        if let Ok(staking_pool) = self.staking_pool_address() {
+            self.set_slot(&staking_pool, VALIDATORS_KEY, hash.to_vec());
+        }
+    }
+
+    /// The validator commitment of the last block that kept one.
+    pub fn validator_commitment(&self) -> Option<Hash> {
+        let staking_pool = self.staking_pool_address().ok()?;
+        let bytes = self.slot(&staking_pool, VALIDATORS_KEY)?;
+        bytes.as_slice().try_into().ok()
+    }
+
     /// The coins delegated to `validator`.
     pub fn delegation_pool(&self, validator: &Address) -> DelegationPool {
         let Ok(staking_pool) = self.staking_pool_address() else {
@@ -1032,7 +1062,12 @@ impl WorldState {
 
     /// A Stake whose data is a validator's address: the coins go to
     /// StakingPool, as shares of that validator's delegation pool.
-    fn execute_delegate(&mut self, tx: &Transaction, gas_limit: u64) -> Result<u64, ExecFailure> {
+    fn execute_delegate(
+        &mut self,
+        tx: &Transaction,
+        block: &BlockContext,
+        gas_limit: u64,
+    ) -> Result<u64, ExecFailure> {
         if gas_limit < DELEGATE_GAS {
             return Err(ExecFailure::new(
                 gas_limit,
@@ -1071,6 +1106,17 @@ impl WorldState {
         }
         if pool.shares > 0 && pool.amount == 0 {
             return fail(format!("the delegations to {name} were slashed to nothing"));
+        }
+        if let Some(total) = block.share_cap_total {
+            let weight =
+                self.own_stake(&validator) as u128 + pool.amount as u128 + tx.value as u128;
+            let limit = (total as u128 + tx.value as u128) * MAX_VALIDATOR_SHARE_PERCENT as u128;
+            if weight * 100 > limit {
+                return fail(format!(
+                    "{name} would hold more than {MAX_VALIDATOR_SHARE_PERCENT}% of all stake: \
+                     delegate to another validator"
+                ));
+            }
         }
         let new_shares = if pool.shares == 0 {
             tx.value as u128
@@ -1410,6 +1456,7 @@ mod tests {
         timestamp: 1_700_000_000,
         features: FeatureSet::NONE,
         base_fee: 1,
+        share_cap_total: None,
     };
 
     /// Install a contract with `init`, `ok` (stores 42 at slot 0) and `fail`

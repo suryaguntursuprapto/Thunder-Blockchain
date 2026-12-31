@@ -370,6 +370,8 @@ impl Genesis {
             timestamp: self.timestamp,
             features: self.upgrades.features_at(0),
             base_fee: thunder_core::fees::MIN_BASE_FEE,
+            // Genesis stakes are no delegations.
+            share_cap_total: None,
         };
         let mut transactions = Vec::new();
 

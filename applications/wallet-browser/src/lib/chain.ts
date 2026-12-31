@@ -214,6 +214,30 @@ export interface StakingInfo {
   minStake: bigint
   /** The StakingPool contract, which every staking transaction goes to. */
   pool: string
+  /** The most of all stake a delegation may lift a validator to, when the
+   *  network enforces it now (enough validators); null otherwise. */
+  shareCapPercent: number | null
+}
+
+/** All stake voting: the validators' own stake and what is delegated to them. */
+export const totalStake = (validators: ValidatorInfo[]) => validators.reduce((sum, v) => sum + v.stake, 0n)
+
+/** A validator's share of all stake, in percent, after `extra` more is
+ *  delegated to it. */
+export function shareAfter(validators: ValidatorInfo[], validator: string, extra = 0n): number {
+  const v = validators.find(x => sameAddress(x.address, validator))
+  const total = totalStake(validators) + extra
+  if (!v || total === 0n) return 0
+  return Number(((v.stake + extra) * 10_000n) / total) / 100
+}
+
+/** Whether the node would refuse delegating `amount` to `validator`: the
+ *  same rule as the node, weight·100 > (total + amount)·cap. */
+export function exceedsShareCap(info: Pick<StakingInfo, 'validators' | 'shareCapPercent'>, validator: string, amount: bigint): boolean {
+  if (info.shareCapPercent === null) return false
+  const v = info.validators.find(x => sameAddress(x.address, validator))
+  if (!v) return false
+  return (v.stake + amount) * 100n > (totalStake(info.validators) + amount) * BigInt(info.shareCapPercent)
 }
 
 interface ValidatorsResponse {
@@ -223,6 +247,7 @@ interface ValidatorsResponse {
 }
 
 interface SystemInfoResponse {
+  validator_share_cap?: { percent: number; min_validators: number; applies: boolean } | null
   params?: {
     min_stake?: number | string
     slash_percent?: number
@@ -269,6 +294,7 @@ export async function fetchStaking(network: Network, address: string): Promise<S
     unbondingEpochs: p.unbonding_epochs ?? 0,
     minStake: BigInt(p.min_stake ?? 0),
     pool: info.system_contracts?.StakingPool ?? '',
+    shareCapPercent: info.validator_share_cap?.applies ? info.validator_share_cap.percent : null,
   }
 }
 

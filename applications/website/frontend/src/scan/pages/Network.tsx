@@ -103,6 +103,14 @@ function NetworkRules() {
         {typeof p.developerSharePercent === 'number' && (
           <Row label="Developer share" hint="Paid out of the base fee, which is otherwise burned">{p.developerSharePercent}% of the base fee of each successful contract call goes to the contract's creator</Row>
         )}
+        {stats.validatorShareCap && (
+          <Row label="Validator cap" hint="No validator may hold enough stake to halt the chain alone">
+            Delegations cannot lift a validator above {stats.validatorShareCap.percent}% of all stake
+            {stats.validatorShareCap.applies
+              ? ''
+              : <span className="ts-faint"> · from {stats.validatorShareCap.min_validators} validators on</span>}
+          </Row>
+        )}
         {typeof p.delegationCommissionPercent === 'number' && (
           <Row label="Delegation">Any holder can delegate to a validator; the validator keeps {p.delegationCommissionPercent}% of its delegators' rewards, and slashing cuts both</Row>
         )}

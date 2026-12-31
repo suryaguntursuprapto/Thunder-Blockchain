@@ -21,14 +21,17 @@ use thunder_consensus::types::{Event, MAX_EVENT_TXS, MAX_EVIDENCE_PER_EVENT};
 use thunder_core::block::{tx_root, Block, BlockHeader, BlockSignature};
 use thunder_core::crypto::{self, Address, Hash, KeyPair, PublicKey};
 use thunder_core::evidence::{evidence_root, EquivocationProof, EventHeader};
-use thunder_core::state::{BlockContext, SignatureCheck, WorldState, MAX_TX_GAS, MIN_GAS_PRICE};
+use thunder_core::state::{
+    BlockContext, SignatureCheck, WorldState, MAX_TX_GAS, MIN_GAS_PRICE,
+    MIN_VALIDATORS_FOR_SHARE_CAP,
+};
 use thunder_core::transaction::{
     verify_signatures, Transaction, TransactionKind, VerifiedTransaction,
 };
-use thunder_core::upgrades::Schedule;
+use thunder_core::upgrades::{Feature, FeatureSet, Schedule};
 
 use crate::genesis::{ChainParams, Genesis};
-use crate::mempool::Mempool;
+use crate::mempool::{self, Mempool};
 use crate::tx_store;
 
 /// Our own event, in the graph but not on disk yet (see `Node::add_own_event`).
@@ -53,6 +56,12 @@ impl OwnEvent {
 
 /// Maximum number of pending transactions held in the mempool.
 pub const MAX_MEMPOOL_TXS: usize = 10_000;
+/// Transactions one sender may have pending.
+pub const MAX_PENDING_PER_SENDER: usize = 5;
+/// How much more a replacement (same sender and nonce) must offer per gas.
+pub const REPLACE_PRICE_BUMP_PERCENT: u64 = 10;
+/// How long a transaction may wait in the mempool.
+pub const MEMPOOL_TTL: std::time::Duration = std::time::Duration::from_secs(3 * 60 * 60);
 
 pub use thunder_core::limits::{BLOCK_GAS_LIMIT, MAX_BLOCK_BYTES, MAX_TX_DATA_BYTES};
 
@@ -297,6 +306,7 @@ impl Node {
             pending_evidence: BTreeMap::new(),
             reported_evidence: BTreeSet::new(),
         }
+        .with_checked_validator_records()?
         .with_collected_evidence())
     }
 
@@ -381,6 +391,16 @@ impl Node {
         Ok(())
     }
 
+    /// The validator records read from the node's metadata must be the ones
+    /// the state committed to, once the chain keeps a commitment.
+    fn with_checked_validator_records(self) -> Result<Self, NodeError> {
+        let committed = self.state.read().unwrap().validator_commitment();
+        match committed {
+            Some(hash) if hash != self.validator_commitment() => Err(NodeError::CorruptState),
+            _ => Ok(self),
+        }
+    }
+
     /// When each network upgrade switches on.
     pub fn upgrades(&self) -> &Schedule {
         &self.upgrades
@@ -395,6 +415,7 @@ impl Node {
             timestamp,
             features: self.upgrades.features_at(height),
             base_fee: thunder_core::fees::MIN_BASE_FEE,
+            share_cap_total: None,
         }
     }
 
@@ -533,6 +554,85 @@ impl Node {
         self.admit(tx.into_inner(), true, relay, Some(*from))
     }
 
+    /// The checks of `admit` that cost no signature check: chain id, gas,
+    /// price, data, nonce and balance. P2P and RPC run them first, so a
+    /// transaction that would be refused anyway costs no signature check.
+    /// The nonce may be the next one, or that of a pending transaction it
+    /// would replace.
+    pub fn precheck(&self, tx: &Transaction) -> Result<(), String> {
+        self.precheck_with(tx, false)
+    }
+
+    /// `precheck` for a batch from a peer, checked before any of it is
+    /// admitted: a sender's later nonces in the batch follow ones not
+    /// pending yet, so any nonce within `MAX_PENDING_PER_SENDER` of the
+    /// account's passes.
+    pub fn precheck_batched(&self, tx: &Transaction) -> Result<(), String> {
+        self.precheck_with(tx, true)
+    }
+
+    fn precheck_with(&self, tx: &Transaction, batched: bool) -> Result<(), String> {
+        // SystemReward transactions are created by the block producer only and
+        // must never enter through the mempool.
+        if tx.kind.is_system() {
+            return Err(format!("{:?} transactions cannot be submitted", tx.kind));
+        }
+        if tx.kind == TransactionKind::Unstake && self.is_last_validator(&tx.from) {
+            return Err("the last validator cannot unstake: the chain would stop".to_string());
+        }
+        if tx.chain_id != self.chain_id {
+            return Err(format!(
+                "invalid chain id: expected {}, got {}",
+                self.chain_id, tx.chain_id
+            ));
+        }
+        if tx.gas_limit < tx.intrinsic_gas() {
+            return Err(format!(
+                "gas limit {} is below the intrinsic gas {}",
+                tx.gas_limit,
+                tx.intrinsic_gas()
+            ));
+        }
+        if tx.gas_limit > MAX_TX_GAS {
+            return Err(format!(
+                "gas limit {} exceeds the maximum {}",
+                tx.gas_limit, MAX_TX_GAS
+            ));
+        }
+        let base_fee = self.next_base_fee();
+        if tx.gas_price < MIN_GAS_PRICE.max(base_fee) {
+            return Err(format!(
+                "gas price {} is below the base fee {base_fee}",
+                tx.gas_price
+            ));
+        }
+        if tx.data.len() > MAX_TX_DATA_BYTES {
+            return Err(format!(
+                "transaction data too large: {} bytes (max {})",
+                tx.data.len(),
+                MAX_TX_DATA_BYTES
+            ));
+        }
+        tx.check_data()?;
+
+        let account = self.state.read().unwrap().get_account(&tx.from);
+        let next = account
+            .nonce
+            .saturating_add(self.mempool.pending_from(&tx.from) as u64);
+        let highest = if batched {
+            account.nonce.saturating_add(MAX_PENDING_PER_SENDER as u64)
+        } else {
+            next
+        };
+        if tx.nonce < account.nonce || tx.nonce > highest {
+            return Err(format!("invalid nonce: expected {next}, got {}", tx.nonce));
+        }
+        if mempool::cost_of(tx) > account.balance as u128 {
+            return Err(insufficient(tx, account.balance));
+        }
+        Ok(())
+    }
+
     /// Every transaction in the mempool has a checked signature: blocks
     /// rely on that to skip checking it again.
     /// `from`: the peer that sent it, or none for our own clients.
@@ -543,113 +643,86 @@ impl Node {
         relay: bool,
         from: Option<Address>,
     ) -> Result<(), String> {
-        // SystemReward transactions are created by the block producer only and
-        // must never enter through the mempool.
-        if tx.kind.is_system() {
-            return Err(format!("{:?} transactions cannot be submitted", tx.kind));
-        }
-        if tx.kind == TransactionKind::Unstake && self.is_last_validator(&tx.from) {
-            return Err("the last validator cannot unstake: the chain would stop".to_string());
-        }
-
-        if tx.chain_id != self.chain_id {
-            return Err(format!(
-                "invalid chain id: expected {}, got {}",
-                self.chain_id, tx.chain_id
-            ));
-        }
-
-        if tx.gas_limit < tx.intrinsic_gas() {
-            return Err(format!(
-                "gas limit {} is below the intrinsic gas {}",
-                tx.gas_limit,
-                tx.intrinsic_gas()
-            ));
-        }
-
-        if tx.gas_limit > MAX_TX_GAS {
-            return Err(format!(
-                "gas limit {} exceeds the maximum {}",
-                tx.gas_limit, MAX_TX_GAS
-            ));
-        }
-
-        let base_fee = self.next_base_fee();
-        if tx.gas_price < MIN_GAS_PRICE.max(base_fee) {
-            return Err(format!(
-                "gas price {} is below the base fee {base_fee}",
-                tx.gas_price
-            ));
-        }
-        tx.check_data()?;
-
+        self.precheck(&tx)?;
         if !checked && !tx.verify_signature_with(self.recorded_key(&tx).as_ref()) {
             return Err("invalid transaction signature".to_string());
         }
-
-        if tx.data.len() > MAX_TX_DATA_BYTES {
-            return Err(format!(
-                "transaction data too large: {} bytes (max {})",
-                tx.data.len(),
-                MAX_TX_DATA_BYTES
-            ));
-        }
-
-        // A full mempool makes room only for a better offer.
-        let evict = if self.mempool.len() >= MAX_MEMPOOL_TXS {
-            match self.mempool.cheapest_last() {
-                Some((hash, price)) if tx.gas_price > price => Some(hash),
-                Some((_, price)) => {
-                    return Err(format!("mempool is full: offer a gas price above {price}"))
-                }
-                None => return Err("mempool is full, try again later".to_string()),
-            }
-        } else {
-            None
-        };
 
         let tx_hash = tx.hash();
         if self.mempool.contains(&tx_hash) {
             return Err("transaction already in mempool".to_string());
         }
+        let balance = self.state.read().unwrap().get_account(&tx.from).balance as u128;
+        let pending_cost = self.mempool.pending_cost(&tx.from);
 
-        // Strict sequential nonces: the next tx from a sender must use the
-        // account nonce plus the number of its txs already pending.
-        let expected_nonce = self.next_nonce(&tx.from);
-        if tx.nonce != expected_nonce {
-            return Err(format!(
-                "invalid nonce: expected {}, got {}",
-                expected_nonce, tx.nonce
-            ));
+        // The nonce of a pending one: a replacement, which must pay enough
+        // more to be worth relaying again.
+        let replaced = self
+            .mempool
+            .get_by_nonce(&tx.from, tx.nonce)
+            .map(|(hash, old)| (*hash, old.gas_price, mempool::cost_of(old)));
+        if let Some((old_hash, old_price, old_cost)) = replaced {
+            let needed = old_price
+                .saturating_add(old_price * REPLACE_PRICE_BUMP_PERCENT / 100)
+                .max(old_price.saturating_add(1));
+            if tx.gas_price < needed {
+                return Err(format!(
+                    "a transaction with nonce {} is pending: a replacement must offer a gas \
+                     price of at least {needed}",
+                    tx.nonce
+                ));
+            }
+            if pending_cost - old_cost + mempool::cost_of(&tx) > balance {
+                return Err(insufficient_with_pending(
+                    &tx,
+                    balance,
+                    pending_cost - old_cost,
+                ));
+            }
+            self.mempool.replace(&old_hash, tx_hash, tx.clone());
+            self.left_to_owner.remove(&old_hash);
+            self.track_new(tx_hash, &tx, relay, from);
+            return Ok(());
         }
 
-        // Strict Balance Pre-Flight Check preventing empty wallets from bypassing EVM
-        let sender = self.state.read().unwrap().get_account(&tx.from);
-        let total_cost = tx.value.saturating_add(tx.max_fee());
-        if sender.balance < total_cost {
-            return Err(format!(
-                "Insufficient Balance. Required: {:.9} THDR (Amount: {:.9} + Gas: {:.9}), Available: {:.9} THDR",
-                total_cost as f64 / 1_000_000_000.0,
-                tx.value as f64 / 1_000_000_000.0,
-                tx.max_fee() as f64 / 1_000_000_000.0,
-                sender.balance as f64 / 1_000_000_000.0
-            ));
+        // Together, a sender's pending transactions may not promise more
+        // than its balance: the extra ones would be left out of blocks for
+        // free.
+        if pending_cost + mempool::cost_of(&tx) > balance {
+            return Err(insufficient_with_pending(&tx, balance, pending_cost));
         }
 
         // --- Anti-Spam Mempool Rate Limiting ---
-        let max_tx_per_sender = 5;
         let sender_tx_count = self.mempool.pending_from(&tx.from);
-        if sender_tx_count >= max_tx_per_sender {
+        if sender_tx_count >= MAX_PENDING_PER_SENDER {
             return Err(format!(
                 "Mempool rate limit exceeded for address {:?}: Max {} pending transactions allowed",
-                tx.from, max_tx_per_sender
+                tx.from, MAX_PENDING_PER_SENDER
             ));
         }
 
-        if let Some(hash) = evict {
-            self.mempool.remove(&hash);
-            self.left_to_owner.remove(&hash);
+        // A full mempool makes room only for a better offer.
+        if self.mempool.len() >= MAX_MEMPOOL_TXS {
+            match self.mempool.cheapest_last() {
+                Some((hash, price)) if tx.gas_price > price => {
+                    self.mempool.remove(&hash);
+                    self.left_to_owner.remove(&hash);
+                }
+                Some((_, price)) => {
+                    return Err(format!("mempool is full: offer a gas price above {price}"))
+                }
+                None => return Err("mempool is full, try again later".to_string()),
+            }
         }
+
+        self.track_new(tx_hash, &tx, relay, from);
+        self.mempool.push(tx_hash, tx);
+        Ok(())
+    }
+
+    /// Relay a newly admitted transaction, and note when a validator may
+    /// put it in an event itself.
+    fn track_new(&mut self, tx_hash: Hash, tx: &Transaction, relay: bool, from: Option<Address>) {
         if relay {
             self.new_transactions.push((tx_hash, tx.clone()));
         }
@@ -664,8 +737,21 @@ impl Node {
                     .insert(tx_hash, Instant::now() + OWNER_WAIT);
             }
         }
-        self.mempool.push(tx_hash, tx);
-        Ok(())
+    }
+
+    /// Drop pending transactions older than `MEMPOOL_TTL`, with the later
+    /// ones of their senders. A transaction that cannot be included (e.g.
+    /// priced below a base fee that rose) would otherwise block its sender
+    /// for good.
+    pub fn expire_mempool(&mut self) -> usize {
+        let Some(cutoff) = Instant::now().checked_sub(MEMPOOL_TTL) else {
+            return 0;
+        };
+        let dropped = self.mempool.expire(cutoff);
+        for hash in &dropped {
+            self.left_to_owner.remove(hash);
+        }
+        dropped.len()
     }
 
     /// The validator that puts a transaction in an event first: one of the
@@ -1186,11 +1272,15 @@ impl Node {
             } else {
                 SignatureCheck::Verify
             };
+            let tx_ctx = BlockContext {
+                share_cap_total: self.share_cap_total(&ctx, tx),
+                ..ctx
+            };
             let result = self
                 .state
                 .write()
                 .unwrap()
-                .apply_transaction_checked(tx, &ctx, signature);
+                .apply_transaction_checked(tx, &tx_ctx, signature);
             match result {
                 Ok(receipt) => {
                     gas_left -= tx.gas_limit;
@@ -1230,7 +1320,7 @@ impl Node {
                         }
                         // The validator set only follows *successful* staking
                         // txs, so an underfunded Stake can never add stake.
-                        self.update_validator_set(tx);
+                        self.update_validator_set(tx, ctx.features);
                     } else {
                         tracing::warn!(
                             "Tx 0x{} failed: {}",
@@ -1346,6 +1436,14 @@ impl Node {
                     amount,
                 ));
             }
+        }
+
+        if ctx.features.contains(Feature::ValidatorCommitment) {
+            let commitment = self.validator_commitment();
+            self.state
+                .write()
+                .unwrap()
+                .set_validator_commitment(commitment);
         }
 
         Some(Block {
@@ -1488,7 +1586,25 @@ impl Node {
     }
 
     /// Apply the validator-set effect of a successfully executed staking tx.
-    fn update_validator_set(&mut self, tx: &Transaction) {
+    /// The stake a delegation in `tx` is capped against, when the share cap
+    /// is on and the network has enough validators for it.
+    fn share_cap_total(&self, ctx: &BlockContext, tx: &Transaction) -> Option<u64> {
+        (ctx.features.contains(Feature::ValidatorShareCap)
+            && tx.delegates_to().is_some()
+            && self.validator_set.active_count() >= MIN_VALIDATORS_FOR_SHARE_CAP)
+            .then(|| self.validator_set.total_stake())
+    }
+
+    /// Hash of what the node keeps about validators outside the state: the
+    /// validator set, the unbonding queue and the slashed validators. Every
+    /// node derives them the same way from the blocks, so they hash the same.
+    pub fn validator_commitment(&self) -> Hash {
+        let bytes = bincode::serialize(&(&self.validator_set, &self.unbonding, &self.tombstoned))
+            .expect("validator records serialize");
+        crypto::hash_sha3_256(&[b"thunder-validators-v1".as_slice(), &bytes].concat())
+    }
+
+    fn update_validator_set(&mut self, tx: &Transaction, features: FeatureSet) {
         match tx.kind {
             TransactionKind::Stake => {
                 if let Some(validator) = tx.delegates_to() {
@@ -1527,8 +1643,15 @@ impl Node {
                             0
                         }
                     };
+                    // Earlier stakes below the minimum are still in the pools:
+                    // they count, so topping up registers the validator.
+                    let stake = if features.contains(Feature::StakeAddsUp) {
+                        self.state.read().unwrap().own_stake(&tx.from)
+                    } else {
+                        tx.value
+                    };
                     self.validator_set
-                        .register(tx.from, key, tx.value, duration)
+                        .register(tx.from, key, stake, duration)
                         .and_then(|()| self.validator_set.add_stake(&tx.from, delegated))
                 };
                 // Below the minimum stake the funds stay in the pool (and can
@@ -1740,14 +1863,45 @@ fn credit_reward(
         return (own_part, delegators);
     };
     use thunder_core::state::{slot_key, stake_key, stored, stored_amount};
-    for (key, amount) in [
-        (slot_key(2), reward),               // total_rewards_distributed
-        (stake_key(3, validator), own_part), // validator_rewards
-    ] {
+    // The pool's own records of what it paid, at the slots its code gives
+    // them: a contract that orders its state differently keeps them right.
+    let Ok(compiled) = state.contract(&pool_address) else {
+        return (own_part, delegators);
+    };
+    let slot = |name: &str| compiled.state_slots.get(name).copied();
+    let records = [
+        slot("total_rewards_distributed").map(|s| (slot_key(s), reward)),
+        slot("validator_rewards").map(|s| (stake_key(s, validator), own_part)),
+    ];
+    for (key, amount) in records.into_iter().flatten() {
         let current = stored_amount(state.slot(&pool_address, &key).as_ref()).unwrap_or(u64::MAX);
         state.set_slot(&pool_address, &key, stored(current.saturating_add(amount)));
     }
     (own_part, delegators)
+}
+
+fn thdr(nano: u128) -> f64 {
+    nano as f64 / 1_000_000_000.0
+}
+
+fn insufficient(tx: &Transaction, balance: u64) -> String {
+    format!(
+        "Insufficient Balance. Required: {:.9} THDR (Amount: {:.9} + Gas: {:.9}), Available: {:.9} THDR",
+        thdr(mempool::cost_of(tx)),
+        thdr(tx.value as u128),
+        thdr(tx.max_fee() as u128),
+        thdr(balance as u128)
+    )
+}
+
+fn insufficient_with_pending(tx: &Transaction, balance: u128, pending: u128) -> String {
+    format!(
+        "Insufficient Balance. Required: {:.9} THDR for this transaction and {:.9} THDR for \
+         pending ones, Available: {:.9} THDR",
+        thdr(mempool::cost_of(tx)),
+        thdr(pending),
+        thdr(balance)
+    )
 }
 
 // ── Errors ─────────────────────────────────────────────────────────────────
@@ -2307,10 +2461,11 @@ mod tests {
     fn test_unaffordable_followers_leave_the_mempool() {
         let mut node = temp_node();
         let sender = fund(&mut node, 121_000);
-        for nonce in 0..3 {
-            node.add_transaction(transfer(&sender, nonce, [9; 32], 50_000))
-                .unwrap();
-        }
+        node.add_transaction(transfer(&sender, 0, [9; 32], 50_000))
+            .unwrap();
+        // 71,000 each with gas: together they promise more than it has.
+        let refused = node.add_transaction(transfer(&sender, 1, [9; 32], 50_000));
+        assert!(refused.unwrap_err().contains("pending"));
         // Without cleanup the node would create events for them forever.
         produce_blocks(&mut node);
         assert!(node.mempool.is_empty());
@@ -2613,14 +2768,176 @@ mod tests {
     }
 
     #[test]
+    fn test_stakes_below_the_minimum_add_up() {
+        let mut node = temp_node();
+        let user = fund(&mut node, 10_000_000);
+        node.add_transaction(stake_tx(&node, &user, 0, 600))
+            .unwrap();
+        produce_blocks(&mut node);
+        assert_eq!(
+            stake_of(&node, &user),
+            None,
+            "600 is below the minimum of 1,000"
+        );
+        node.add_transaction(stake_tx(&node, &user, 1, 600))
+            .unwrap();
+        produce_blocks(&mut node);
+        assert_eq!(stake_of(&node, &user), Some(1_200));
+    }
+
+    #[test]
+    fn test_before_the_upgrade_only_the_last_stake_counted() {
+        // A network that has not switched StakeAddsUp on keeps its old
+        // rule, so its blocks replay the same.
+        let kp = KeyPair::generate();
+        let mut genesis = test_genesis(&[&kp]);
+        genesis.upgrades = Schedule::new();
+        let mut node = open(&temp_dir(), &kp, &genesis).unwrap();
+        let user = fund(&mut node, 10_000_000);
+        for nonce in 0..2 {
+            node.add_transaction(stake_tx(&node, &user, nonce, 600))
+                .unwrap();
+            produce_blocks(&mut node);
+        }
+        assert_eq!(stake_of(&node, &user), None);
+    }
+
+    #[test]
+    fn test_nonces_and_funds_are_checked_before_the_signature() {
+        let mut node = temp_node();
+        let user = fund(&mut node, 1_000_000);
+        // Far ahead: refused without a signature check (it is unsigned).
+        let mut far = transfer(&user, 0, [9; 32], 1);
+        far.nonce = 3;
+        assert!(node.precheck(&far).unwrap_err().contains("nonce"));
+        // In a peer's batch, nonces a few ahead may follow earlier ones.
+        assert!(node.precheck_batched(&far).is_ok());
+        far.nonce = MAX_PENDING_PER_SENDER as u64 + 1;
+        assert!(node.precheck_batched(&far).is_err());
+        // More than the balance: refused, as are system transactions.
+        let rich = transfer(&user, 0, [9; 32], 2_000_000);
+        assert!(node.precheck(&rich).unwrap_err().contains("Insufficient"));
+        let reward = Transaction::new_system_reward(DEFAULT_CHAIN_ID, 0, user.address(), 1);
+        assert!(node.precheck(&reward).is_err());
+        assert!(node.precheck(&transfer(&user, 0, [9; 32], 1)).is_ok());
+    }
+
+    #[test]
+    fn test_a_pending_transaction_can_be_replaced_by_a_better_offer() {
+        let mut node = temp_node();
+        let user = fund(&mut node, 1_000_000);
+        let priced = |nonce: u64, amount: u64, price: u64| {
+            let mut tx = Transaction::new_transfer(
+                DEFAULT_CHAIN_ID,
+                nonce,
+                user.address(),
+                [9; 32],
+                amount,
+                21_000,
+                price,
+            );
+            tx.sign(&user);
+            tx
+        };
+        let first = priced(0, 1, 10);
+        node.add_transaction(first.clone()).unwrap();
+        node.add_transaction(priced(1, 1, 10)).unwrap();
+        // Less than 10% more: refused.
+        let err = node.add_transaction(priced(0, 2, 10)).unwrap_err();
+        assert!(err.contains("at least 11"), "{err}");
+        // A replacement must still fit the balance with the others.
+        assert!(node.add_transaction(priced(0, 900_000, 11)).is_err());
+        let better = priced(0, 2, 11);
+        node.add_transaction(better.clone()).unwrap();
+        assert_eq!(node.mempool.len(), 2);
+        assert!(!node.mempool.contains(&first.hash()));
+        assert!(node.mempool.contains(&better.hash()));
+        // The replacement is the one that runs.
+        produce_blocks(&mut node);
+        assert_eq!(balance(&node, &[9; 32]), 3);
+        assert!(node.mempool.is_empty());
+    }
+
+    #[test]
+    fn test_reward_records_sit_where_the_pool_code_reads_them() {
+        // The slots credit_reward finds by name are those it used to write
+        // by number, so running chains keep the same state.
+        let node = temp_node();
+        let state = node.state.read().unwrap();
+        let compiled = state
+            .contract(&state.system_contracts["StakingPool"])
+            .unwrap();
+        assert_eq!(
+            compiled.state_slots.get("total_rewards_distributed"),
+            Some(&2)
+        );
+        assert_eq!(compiled.state_slots.get("validator_rewards"), Some(&3));
+    }
+
+    #[test]
+    fn test_the_state_commits_to_the_validator_records() {
+        let dir = temp_dir();
+        let kp = KeyPair::generate();
+        let genesis = test_genesis(&[&kp]);
+        let mut node = open(&dir, &kp, &genesis).unwrap();
+        let user = fund(&mut node, 10_000_000);
+        node.add_transaction(stake_tx(&node, &user, 0, 5_000))
+            .unwrap();
+        produce_blocks(&mut node);
+        let committed = node.state.read().unwrap().validator_commitment();
+        assert_eq!(committed, Some(node.validator_commitment()));
+        // The records live in the node's metadata, outside the state, so
+        // the state root alone cannot catch a change to them: records that
+        // do not match the commitment are refused at start.
+        node.tombstoned.insert([5; 32]);
+        let meta = node.encode_meta();
+        node.state
+            .write()
+            .unwrap()
+            .commit_with(vec![(META_KEY.to_vec(), Some(meta))]);
+        drop(node);
+        assert!(matches!(
+            open(&dir, &kp, &genesis),
+            Err(NodeError::CorruptState)
+        ));
+    }
+
+    #[test]
+    fn test_validators_that_derive_other_records_disagree_on_the_block() {
+        // Two copies of one validator, given the same transaction: the same
+        // block, unless one holds other validator records.
+        let kp = KeyPair::generate();
+        let genesis = test_genesis(&[&kp]);
+        let user = KeyPair::generate();
+        let block_of = |tombstone: bool| {
+            let mut node = open(&temp_dir(), &kp, &genesis).unwrap();
+            node.state
+                .write()
+                .unwrap()
+                .set_account(&user.address(), Account::with_balance(1_000_000));
+            if tombstone {
+                node.tombstoned.insert([5; 32]);
+            }
+            let tx = transfer(&user, 0, [9; 32], 1);
+            node.build_block(1, 1, &[tx], None, &[]).unwrap()
+        };
+        let (a, b, c) = (block_of(false), block_of(false), block_of(true));
+        assert_eq!(a.header.state_root, b.header.state_root);
+        assert_ne!(a.header.state_root, c.header.state_root);
+    }
+
+    #[test]
     fn test_underfunded_stakes_do_not_inflate_validator_stake() {
         let mut node = temp_node();
-        // Enough for ONE stake of 1,000,000 plus gas, but five are queued:
-        // the mempool checks each against the same balance.
+        // Enough for ONE stake of 1,000,000 plus gas: the mempool refuses
+        // the others, which together promise more than the balance.
         let user = fund(&mut node, 1_300_000);
-        for nonce in 0..5 {
-            node.add_transaction(stake_tx(&node, &user, nonce, 1_000_000))
-                .unwrap();
+        node.add_transaction(stake_tx(&node, &user, 0, 1_000_000))
+            .unwrap();
+        for nonce in 1..5 {
+            assert!(node
+                .add_transaction(stake_tx(&node, &user, nonce, 1_000_000))
+                .is_err());
         }
         produce_blocks(&mut node);
         assert_eq!(stake_of(&node, &user), Some(1_000_000));
@@ -3026,6 +3343,67 @@ mod tests {
     }
 
     #[test]
+    fn test_a_delegation_may_not_lift_a_validator_above_a_third() {
+        let mut net = Network::new(4);
+        let validator = net.keys[0].address();
+        let own = net.nodes[0].validator_set.get(&validator).unwrap().stake;
+        let total = net.nodes[0].validator_set.total_stake();
+        assert_eq!(total, 4 * own, "four equal validators");
+        let delegator = KeyPair::generate();
+        for node in &mut net.nodes {
+            node.state
+                .write()
+                .unwrap()
+                .set_account(&delegator.address(), Account::with_balance(2 * own));
+        }
+        // own + d > 33% of (4·own + d) once d > ~0.48·own.
+        let too_much = own / 2;
+        let tx = delegate_tx(&net.nodes[0], &delegator, 0, &validator, too_much);
+        net.nodes[0].add_transaction(tx).unwrap();
+        let ran = |net: &Network| {
+            net.nodes.iter().all(|n| {
+                n.state
+                    .read()
+                    .unwrap()
+                    .get_account(&delegator.address())
+                    .nonce
+                    == 1
+            })
+        };
+        while !ran(&net) {
+            net.step();
+        }
+        for node in &net.nodes {
+            assert!(node
+                .state
+                .read()
+                .unwrap()
+                .delegation_of(&delegator.address())
+                .is_none());
+            assert_eq!(node.validator_set.get(&validator).unwrap().stake, own);
+        }
+        // A smaller one fits.
+        let fits = own / 5;
+        let tx = delegate_tx(&net.nodes[0], &delegator, 1, &validator, fits);
+        net.nodes[0].add_transaction(tx).unwrap();
+        while net.nodes.iter().any(|n| {
+            n.state
+                .read()
+                .unwrap()
+                .delegation_of(&delegator.address())
+                .is_none()
+        }) {
+            net.step();
+        }
+        for node in &net.nodes {
+            assert_eq!(
+                node.validator_set.get(&validator).unwrap().stake,
+                own + fits
+            );
+        }
+    }
+
+    #[test]
     fn test_delegators_are_slashed_with_their_validator() {
         let mut net = Network::new(4);
         let cheater = net.keys[3].clone();
@@ -3230,7 +3608,7 @@ mod tests {
         let node = open(&dir, &cheater, &net.genesis).unwrap();
         assert!(node.tombstoned.contains(&cheater.address()));
         let mut node = node;
-        node.update_validator_set(&stake_tx(&node, &cheater, 0, 50_000));
+        node.update_validator_set(&stake_tx(&node, &cheater, 0, 50_000), FeatureSet::NONE);
         assert!(node.validator_set.get(&cheater.address()).is_none());
     }
 

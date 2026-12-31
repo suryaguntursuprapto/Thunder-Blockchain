@@ -549,6 +549,14 @@ func (s *server) staking(address string) (map[string]any, error) {
 	}, nil
 }
 
+// rawOrNull passes a node's JSON value on, or null when it sent none.
+func rawOrNull(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return json.RawMessage("null")
+	}
+	return raw
+}
+
 func orZero(amount string) string {
 	if amount == "" {
 		return "0"
@@ -582,7 +590,9 @@ func (s *server) fetchStats() (json.RawMessage, error) {
 	}
 	// The rules come from the network's genesis.
 	var info struct {
-		Params struct {
+		// null when the network does not limit delegations.
+		ValidatorShareCap json.RawMessage `json:"validator_share_cap"`
+		Params            struct {
 			MinStake        string `json:"min_stake"`
 			EpochRounds     uint64 `json:"epoch_rounds"`
 			BlockSubsidy    string `json:"block_subsidy"`
@@ -617,6 +627,7 @@ func (s *server) fetchStats() (json.RawMessage, error) {
 		"activeValidators":  len(vals.Validators),
 		"slashedValidators": len(vals.Slashed),
 		"totalStaked":       total.String(), // nano-THDR
+		"validatorShareCap": rawOrNull(info.ValidatorShareCap),
 		"params": map[string]any{
 			"minStake":        info.Params.MinStake, // nano-THDR
 			"epochRounds":     info.Params.EpochRounds,

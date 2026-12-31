@@ -269,6 +269,7 @@ fn steps(options: &Options, work: &Load) {
         timestamp: 1_700_000_001,
         features: thunder_core::upgrades::FeatureSet::NONE,
         base_fee: thunder_core::fees::MIN_BASE_FEE,
+        share_cap_total: None,
     };
     for tx in &work.first {
         assert!(state.apply_transaction(tx, &block).unwrap().success);

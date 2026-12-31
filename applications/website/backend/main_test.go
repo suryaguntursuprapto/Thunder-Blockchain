@@ -94,7 +94,7 @@ func (f *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			result = `{"delegation":{"validator":"0x` + strings.Repeat("aa", 32) + `","amount":"` + bigValue + `","shares":"5"},"delegated_to_it":"0","accepts_delegations":false,"commission_percent":10}`
 		}
 	case "thunder_getSystemInfo":
-		result = `{"chain_id":4242,"params":{"min_stake":"1000000000000","epoch_rounds":10,"block_subsidy":"10000000","slash_percent":10,"unbonding_epochs":2,"developer_share_percent":20,"delegation_commission_percent":10},"system_contracts":{"Good":"0x` + strings.Repeat("AB", 32) + `","Bad":"0x` + strings.Repeat("cd", 32) + `"}}`
+		result = `{"chain_id":4242,"validator_share_cap":{"percent":33,"min_validators":4,"applies":true},"params":{"min_stake":"1000000000000","epoch_rounds":10,"block_subsidy":"10000000","slash_percent":10,"unbonding_epochs":2,"developer_share_percent":20,"delegation_commission_percent":10},"system_contracts":{"Good":"0x` + strings.Repeat("AB", 32) + `","Bad":"0x` + strings.Repeat("cd", 32) + `"}}`
 	case "thunder_verifyContract":
 		// The code at 0xcdcd… comes from no source the tests have.
 		matches := req.Params["source"] == f.goodSource && req.Params["address"] != "0x"+strings.Repeat("cd", 32)
@@ -309,6 +309,10 @@ func TestStatsAreComputedNotMadeUp(t *testing.T) {
 		params["blockSubsidy"] != "10000000" || params["slashPercent"] != 10.0 ||
 		params["unbondingEpochs"] != 2.0 {
 		t.Errorf("network and its rules = %v", stats)
+	}
+	cap, _ := stats["validatorShareCap"].(map[string]any)
+	if cap["percent"] != 33.0 || cap["applies"] != true {
+		t.Errorf("validator share cap = %v", stats["validatorShareCap"])
 	}
 	// No treasury in this genesis: its half of the income is burned.
 	if params["developerSharePercent"] != 20.0 || params["delegationCommissionPercent"] != 10.0 ||

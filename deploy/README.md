@@ -338,6 +338,18 @@ the chain goes on.
 Rehearse on a testnet first, with the `noop` upgrade, which changes
 nothing.
 
+### Upgrades this release knows
+
+| Name | What changes from its height on |
+|---|---|
+| `noop` | Nothing: for rehearsing. |
+| `stake-adds-up` | A stake below `min_stake` stays in the pool, and a later stake that brings the total to the minimum makes the account a validator with the total. Before, only the last stake counted. |
+| `validator-commitment` | Every block keeps a hash of the validator set, the unbonding queue and the slashed validators in the state, so the state root covers them. A node that derived them differently fails at the next block instead of drifting, and a node whose stored records do not match refuses to start. |
+| `validator-share-cap` | Once there are at least 4 validators, a delegation that would lift a validator above 33% of all stake fails (the fee is still paid). Wallets read the cap from `thunder_getSystemInfo` (`validator_share_cap`) and refuse such a delegation before sending it. |
+
+A network made with this release's `node genesis` has all of them at 0.
+A running network keeps its old rules until it schedules them as above.
+
 ## Moving a validator to a new host
 
 1. Install the new host (steps 1, 2, 5, 6) without starting it.

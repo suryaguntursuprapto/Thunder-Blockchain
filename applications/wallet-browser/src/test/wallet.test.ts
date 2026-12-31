@@ -5,7 +5,7 @@ import { Wallet } from '@thunder-sdk/wallet'
 import { parseJsonExact } from '@thunder-sdk/json'
 import { formatAmount, parseAmount } from '../lib/amount'
 import {
-  checkServiceUrl, explorerTxUrl, fetchHistory, fetchStaking, loadTestnet, permissionFor, resetTestnet, saveTestnet, signTx, parseAddress, TESTNET,
+  checkServiceUrl, exceedsShareCap, explorerTxUrl, fetchHistory, fetchStaking, loadTestnet, shareAfter, permissionFor, resetTestnet, saveTestnet, signTx, parseAddress, TESTNET,
 } from '../lib/chain'
 import { connectSite, connectedAddress, connectedSites, disconnectAddress, disconnectSite, parseDappTx } from '../lib/dapp'
 import { localKv, sessionKv } from '../lib/kv'
@@ -242,6 +242,7 @@ describe('staking', () => {
       thunder_getSystemInfo: {
         params: { min_stake: '1000', slash_percent: 10, unbonding_epochs: 2, delegation_commission_percent: 10 },
         system_contracts: { StakingPool: '0x' + '0f'.repeat(32) },
+        validator_share_cap: { percent: 33, min_validators: 4, applies: false },
       },
       thunder_getDelegation: { delegation: { validator, amount: '700' }, commission_percent: 12 },
     }
@@ -257,11 +258,34 @@ describe('staking', () => {
       expect(info.unbonding).toEqual([{ amount: 40n, releaseEpoch: 9 }])
       expect(info.validators[1].stake).toBe(18446744073709551615n)
       expect(info).toMatchObject({ epoch: 7, commissionPercent: 12, slashPercent: 10, unbondingEpochs: 2, minStake: 1000n, pool: '0x' + '0f'.repeat(32) })
+      // The node says the cap does not apply yet (too few validators).
+      expect(info.shareCapPercent).toBeNull()
       const asked = fetchMock.mock.calls.map(c => JSON.parse((c[1] as RequestInit).body as string))
       expect(asked.find(r => r.method === 'thunder_getDelegation').params).toEqual({ address: me })
     } finally {
       vi.unstubAllGlobals()
     }
+  })
+})
+
+describe('validator share cap', () => {
+  const v = (address: string, stake: bigint) => ({ address, stake, delegated: 0n, inCommittee: true })
+  // Four equal validators of 1000.
+  const validators = ['a', 'b', 'c', 'd'].map(c => v('0x' + c.repeat(64), 1000n))
+  const first = validators[0].address
+
+  it('works out shares as the node does', () => {
+    expect(shareAfter(validators, first)).toBe(25)
+    expect(shareAfter(validators, first, 1000n)).toBe(40)
+    expect(shareAfter(validators, '0x' + 'e'.repeat(64))).toBe(0)
+  })
+
+  it('refuses what the node would refuse, only when the cap applies', () => {
+    const capped = { validators, shareCapPercent: 33 }
+    // (1000 + d)·100 > (4000 + d)·33 once d > 477.6
+    expect(exceedsShareCap(capped, first, 477n)).toBe(false)
+    expect(exceedsShareCap(capped, first, 478n)).toBe(true)
+    expect(exceedsShareCap({ validators, shareCapPercent: null }, first, 10_000n)).toBe(false)
   })
 })
 

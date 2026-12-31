@@ -424,11 +424,26 @@ impl RpcHandler {
                 }
 
                 let p = node.params;
+                // Whether the next block limits delegations, and from how
+                // many validators on: wallets warn before a refused one.
+                let cap_on = node
+                    .upgrades()
+                    .features_at(node.height() + 1)
+                    .contains(thunder_core::upgrades::Feature::ValidatorShareCap);
+                let share_cap = cap_on.then(|| {
+                    let min = thunder_core::state::MIN_VALIDATORS_FOR_SHARE_CAP;
+                    serde_json::json!({
+                        "percent": thunder_core::state::MAX_VALIDATOR_SHARE_PERCENT,
+                        "min_validators": min,
+                        "applies": node.validator_set.active_count() >= min,
+                    })
+                });
                 JsonRpcResponse::success(
                     request.id,
                     serde_json::json!({
                         "chain_id": node.chain_id,
                         "network_id": format!("0x{}", hex::encode(node.network_id())),
+                        "validator_share_cap": share_cap,
                         "params": {
                             "min_stake": p.min_stake.to_string(),
                             "epoch_rounds": p.epoch_rounds,
@@ -688,8 +703,15 @@ impl RpcHandler {
 
                     let hash = thunder_core::crypto::hash_to_hex(&tx.hash());
                     // The signature check is the slow part: done before
-                    // the node's lock, so requests check theirs at once.
-                    let key = node.read().unwrap().recorded_key(&tx);
+                    // the node's lock, so requests check theirs at once,
+                    // and only for one the node would otherwise keep.
+                    let (key, precheck) = {
+                        let node = node.read().unwrap();
+                        (node.recorded_key(&tx), node.precheck(&tx))
+                    };
+                    if let Err(e) = precheck {
+                        return JsonRpcResponse::error(id, -32001, &e);
+                    }
                     let since = std::time::Instant::now();
                     let checked =
                         thunder_core::transaction::VerifiedTransaction::check(tx, key.as_ref());
@@ -1763,6 +1785,14 @@ mod tests {
         assert_eq!(info["params"]["min_stake"], params.min_stake.to_string());
         assert_eq!(info["params"]["epoch_rounds"], params.epoch_rounds);
         assert!(info["system_contracts"]["StakingPool"].is_string());
+        // A new network has the share cap on; one validator is too few for it.
+        let cap = &info["validator_share_cap"];
+        assert_eq!(
+            cap["percent"],
+            thunder_core::state::MAX_VALIDATOR_SHARE_PERCENT
+        );
+        assert_eq!(cap["min_validators"], 4);
+        assert_eq!(cap["applies"], false);
 
         let req = make_request("thunder_nodeStatus", serde_json::json!({}));
         let status = RpcHandler::handle(&req, ctx).await.result.unwrap();

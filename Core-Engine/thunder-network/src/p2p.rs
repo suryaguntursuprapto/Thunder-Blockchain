@@ -95,6 +95,8 @@ const MAX_TX_BATCH_BYTES: usize = 2 * 1024 * 1024;
 /// request per arriving event (every 20 ms from each validator while one
 /// is missing) would fetch the same events many times over.
 const EVENTS_ANSWER_WAIT: Duration = Duration::from_millis(500);
+/// How often the mempool is checked for transactions waiting too long.
+const MEMPOOL_EXPIRY_INTERVAL: Duration = Duration::from_secs(60);
 /// Transactions remembered per peer as held by it. Forgetting one only
 /// means sending it whole once more.
 const KNOWN_TXS: usize = 1 << 16;
@@ -196,6 +198,8 @@ pub struct P2p {
     upgrade_mismatch: Mutex<HashMap<Address, (String, u64)>>,
     handshakes: Semaphore,
     next_event_at: Mutex<Instant>,
+    /// When to next drop expired mempool transactions.
+    next_expiry: Mutex<Instant>,
     first_peer_at: OnceLock<Instant>,
     /// The port we accept peers on, told to every peer.
     listen_port: u16,
@@ -239,6 +243,7 @@ impl P2p {
             upgrade_mismatch: Mutex::new(HashMap::new()),
             handshakes: Semaphore::new(MAX_HANDSHAKES),
             next_event_at: Mutex::new(Instant::now()),
+            next_expiry: Mutex::new(Instant::now() + MEMPOOL_EXPIRY_INTERVAL),
             first_peer_at: OnceLock::new(),
             listen_port: address.port(),
             address_book: Mutex::new(HashMap::new()),
@@ -266,6 +271,15 @@ impl P2p {
         let (draft, state) = {
             let mut node = self.node.write().expect("node lock");
             outgoing.extend(tx_batches(node.take_new_transactions()));
+            let mut next_expiry = self.next_expiry.lock().unwrap();
+            if Instant::now() >= *next_expiry {
+                *next_expiry = Instant::now() + MEMPOOL_EXPIRY_INTERVAL;
+                let dropped = node.expire_mempool();
+                if dropped > 0 {
+                    tracing::info!("{dropped} transactions expired from the mempool");
+                }
+            }
+            drop(next_expiry);
             let due = node.needs_event()
                 && self.may_sign(&node)
                 && Instant::now() >= *self.next_event_at.lock().unwrap();
@@ -924,9 +938,10 @@ impl P2p {
             txs.into_iter()
                 .zip(&hashes)
                 .filter(|(tx, hash)| node.mempool.get(hash) != Some(tx))
-                // Its nonce is used (it usually came after its block): it
-                // would be refused, so its signature need not be checked.
-                .filter(|(tx, _)| tx.nonce >= node.next_nonce(&tx.from))
+                // One the node would refuse anyway (a used or far-off nonce,
+                // too low a price, no funds…) costs no signature check: a
+                // peer cannot make us verify what we would not keep.
+                .filter(|(tx, _)| node.precheck_batched(tx).is_ok())
                 .map(|(tx, _)| {
                     let key = node.recorded_key(&tx);
                     (tx, key)

@@ -84,6 +84,9 @@ export interface Stats {
   activeValidators: number
   slashedValidators: number
   totalStaked: string
+  /** The most of all stake delegations may lift one validator to; null
+   *  where the network sets no such limit (absent from older APIs). */
+  validatorShareCap?: { percent: number; min_validators: number; applies: boolean } | null
 }
 
 export interface Validator {

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Check, Coins, Info, Users } from 'lucide-react'
 import { formatAmount, parseAmount } from './lib/amount'
-import { fetchStaking, type Network, type StakingInfo, type TxRequest } from './lib/chain'
+import { exceedsShareCap, fetchStaking, shareAfter, type Network, type StakingInfo, type TxRequest } from './lib/chain'
 import { shortAddress } from './lib/display'
 import type { Account } from './lib/keys'
 import { PageHeader } from './ui'
@@ -73,6 +73,12 @@ export default function Staking({ network, wallet, balance, onBack, confirmAndSe
       if (!info?.pool) throw new Error('The staking pool is not available on this network yet.')
       if (!chosen) throw new Error('Choose a validator first.')
       const value = parseAmount(amount)
+      if (exceedsShareCap(info, chosen, value)) {
+        throw new Error(
+          `This would give the validator more than ${info.shareCapPercent}% of all stake, which the ` +
+            'network refuses (one validator could halt it). Choose another validator or a smaller amount.',
+        )
+      }
       send(
         { kind: 'delegate', to: info.pool, value, validator: chosen },
         `Delegate ${formatAmount(value)} THDR to validator ${shortAddress(chosen, 10, 8)}? ` +
@@ -177,6 +183,7 @@ export default function Staking({ network, wallet, balance, onBack, confirmAndSe
                   <div className="list-item-title mono">{shortAddress(v.address, 10, 8)}</div>
                   <div className="list-item-subtitle">
                     {v.inCommittee ? 'Voting now' : 'Votes next epoch'}
+                    {` · ${shareAfter(info?.validators ?? [], v.address).toFixed(1)}% of stake`}
                     {v.delegated > 0n && ` · ${compact(v.delegated)} delegated`}
                   </div>
                 </div>
@@ -187,6 +194,11 @@ export default function Staking({ network, wallet, balance, onBack, confirmAndSe
             </div>
           )
         })}
+        {info?.shareCapPercent != null && (
+          <div className="field-hint">
+            <span>To keep the network safe, delegations cannot lift a validator above {info.shareCapPercent}% of all stake.</span>
+          </div>
+        )}
       </div>
     )
   }
