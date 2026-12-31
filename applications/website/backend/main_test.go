@@ -35,6 +35,8 @@ type fakeNode struct {
 	params map[string]map[string]any
 	// Byte the network id and block hashes are made of; 0 means 0x5b.
 	network byte
+	// Answer like a node from before delegation existed.
+	noDelegation bool
 }
 
 // switchNetwork makes the node answer for another network, as when a testnet
@@ -63,7 +65,7 @@ func (f *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.params = map[string]map[string]any{}
 	}
 	f.params[req.Method] = req.Params
-	network := f.network
+	network, noDelegation := f.network, f.noDelegation
 	f.mu.Unlock()
 	if network == 0 {
 		network = 0x5b
@@ -79,9 +81,20 @@ func (f *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "thunder_nodeStatus":
 		result = `{"chain_id":4242,"network_id":"` + networkID + `","height":30,"epoch":2,"round":7,"mempool":1,"peers":3,"committee_size":2}`
 	case "thunder_getValidators":
-		result = `{"validators":[{"stake":"9007199254740993"},{"stake":"1"}],"epoch":2,"slashed":["0xaa"]}`
+		// The first validator's weight includes 1000 nano-THDR delegated to it.
+		result = `{"validators":[{"address":"0x` + strings.Repeat("aa", 32) + `","stake":"9007199254740993","delegated":"1000"},{"address":"0x` + strings.Repeat("bb", 32) + `","stake":"1"}],"epoch":2,"slashed":["0xaa"]}`
+	case "thunder_getDelegation":
+		if noDelegation {
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method 'thunder_getDelegation' not found"}}`)
+			return
+		}
+		if req.Params["address"] == "0x"+strings.Repeat("aa", 32) {
+			result = `{"delegation":null,"delegated_to_it":"1000","accepts_delegations":true,"commission_percent":10}`
+		} else {
+			result = `{"delegation":{"validator":"0x` + strings.Repeat("aa", 32) + `","amount":"` + bigValue + `","shares":"5"},"delegated_to_it":"0","accepts_delegations":false,"commission_percent":10}`
+		}
 	case "thunder_getSystemInfo":
-		result = `{"chain_id":4242,"params":{"min_stake":"1000000000000","epoch_rounds":10,"block_subsidy":"10000000","slash_percent":10,"unbonding_epochs":2},"system_contracts":{"Good":"0x` + strings.Repeat("AB", 32) + `","Bad":"0x` + strings.Repeat("cd", 32) + `"}}`
+		result = `{"chain_id":4242,"params":{"min_stake":"1000000000000","epoch_rounds":10,"block_subsidy":"10000000","slash_percent":10,"unbonding_epochs":2,"developer_share_percent":20,"delegation_commission_percent":10},"system_contracts":{"Good":"0x` + strings.Repeat("AB", 32) + `","Bad":"0x` + strings.Repeat("cd", 32) + `"}}`
 	case "thunder_verifyContract":
 		// The code at 0xcdcd… comes from no source the tests have.
 		matches := req.Params["source"] == f.goodSource && req.Params["address"] != "0x"+strings.Repeat("cd", 32)
@@ -296,6 +309,47 @@ func TestStatsAreComputedNotMadeUp(t *testing.T) {
 		params["blockSubsidy"] != "10000000" || params["slashPercent"] != 10.0 ||
 		params["unbondingEpochs"] != 2.0 {
 		t.Errorf("network and its rules = %v", stats)
+	}
+	// No treasury in this genesis: its half of the income is burned.
+	if params["developerSharePercent"] != 20.0 || params["delegationCommissionPercent"] != 10.0 ||
+		params["treasury"] != nil {
+		t.Errorf("fee rules = %v", params)
+	}
+}
+
+func TestAccountsShowWhatTheyHaveAtStake(t *testing.T) {
+	app, _, node := withNode(t)
+	staking := func(address string) map[string]any {
+		t.Helper()
+		code, body := do(t, app, "GET", "/api/account/"+address, "")
+		if code != 200 {
+			t.Fatalf("got %d %s", code, body)
+		}
+		var res struct {
+			Staking map[string]any `json:"staking"`
+		}
+		if err := json.Unmarshal([]byte(body), &res); err != nil {
+			t.Fatal(err)
+		}
+		return res.Staking
+	}
+	validator := staking("0x" + strings.Repeat("aa", 32))
+	// Its weight less what was delegated to it.
+	if validator["ownStake"] != "9007199254739993" || validator["delegatedToIt"] != "1000" ||
+		validator["acceptsDelegations"] != true || validator["commissionPercent"] != 10.0 || validator["delegation"] != nil {
+		t.Errorf("validator = %v", validator)
+	}
+	delegator := staking("0x" + strings.Repeat("cc", 32))
+	d, _ := delegator["delegation"].(map[string]any)
+	if delegator["ownStake"] != "0" || d["validator"] != "0x"+strings.Repeat("aa", 32) || d["amount"] != bigValue {
+		t.Errorf("delegator = %v", delegator)
+	}
+	// A node without delegation still shows the account.
+	node.mu.Lock()
+	node.noDelegation = true
+	node.mu.Unlock()
+	if got := staking("0x" + strings.Repeat("cc", 32)); got != nil {
+		t.Errorf("staking from an old node = %v", got)
 	}
 }
 

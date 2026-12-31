@@ -350,12 +350,17 @@ func (s *server) routes(app *fiber.App) {
 		if account.Balance == "0" && account.Nonce == 0 && !account.IsContract && len(history.Transactions) == 0 {
 			return c.Status(404).JSON(fiber.Map{"error": "This address has never been used"})
 		}
+		staking, err := s.staking(address)
+		if err != nil {
+			return fail(c, err)
+		}
 		return c.JSON(fiber.Map{
 			"address":      address,
 			"balance":      account.Balance, // nano-THDR, decimal string
 			"nonce":        account.Nonce,
 			"isContract":   account.IsContract,
 			"codeLength":   account.CodeLength,
+			"staking":      staking,
 			"transactions": history.Transactions,
 		})
 	})
@@ -484,6 +489,73 @@ func parseTHDR(raw json.RawMessage) (uint64, error) {
 	return nano, nil
 }
 
+// staking is what an address has at stake: as a delegator, the validator it
+// delegates to and what its share is worth; as a validator, its own stake and
+// what others delegated to it. nil from a node that predates delegation.
+func (s *server) staking(address string) (map[string]any, error) {
+	var d struct {
+		Delegation *struct {
+			Validator string `json:"validator"`
+			Amount    string `json:"amount"`
+		} `json:"delegation"`
+		DelegatedToIt      string `json:"delegated_to_it"`
+		AcceptsDelegations bool   `json:"accepts_delegations"`
+		CommissionPercent  uint64 `json:"commission_percent"`
+	}
+	if err := s.node.callInto("thunder_getDelegation", map[string]any{"address": address}, &d); err != nil {
+		var node *rpcError
+		if errors.As(err, &node) && node.Code == -32601 {
+			return nil, nil // method not found: no delegation on this node
+		}
+		return nil, err
+	}
+	raw, err := s.validators.get(func() (json.RawMessage, error) { return s.node.call("thunder_getValidators", nil) })
+	if err != nil {
+		return nil, err
+	}
+	var vals struct {
+		Validators []struct {
+			Address   string `json:"address"`
+			Stake     string `json:"stake"`
+			Delegated string `json:"delegated"`
+		} `json:"validators"`
+	}
+	if err := json.Unmarshal(raw, &vals); err != nil {
+		return nil, err
+	}
+	// The node's stake is the validator's weight: its own coins plus what
+	// was delegated to it.
+	own := new(big.Int)
+	for _, v := range vals.Validators {
+		if strings.EqualFold(v.Address, address) {
+			stake, ok1 := new(big.Int).SetString(v.Stake, 10)
+			delegated, ok2 := new(big.Int).SetString(orZero(v.Delegated), 10)
+			if !ok1 || !ok2 {
+				return nil, fmt.Errorf("invalid stake %q, %q", v.Stake, v.Delegated)
+			}
+			own.Sub(stake, delegated)
+		}
+	}
+	var delegation any
+	if d.Delegation != nil {
+		delegation = map[string]any{"validator": d.Delegation.Validator, "amount": d.Delegation.Amount}
+	}
+	return map[string]any{
+		"ownStake":           own.String(), // nano-THDR
+		"delegatedToIt":      orZero(d.DelegatedToIt),
+		"acceptsDelegations": d.AcceptsDelegations,
+		"commissionPercent":  d.CommissionPercent,
+		"delegation":         delegation,
+	}, nil
+}
+
+func orZero(amount string) string {
+	if amount == "" {
+		return "0"
+	}
+	return amount
+}
+
 // fetchStats summarises the node for the explorer's header.
 func (s *server) fetchStats() (json.RawMessage, error) {
 	var status struct {
@@ -516,6 +588,10 @@ func (s *server) fetchStats() (json.RawMessage, error) {
 			BlockSubsidy    string `json:"block_subsidy"`
 			SlashPercent    uint64 `json:"slash_percent"`
 			UnbondingEpochs uint64 `json:"unbonding_epochs"`
+			// Absent on nodes that predate them.
+			Treasury                    *string `json:"treasury"`
+			DeveloperSharePercent       *uint64 `json:"developer_share_percent"`
+			DelegationCommissionPercent *uint64 `json:"delegation_commission_percent"`
 		} `json:"params"`
 	}
 	if err := s.node.callInto("thunder_getSystemInfo", nil, &info); err != nil {
@@ -547,6 +623,10 @@ func (s *server) fetchStats() (json.RawMessage, error) {
 			"blockSubsidy":    info.Params.BlockSubsidy, // nano-THDR
 			"slashPercent":    info.Params.SlashPercent,
 			"unbondingEpochs": info.Params.UnbondingEpochs,
+			// null: no treasury, so its half of the block income is burned.
+			"treasury":                    info.Params.Treasury,
+			"developerSharePercent":       info.Params.DeveloperSharePercent,
+			"delegationCommissionPercent": info.Params.DelegationCommissionPercent,
 		},
 	})
 }

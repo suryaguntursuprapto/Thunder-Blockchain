@@ -28,6 +28,7 @@ export function Validators() {
             : sorted.length === 0 ? <Empty icon={<ShieldCheck size={20} />} title="No validators are staking" />
               : sorted.map((v, i) => {
                 const share = total > 0n ? Number((toNano(v.stake) * 10000n) / total) / 100 : 0
+                const delegated = toNano(v.delegated)
                 return (
                   <div className="ts-item ts-validator" key={v.address}>
                     <span className="ts-rank">{i + 1}</span>
@@ -41,6 +42,11 @@ export function Validators() {
                     <div className="ts-share">
                       <div className="ts-share-text"><b>{formatTHDR(v.stake, 2)}</b> THDR <span className="ts-faint">· {share.toFixed(2)}%</span></div>
                       <div className="ts-gas-bar"><span style={{ width: `${Math.max(share, 1)}%` }} /></div>
+                      {delegated > 0n && (
+                        <div className="ts-share-text ts-faint">
+                          {formatTHDR(toNano(v.stake) - delegated, 2)} own · {formatTHDR(delegated, 2)} delegated
+                        </div>
+                      )}
                     </div>
                   </div>
                 )
@@ -49,10 +55,13 @@ export function Validators() {
 
       {(res.data?.unbonding?.length ?? 0) > 0 && (
         <Card title={`Unbonding · ${res.data!.unbonding.length}`} icon={<Hourglass size={16} />}>
-          <p className="ts-note">Unstaked coins wait here before they are paid out, and can still be slashed until then.</p>
+          <p className="ts-note">Unstaked and undelegated coins wait here before they are paid out, and can still be slashed until then.</p>
           {res.data!.unbonding.map((u, i) => (
             <div key={`${u.address}-${i}`} className="ts-slashed-row ts-unbonding-row">
-              <AddressLink address={u.address} />
+              <span className="ts-inline">
+                <AddressLink address={u.address} />
+                {u.delegated_to && <span className="ts-faint">undelegated from <AddressLink address={u.delegated_to} /></span>}
+              </span>
               <span><b>{formatTHDR(u.amount, 2)}</b> THDR <span className="ts-faint">· paid out at the end of epoch {count(u.release_epoch)}</span></span>
             </div>
           ))}
@@ -85,13 +94,25 @@ function NetworkRules() {
         <Row label="Chain id" hint="Every transaction is signed for it.">{stats.chainId}</Row>
         <Row label="Minimum stake">{formatTHDR(p.minStake)} THDR</Row>
         <Row label="Epoch">{count(p.epochRounds)} rounds · a new stake votes from the next epoch</Row>
-        <Row label="Block subsidy">{formatTHDR(p.blockSubsidy)} THDR · half to a validator picked by stake, half burned with half the fees</Row>
+        <Row label="Block subsidy">
+          {formatTHDR(p.blockSubsidy)} THDR · with the tips, half to the proposer and its delegators, half {p.treasury ? 'to the treasury' : 'burned'}; the base fee is burned
+        </Row>
+        {p.treasury !== undefined && (
+          <Row label="Treasury">{p.treasury ? <AddressLink address={p.treasury} full copy /> : <span className="ts-faint">None: its half is burned</span>}</Row>
+        )}
+        {typeof p.developerSharePercent === 'number' && (
+          <Row label="Developer share" hint="Paid out of the base fee, which is otherwise burned">{p.developerSharePercent}% of the base fee of each successful contract call goes to the contract's creator</Row>
+        )}
+        {typeof p.delegationCommissionPercent === 'number' && (
+          <Row label="Delegation">Any holder can delegate to a validator; the validator keeps {p.delegationCommissionPercent}% of its delegators' rewards, and slashing cuts both</Row>
+        )}
         <Row label="Slashing">{p.slashPercent}% of the stake for signing conflicting events, and out for good</Row>
         <Row label="Unstaking">Paid out at the end of the {p.unbondingEpochs === 2 ? 'second' : `${count(p.unbondingEpochs)}th`} epoch after the unstake; slashable until then</Row>
       </dl>
       <p className="ts-note ts-block">
         To validate: run a node with this network's genesis file, then stake at least {formatTHDR(p.minStake)} THDR
         with <code>thunder-cli tx stake</code>, signed by the key the node runs with.
+        To earn without a node, delegate with <code>thunder-cli tx delegate</code> or from the Thunder wallet.
       </p>
     </Card>
   )
@@ -114,9 +135,11 @@ const RPC = [
   ['thunder_call', 'Run a contract function without a transaction (read-only).'],
   ['thunder_sendTransaction', 'Submit a transaction signed by a wallet. Keys never leave the wallet.'],
   ['thunder_getMempool', 'Transactions waiting for the next block.'],
-  ['thunder_getValidators', 'Stakers, who is in the current committee, and slashed validators.'],
+  ['thunder_getValidators', 'Stakers with what was delegated to them, who is in the current committee, unbonding and slashed validators.'],
+  ['thunder_getDelegation', 'The validator an address delegates to and what that is worth, or what was delegated to a validator and its commission.'],
+  ['thunder_getLogs', 'Contract events, filtered by address, topics and a block range of at most 1000.'],
   ['thunder_gasPrice', 'The gas price the node currently accepts.'],
-  ['thunder_getSystemInfo', 'Chain id, network id, the rules from the genesis (minimum stake, epoch length, block subsidy, slashing) and the system contract addresses.'],
+  ['thunder_getSystemInfo', 'Chain id, network id, the rules from the genesis (minimum stake, epoch length, block subsidy, slashing, treasury, developer share, delegation commission) and the system contract addresses.'],
   ['thunder_compileContract', 'Compile ThunderScript source to bytecode.'],
   ['thunder_verifyContract', 'Whether source compiles to the code deployed at an address.'],
   ['thunder_faucetInfo', 'What the node\'s faucet pays and how often, if it has one.'],
@@ -128,8 +151,8 @@ const REST = [
   ['GET', '/api/blocks/latest?limit=25&before=H', 'Up to 50 blocks below height H (newest without it), with their transactions.'],
   ['GET', '/api/block/:height', 'One block.'],
   ['GET', '/api/tx/:hash', 'One transaction, in a block or pending.'],
-  ['GET', '/api/account/:address', 'Balance, nonce, contract flag and recent transactions.'],
-  ['GET', '/api/validators', 'Validators and slashed addresses.'],
+  ['GET', '/api/account/:address', 'Balance, nonce, contract flag, stake and delegation, and recent transactions.'],
+  ['GET', '/api/validators', 'Validators with their delegations, unbonding coins and slashed addresses.'],
   ['GET', '/api/mempool', 'Pending transactions.'],
   ['GET', '/api/contract/source/:address', 'Verified ThunderScript source, if any.'],
   ['POST', '/api/contract/verify', 'Publish source after the node confirms it compiles to the deployed code.'],

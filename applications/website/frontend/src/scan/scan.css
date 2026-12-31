@@ -203,7 +203,7 @@
 .ts-badge.status-failed { background: var(--ts-bad-soft); color: var(--ts-bad); border-color: transparent; }
 .ts-badge.status-pending { background: var(--ts-warn-soft); color: var(--ts-warn); border-color: transparent; }
 .ts-badge.kind-ContractCall, .ts-badge.kind-ContractDeploy { color: #b9a4ff; }
-.ts-badge.kind-Stake, .ts-badge.kind-Unstake { color: var(--ts-accent); }
+.ts-badge.kind-Stake, .ts-badge.kind-Delegate, .ts-badge.kind-Unstake { color: var(--ts-accent); }
 
 .ts-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 36px; padding: 0 14px; border-radius: 10px; background: var(--ts-surface-2); border: 1px solid var(--ts-line-2); color: var(--ts-text); font-size: 0.86rem; font-weight: 600; text-decoration: none; cursor: pointer; transition: background 0.15s, border-color 0.15s; }
 .ts-btn:hover:not(:disabled):not(.disabled) { background: var(--ts-hover); border-color: rgba(255, 255, 255, 0.16); }

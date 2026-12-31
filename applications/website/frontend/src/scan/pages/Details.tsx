@@ -1,11 +1,11 @@
 import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import { AlertTriangle, ArrowRight, CheckCircle2, ChevronLeft, ChevronRight, Clock, FileCode2, Info, Wallet } from 'lucide-react'
+import { AlertTriangle, ArrowRight, CheckCircle2, ChevronLeft, ChevronRight, Clock, FileCode2, Handshake, Info, Wallet } from 'lucide-react'
 import { ApiError, api, formatTHDR, isHex32 } from '../../lib/api'
-import { count, errorText, fullDate, isSystemKind, kindLabel, paths, short, when } from '../format'
+import { count, errorText, fullDate, isSystemKind, kindLabel, paths, short, txKind, txTarget, when } from '../format'
 import { useApi } from '../hooks'
 import { useStats } from '../stats'
-import type { Account, Block, Tx } from '../types'
+import type { Account, Block, Staking, Tx } from '../types'
 import { AddressLink, Amount, Avatar, BlockLink, Card, CopyButton, Empty, KindBadge, PageTitle, Problem, Row, Skeleton, StatusBadge, TxItem } from '../ui'
 
 // ── Transaction ─────────────────────────────────────────────────────────
@@ -25,6 +25,8 @@ export function TxPage() {
   }
 
   const created = t?.kind === 'ContractDeploy'
+  const kind = t ? txKind(t) : ''
+  const delegates = kind === 'Delegate'
   return (
     <div className="ts-wrap">
       <PageTitle title="Transaction" sub={<span className="ts-inline whole ts-mono">{hash.toLowerCase()} <CopyButton text={hash.toLowerCase()} label="Copy hash" /></span>} />
@@ -33,14 +35,14 @@ export function TxPage() {
           <div className={`ts-summary status-${t.status}`}>
             <div className="ts-summary-status">
               <StatusBadge status={t.status} />
-              <KindBadge kind={t.kind} />
+              <KindBadge kind={kind} />
               <span className="ts-faint">{t.block_height === null ? 'Waiting for the next block' : when(t.block_height, t.timestamp)}</span>
             </div>
             <div className="ts-summary-amount"><Amount nano={t.value} decimals={9} big /></div>
             <div className="ts-flow">
               <div><span className="ts-faint">From</span><AddressLink address={t.from} /></div>
               <ArrowRight size={16} className="ts-faint" />
-              <div><span className="ts-faint">{created ? 'Created contract' : 'To'}</span><AddressLink address={created ? t.contract_address : t.to} /></div>
+              <div><span className="ts-faint">{created ? 'Created contract' : delegates ? 'Delegated to validator' : 'To'}</span><AddressLink address={txTarget(t)} /></div>
             </div>
           </div>
 
@@ -59,11 +61,18 @@ export function TxPage() {
                   : <span className="ts-inline"><BlockLink height={t.block_height} /><span className="ts-badge final"><CheckCircle2 size={12} />Final</span></span>}
               </Row>
               <Row label="Time">{t.timestamp ? <span>{when(t.block_height, t.timestamp)}{t.block_height !== 0 && <span className="ts-faint"> · {fullDate(t.timestamp)}</span>}</span> : <span className="ts-faint">Pending</span>}</Row>
-              <Row label="Type">{kindLabel(t.kind)}</Row>
+              <Row label="Type">{kindLabel(kind)}</Row>
               <Row label="From"><AddressLink address={t.from} full copy /></Row>
-              <Row label={created ? 'Contract created' : t.kind === 'ContractCall' ? 'Contract' : 'To'}>
-                <AddressLink address={created ? t.contract_address : t.to} full copy />
-              </Row>
+              {delegates ? (
+                <>
+                  <Row label="Validator" hint="The validator this stake is delegated to: it votes with it and shares its rewards"><AddressLink address={t.delegate_to!} full copy /></Row>
+                  <Row label="Held by" hint="The coins stay in the staking pool; the delegator can undelegate them"><AddressLink address={t.to} full copy /></Row>
+                </>
+              ) : (
+                <Row label={created ? 'Contract created' : t.kind === 'ContractCall' ? 'Contract' : 'To'}>
+                  <AddressLink address={txTarget(t)} full copy />
+                </Row>
+              )}
               <Row label="Value"><Amount nano={t.value} decimals={9} /></Row>
               {t.fee !== null ? (
                 <Row label="Fee"><span><Amount nano={t.fee} decimals={9} /><span className="ts-faint"> · {count(t.gas_used)} of {count(t.gas_limit)} gas</span></span></Row>
@@ -116,7 +125,7 @@ export function BlockPage() {
               <Row label="Time">{b.height === 0 ? when(0, b.timestamp) : <span>{when(b.height, b.timestamp)} <span className="ts-faint">· {fullDate(b.timestamp)}</span></span>}</Row>
               <Row label="Transactions">{count(b.txn_count)}</Row>
               <Row label="Proposer"><AddressLink address={b.validator} full copy /></Row>
-              <Row label="Reward" hint="Half of the fees plus the block subsidy; the other half of the fees is burned"><span><Amount nano={b.reward} decimals={9} /><span className="ts-faint"> · half the fees + subsidy</span></span></Row>
+              <Row label="Reward" hint="Half of the tips plus half of the block subsidy, shared with the proposer's delegators. The base fee is burned"><span><Amount nano={b.reward} decimals={9} /><span className="ts-faint"> · half the tips + subsidy</span></span></Row>
               <Row label="Gas used">
                 {b.gas_used === null ? <span className="ts-faint">Unknown (stored before nodes kept outcomes)</span>
                   : <GasBar used={b.gas_used} limit={b.gas_limit} />}
@@ -190,6 +199,8 @@ export function AddressPage() {
             </div>
           </div>
 
+          {a.staking && <StakingCard staking={a.staking} />}
+
           {a.isContract && <ContractSource address={lower} codeLength={a.codeLength} />}
 
           <Card title={`Transactions · ${count(a.transactions.length)}`} flush>
@@ -200,6 +211,39 @@ export function AddressPage() {
         </>
       )}
     </div>
+  )
+}
+
+/** What the address has at stake, as a validator or as a delegator. */
+function StakingCard({ staking: s }: { staking: Staking }) {
+  const own = BigInt(s.ownStake)
+  const toIt = BigInt(s.delegatedToIt)
+  if (own === 0n && toIt === 0n && !s.delegation) return null
+  return (
+    <Card title="Staking" icon={<Handshake size={16} />}>
+      <dl className="ts-rows">
+        {s.delegation && (
+          <>
+            <Row label="Delegates to"><AddressLink address={s.delegation.validator} full copy /></Row>
+            <Row label="Delegated" hint="What its share of the validator's pool is worth now: rewards add to it, slashing takes from it">
+              <span><Amount nano={s.delegation.amount} decimals={9} /><span className="ts-faint"> · rewards included</span></span>
+            </Row>
+          </>
+        )}
+        {(own > 0n || toIt > 0n) && (
+          <>
+            <Row label="Own stake"><Amount nano={s.ownStake} decimals={9} /></Row>
+            <Row label="Delegated to it"><Amount nano={s.delegatedToIt} decimals={9} /></Row>
+            <Row label="Voting weight" hint="Own stake plus what was delegated to it"><Amount nano={(own + toIt).toString()} decimals={9} /></Row>
+            <Row label="Delegations">
+              {s.acceptsDelegations
+                ? <span>Open <span className="ts-faint">· keeps {s.commissionPercent}% of its delegators' rewards</span></span>
+                : <span className="ts-faint">Closed</span>}
+            </Row>
+          </>
+        )}
+      </dl>
+    </Card>
   )
 }
 

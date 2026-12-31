@@ -107,6 +107,8 @@ fn tx_json(
         "fee": outcome.map(|o| o.fee.to_string()),
         "error": outcome.and_then(|o| o.error.clone()),
         "logs": outcome.map(|o| o.logs.iter().map(log_json).collect::<Vec<_>>()),
+        // The validator a Stake delegates to; null for every other transaction.
+        "delegate_to": tx.delegates_to().map(|v| thunder_core::crypto::address_to_hex(&v)),
     })
 }
 
@@ -2023,6 +2025,22 @@ mod tests {
         )
         .await;
         assert!(too_wide.error.unwrap().message.contains("at most"));
+    }
+
+    #[test]
+    fn test_a_delegation_names_its_validator() {
+        use thunder_core::transaction::Transaction;
+        let validator = [0x42; 32];
+        let delegate = Transaction::new_delegate(100, 0, [1; 32], [2; 32], validator, 5, 50_000, 1);
+        let json = tx_json(&delegate, None, None);
+        assert_eq!(json["kind"], "Stake");
+        assert_eq!(
+            json["delegate_to"],
+            thunder_core::crypto::address_to_hex(&validator)
+        );
+        // A validator's own stake delegates to nobody.
+        let own = Transaction::new_stake(100, 0, [1; 32], [2; 32], 5, 0, 50_000, 1);
+        assert!(tx_json(&own, None, None)["delegate_to"].is_null());
     }
 
     #[tokio::test]

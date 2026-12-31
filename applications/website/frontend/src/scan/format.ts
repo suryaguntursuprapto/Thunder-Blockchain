@@ -1,4 +1,5 @@
 import { ApiError } from '../lib/api'
+import type { Tx } from './types'
 
 export const NETWORK_BASE = '/thunderscan/testnet'
 
@@ -64,11 +65,17 @@ const KIND_LABEL: Record<string, string> = {
   ContractCall: 'Contract call',
   ContractDeploy: 'Deploy',
   Stake: 'Stake',
+  Delegate: 'Delegate',
   Unstake: 'Unstake',
   SystemReward: 'Block reward',
   StakeRelease: 'Stake released',
 }
 export const kindLabel = (kind: string) => KIND_LABEL[kind] ?? kind
+/** The node calls a delegation a Stake that names a validator. */
+export const txKind = (tx: Pick<Tx, 'kind' | 'delegate_to'>) => (tx.kind === 'Stake' && tx.delegate_to ? 'Delegate' : tx.kind)
+/** Where a transaction goes: the contract it created, the validator it delegates to, or its recipient. */
+export const txTarget = (tx: Pick<Tx, 'kind' | 'delegate_to' | 'contract_address' | 'to'>) =>
+  tx.kind === 'ContractDeploy' ? tx.contract_address : (txKind(tx) === 'Delegate' ? tx.delegate_to! : tx.to)
 /** Made by the chain itself (rewards, unbonded stake paid out), not by a user. */
 export const isSystemKind = (kind: string) => kind === 'SystemReward' || kind === 'StakeRelease'
 

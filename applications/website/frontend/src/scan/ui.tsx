@@ -1,8 +1,8 @@
 import { useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
-import { AlertTriangle, ArrowDownLeft, ArrowRight, ArrowUpRight, Box, Check, CheckCircle2, ChevronLeft, ChevronRight, Clock, Copy, FileCode2, Gift, HelpCircle, Layers, LockOpen, Repeat, SearchX, XCircle } from 'lucide-react'
+import { AlertTriangle, ArrowDownLeft, ArrowRight, ArrowUpRight, Box, Check, CheckCircle2, ChevronLeft, ChevronRight, Clock, Copy, FileCode2, Gift, Handshake, HelpCircle, Layers, LockOpen, Repeat, SearchX, XCircle } from 'lucide-react'
 import { formatTHDR } from '../lib/api'
-import { avatarGradient, count, kindLabel, paths, short, when } from './format'
+import { avatarGradient, count, kindLabel, paths, short, txKind, txTarget, when } from './format'
 import type { Block, Tx, TxStatus } from './types'
 
 export function Card({ title, icon, action, children, flush = false, className = '' }: {
@@ -84,6 +84,7 @@ const KIND_ICON: Record<string, ReactNode> = {
   ContractCall: <FileCode2 size={12} />,
   ContractDeploy: <Layers size={12} />,
   Stake: <Repeat size={12} />,
+  Delegate: <Handshake size={12} />,
   Unstake: <Repeat size={12} />,
   SystemReward: <Gift size={12} />,
   StakeRelease: <LockOpen size={12} />,
@@ -146,7 +147,8 @@ export function BlockItem({ block }: { block: Block }) {
 export function TxItem({ tx, me }: { tx: Tx; me?: string }) {
   const lower = me?.toLowerCase()
   const dir = !lower ? null : tx.from.toLowerCase() === lower ? 'out' : 'in'
-  const to = tx.kind === 'ContractDeploy' ? tx.contract_address : tx.to
+  const to = txTarget(tx)
+  const kind = txKind(tx)
   return (
     <div className="ts-item">
       <div className={`ts-item-icon tx ${tx.status}`}>
@@ -159,14 +161,14 @@ export function TxItem({ tx, me }: { tx: Tx; me?: string }) {
       <div className="ts-item-mid">
         <span className="ts-inline"><span className="ts-faint">From</span> <AddressLink address={tx.from} me={me} /></span>
         <span className="ts-inline">
-          <span className="ts-faint">{tx.kind === 'ContractDeploy' ? 'Created' : 'To'}</span> <AddressLink address={to} me={me} />
+          <span className="ts-faint">{tx.kind === 'ContractDeploy' ? 'Created' : kind === 'Delegate' ? 'Validator' : 'To'}</span> <AddressLink address={to} me={me} />
         </span>
       </div>
       <div className="ts-item-end">
         <Amount nano={tx.value} decimals={4} />
         <span className="ts-inline">
           {tx.status !== 'success' && tx.status !== 'unknown' && <StatusBadge status={tx.status} />}
-          <KindBadge kind={tx.kind} />
+          <KindBadge kind={kind} />
         </span>
       </div>
     </div>
