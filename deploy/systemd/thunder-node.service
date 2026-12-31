@@ -11,6 +11,8 @@ Wants=network-online.target
 Type=simple
 User=thunder
 Group=thunder
+# Default for env files written before THUNDER_RPC_HOST existed.
+Environment=THUNDER_RPC_HOST=127.0.0.1
 EnvironmentFile=/etc/thunder/node.env
 
 # The encrypted keystore and its password, both root-only files on disk.
@@ -19,9 +21,10 @@ EnvironmentFile=/etc/thunder/node.env
 LoadCredential=keystore:/etc/thunder/node.keystore
 LoadCredential=keystore-password:/etc/thunder/keystore.password
 
-# RPC binds to localhost only: reach it through the reverse proxy
-# (deploy/nginx) or an SSH tunnel. Unbraced $THUNDER_EXTRA_ARGS splits into
-# separate arguments (bootnodes, --faucet, ...).
+# RPC binds to localhost unless node.env says otherwise (an RPC host that
+# backs up another one listens on its private address too): reach it through
+# the reverse proxy (deploy/nginx) or an SSH tunnel. Unbraced
+# $THUNDER_EXTRA_ARGS splits into separate arguments (bootnodes, --faucet, ...).
 ExecStart=/usr/local/bin/thunder-cli node start \
     --data-dir /var/lib/thunder/data \
     --genesis /etc/thunder/genesis.json \
@@ -31,7 +34,7 @@ ExecStart=/usr/local/bin/thunder-cli node start \
     --port ${THUNDER_P2P_PORT} \
     --p2p-host ${THUNDER_P2P_HOST} \
     --rpc-port ${THUNDER_RPC_PORT} \
-    --rpc-host 127.0.0.1 \
+    --rpc-host ${THUNDER_RPC_HOST} \
     $THUNDER_EXTRA_ARGS
 
 Restart=on-failure

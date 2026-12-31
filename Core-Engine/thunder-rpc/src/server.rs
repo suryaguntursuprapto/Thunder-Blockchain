@@ -110,6 +110,36 @@ fn tx_json(
     })
 }
 
+/// Largest contract source the RPC compiles. Deployed code is at most about
+/// 150 KB (its gas is paid per byte), so real sources stay well below.
+pub const MAX_SOURCE_BYTES: usize = 256 * 1024;
+/// Compilations running at once. A 1 MiB source takes ~0.1 s of CPU; more
+/// requests than this are refused instead of queued, so a public node cannot
+/// be made to spend its cores compiling.
+pub const MAX_CONCURRENT_COMPILES: usize = 2;
+static COMPILES: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_CONCURRENT_COMPILES);
+
+/// Compile `source` off the async threads, within the limits above.
+async fn compile_bounded(source: &str) -> Result<thunder_vm::CompiledContract, String> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(format!(
+            "the source is {} bytes; at most {MAX_SOURCE_BYTES} are compiled here",
+            source.len()
+        ));
+    }
+    let permit = COMPILES
+        .try_acquire()
+        .map_err(|_| "the node is busy compiling: try again in a moment".to_string())?;
+    let source = source.to_string();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        thunder_lang::compile_source(&source)
+    })
+    .await
+    .unwrap_or_else(|_| Err("internal compiler error".to_string()))
+}
+
 /// A contract event as JSON: 0x-hex address, topics and data.
 fn log_json(log: &thunder_core::state::Log) -> serde_json::Value {
     serde_json::json!({
@@ -118,6 +148,10 @@ fn log_json(log: &thunder_core::state::Log) -> serde_json::Value {
         "data": format!("0x{}", hex::encode(log.data)),
     })
 }
+
+/// Transactions `thunder_getMempool` returns without a `limit`, and at most.
+pub const DEFAULT_MEMPOOL_PAGE: usize = 100;
+pub const MAX_MEMPOOL_PAGE: usize = 1_000;
 
 /// Most blocks one `thunder_getLogs` call reads.
 pub const MAX_LOG_BLOCK_RANGE: u64 = 1_000;
@@ -517,20 +551,25 @@ impl RpcHandler {
 
                     if code.is_empty() {
                         JsonRpcResponse::error(request.id, -32002, "Account has no contract code")
-                    } else if let Ok(compiled) = thunder_lang::compile_source(source_code) {
-                        if let Ok(bytecode) = bincode::serialize(&compiled) {
-                            let verified = bytecode == code;
-                            JsonRpcResponse::success(
-                                request.id,
-                                serde_json::json!({
-                                    "verified": verified
-                                }),
-                            )
-                        } else {
-                            JsonRpcResponse::error(request.id, -32003, "Serialization failed")
-                        }
                     } else {
-                        JsonRpcResponse::error(request.id, -32004, "Compilation failed")
+                        match compile_bounded(source_code).await {
+                            Ok(compiled) => match bincode::serialize(&compiled) {
+                                Ok(bytecode) => JsonRpcResponse::success(
+                                    request.id,
+                                    serde_json::json!({ "verified": bytecode == code }),
+                                ),
+                                Err(_) => JsonRpcResponse::error(
+                                    request.id,
+                                    -32003,
+                                    "Serialization failed",
+                                ),
+                            },
+                            Err(e) => JsonRpcResponse::error(
+                                request.id,
+                                -32004,
+                                &format!("Compilation failed: {e}"),
+                            ),
+                        }
                     }
                 } else {
                     JsonRpcResponse::error(request.id, -32005, "Invalid address format")
@@ -782,14 +821,43 @@ impl RpcHandler {
                 )
             }
 
+            // A page of the waiting transactions, oldest first: the whole
+            // mempool (up to 10,000) made a response of megabytes.
             "thunder_getMempool" => {
-                let node = context.node.read().unwrap();
-                let pending: Vec<serde_json::Value> = node
-                    .mempool
-                    .iter()
-                    .map(|tx| tx_json(tx, None, None))
-                    .collect();
-                JsonRpcResponse::success(request.id, serde_json::json!({ "mempool": pending }))
+                let number = |name: &str| {
+                    request
+                        .params
+                        .get(name)
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize)
+                };
+                let limit = number("limit")
+                    .unwrap_or(DEFAULT_MEMPOOL_PAGE)
+                    .min(MAX_MEMPOOL_PAGE);
+                let offset = number("offset").unwrap_or(0);
+                // Copies under the lock; JSON is made after it is released.
+                let (page, total) = {
+                    let node = context.node.read().unwrap();
+                    let page: Vec<thunder_core::transaction::Transaction> = node
+                        .mempool
+                        .iter()
+                        .skip(offset)
+                        .take(limit)
+                        .cloned()
+                        .collect();
+                    (page, node.mempool.len())
+                };
+                let pending: Vec<serde_json::Value> =
+                    page.iter().map(|tx| tx_json(tx, None, None)).collect();
+                JsonRpcResponse::success(
+                    request.id,
+                    serde_json::json!({
+                        "mempool": pending,
+                        "total": total,
+                        "offset": offset,
+                        "limit": limit,
+                    }),
+                )
             }
 
             "thunder_getBlock" => {
@@ -1070,7 +1138,7 @@ impl RpcHandler {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
 
-                match thunder_lang::compile_source(source) {
+                match compile_bounded(source).await {
                     Ok(compiled) => {
                         let bytecode = hex::encode(bincode::serialize(&compiled).unwrap());
                         JsonRpcResponse::success(
@@ -1719,6 +1787,88 @@ mod tests {
             .error
             .is_some());
         assert!(RpcHandler::handle(&call("nope"), ctx).await.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_the_mempool_is_read_a_page_at_a_time() {
+        use thunder_core::crypto::KeyPair;
+        use thunder_core::transaction::Transaction;
+        let ctx = get_ctx().await;
+        let user = KeyPair::generate();
+        let hashes: Vec<String> = {
+            let c = ctx.read().await;
+            let mut node = c.node.write().unwrap();
+            node.state.write().unwrap().set_account(
+                &user.address(),
+                thunder_core::state::Account::with_balance(10_000_000_000),
+            );
+            (0..5)
+                .map(|nonce| {
+                    let mut tx = Transaction::new_transfer(
+                        node.chain_id,
+                        nonce,
+                        user.address(),
+                        [7; 32],
+                        1,
+                        21_000,
+                        1,
+                    );
+                    tx.sign(&user);
+                    node.add_transaction(tx.clone()).unwrap();
+                    hash_hex(&tx.hash())
+                })
+                .collect()
+        };
+        let page = |params: serde_json::Value| {
+            let ctx = ctx.clone();
+            async move {
+                let req = make_request("thunder_getMempool", params);
+                RpcHandler::handle(&req, ctx).await.result.unwrap()
+            }
+        };
+        let hashes_of = |res: &serde_json::Value| -> Vec<String> {
+            res["mempool"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tx| tx["hash"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let all = page(serde_json::json!({})).await;
+        assert_eq!(all["total"], 5);
+        assert_eq!(hashes_of(&all), hashes, "oldest first");
+        let middle = page(serde_json::json!({ "offset": 1, "limit": 2 })).await;
+        assert_eq!(hashes_of(&middle), hashes[1..3]);
+        assert_eq!(middle["total"], 5);
+        let capped = page(serde_json::json!({ "limit": 1_000_000 })).await;
+        assert_eq!(capped["limit"], MAX_MEMPOOL_PAGE);
+    }
+
+    #[tokio::test]
+    async fn test_compiling_is_bounded() {
+        let ctx = get_ctx().await;
+        let compile = |source: String| {
+            let ctx = ctx.clone();
+            async move {
+                let req = make_request(
+                    "thunder_compileContract",
+                    serde_json::json!({ "source": source }),
+                );
+                RpcHandler::handle(&req, ctx).await
+            }
+        };
+        let ok = compile("contract C { fn f() -> u256 { return 1; } }".into()).await;
+        assert!(ok.result.is_some(), "{:?}", ok.error);
+        let huge = compile(format!("contract C {{ {} }}", " ".repeat(MAX_SOURCE_BYTES))).await;
+        assert!(huge.error.unwrap().message.contains("at most"));
+
+        // Every permit taken: the next request is refused, not queued.
+        let _held = COMPILES
+            .acquire_many(MAX_CONCURRENT_COMPILES as u32)
+            .await
+            .unwrap();
+        let busy = compile("contract C { }".into()).await;
+        assert!(busy.error.unwrap().message.contains("busy"));
     }
 
     #[tokio::test]

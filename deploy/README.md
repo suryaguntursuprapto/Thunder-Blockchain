@@ -2,6 +2,9 @@
 
 A testnet of four validators, each on its own VPS, plus an optional fifth
 host that serves the public JSON-RPC (wallet, explorer, faucet) over HTTPS.
+For a network that stays up through upgrades and a failure, see
+[Zero-downtime layout](#zero-downtime-layout): seven validators and two RPC
+hosts.
 The node runs as a hardened systemd service; nothing here needs Docker.
 
 | File | Installed as | Purpose |
@@ -24,6 +27,7 @@ The node runs as a hardened systemd service; nothing here needs Docker.
 - **Never take two of four validators down at once.** The chain needs more
   than 2/3 of the stake to make blocks: with four equal validators, one may
   be down, two stop the chain. Upgrade, back up and reboot one host at a time.
+  (With seven, two may be down; see the table below.)
 - **Start a restored or wiped validator only while its peers are reachable.**
   On start a validator syncs for 3 s with the first peer to recover its own
   earlier events; if it reaches nobody, it may sign a new event beside an old
@@ -36,7 +40,8 @@ The node runs as a hardened systemd service; nothing here needs Docker.
 
 - 4 validator VPS hosts (the smallest network that survives one failure),
   in different data centres if possible; 1 more for the public RPC is
-  optional but keeps the validators off the internet's request load.
+  optional but keeps the validators off the internet's request load. For
+  zero downtime: 7 validators and 2 RPC hosts (below).
 - Debian 12 or Ubuntu 22.04 or newer (systemd 249+), x86_64 or arm64.
 - A full virtual machine (KVM, Xen, Hyper-V or bare metal), not a
   container-type VPS (OpenVZ, LXC). The service reads its key through
@@ -162,6 +167,9 @@ certbot --nginx -d rpc.your-domain        # adds TLS and the HTTPS redirect
 curl -s https://rpc.your-domain/health
 ```
 
+On a single RPC host, delete the `backup` line of `upstream thunder_nodes`
+in that file; with two, see [Zero-downtime layout](#zero-downtime-layout).
+
 Each client address gets 20 requests a second (bursts of 40) and 16 open
 connections; `/metrics` and all other paths answer 404. Keep the validators'
 RPC private: they need no nginx.
@@ -209,6 +217,44 @@ Set `role: rpc` in `prometheus.yml` on the RPC host. The alerts cover a down
 node, a chain that stalls while transactions wait, too few peers, a validator
 leaving the committee, any slashing, RPC internal errors and a filling disk.
 Route them with Alertmanager to wherever you will see them.
+
+## Zero-downtime layout
+
+Four validators survive one host down, but not one being upgraded *and*
+another failing. Blocks need more than 2/3 of the stake to sign:
+
+| Equal validators | May be down at once | Upgrade one, and still survive |
+| --- | --- | --- |
+| 4 | 1 | no other failure |
+| 7 | 2 | one more failure |
+| 10 | 3 | two more failures |
+
+So a network that must not stop runs **7 validators**, in at least three
+data centres or providers, with stakes kept close to equal (one validator
+above 1/3 of the stake can stop the chain alone).
+
+A validator cannot have a hot standby: two machines with one keystore
+equivocate and are slashed (rules above). Redundancy comes from the number
+of validators, never from failover of one.
+
+The RPC is what users see, so it runs on **two RPC hosts** (non-validators,
+`PUBLIC_RPC=yes`), A and B, each with its own node and nginx:
+
+1. In each host's `/etc/thunder/node.env`, set `THUNDER_RPC_HOST` to the
+   host's private address, and run the firewall with the other host as peer:
+   `PUBLIC_RPC=yes RPC_PEER=<other host's private address> ./firewall.sh`.
+2. In each host's `nginx/thunder-rpc.conf`, put the other host's private
+   address in the `backup` line of `upstream thunder_nodes`. A restarting
+   node's requests then go to the other node, retried once by nginx.
+3. Put both hosts behind one name that fails over by itself: the provider's
+   load balancer (health check `GET /health`) or a floating IP. Two DNS A
+   records alone are not enough: clients keep using a dead address until
+   their DNS cache expires.
+
+Then a release goes out with nothing down: RPC host A, wait for its
+`/health`, RPC host B, then the validators one at a time (below). Releases
+that need a new network (they say so) cannot be rolled out this way; rule
+changes on a running network go through a scheduled upgrade instead.
 
 ## Upgrading
 
