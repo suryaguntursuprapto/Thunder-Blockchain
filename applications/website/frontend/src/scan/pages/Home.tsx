@@ -1,6 +1,6 @@
 import { Link, Navigate, useSearchParams } from 'react-router-dom'
 import { Activity, Box, Clock, Hourglass, Layers, ShieldCheck, Zap } from 'lucide-react'
-import { compactTHDR, count, errorText, isSystemKind, paths, span, timeAgo } from '../format'
+import { compactTHDR, count, errorText, isBlockReward, isSystemKind, paths, span, timeAgo } from '../format'
 import { useApi, useNow } from '../hooks'
 import Search from '../Search'
 import { useStats } from '../stats'
@@ -26,7 +26,7 @@ export default function Home() {
   const activity = measure(blocks)
   const newest = blocks[0]
   const pending = mempool.data ?? []
-  const txs = (latest.data?.transactions ?? []).filter(t => !isSystemKind(t.kind)).slice(0, 8)
+  const txs = (latest.data?.transactions ?? []).filter(t => !isBlockReward(t.kind)).slice(0, 8)
 
   return (
     <>

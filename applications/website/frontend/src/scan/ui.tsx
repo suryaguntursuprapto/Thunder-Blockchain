@@ -159,13 +159,18 @@ export function TxItem({ tx, me }: { tx: Tx; me?: string }) {
         <span className="ts-faint">{when(tx.block_height, tx.timestamp)}</span>
       </div>
       <div className="ts-item-mid">
-        <span className="ts-inline"><span className="ts-faint">From</span> <AddressLink address={tx.from} me={me} /></span>
         <span className="ts-inline">
-          <span className="ts-faint">{tx.kind === 'ContractDeploy' ? 'Created' : kind === 'Delegate' ? 'Validator' : 'To'}</span> <AddressLink address={to} me={me} />
+          <span className="ts-faint">From</span>{' '}
+          {/* Paid by the chain from the staking pools, not by an account. */}
+          {tx.kind === 'StakeRelease' ? <span>Unbonded stake</span> : <AddressLink address={tx.from} me={me} />}
+        </span>
+        <span className="ts-inline">
+          <span className="ts-faint">{tx.kind === 'ContractDeploy' ? 'Created' : kind === 'Delegate' || kind === 'Undelegate' ? 'Validator' : 'To'}</span> <AddressLink address={to} me={me} />
         </span>
       </div>
       <div className="ts-item-end">
-        <Amount nano={tx.value} decimals={4} />
+        {/* A partial unstake carries its amount in its data, not as value. */}
+        <Amount nano={tx.unstake_amount ?? tx.value} decimals={4} />
         <span className="ts-inline">
           {tx.status !== 'success' && tx.status !== 'unknown' && <StatusBadge status={tx.status} />}
           <KindBadge kind={kind} />

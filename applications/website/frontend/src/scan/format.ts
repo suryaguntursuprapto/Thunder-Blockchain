@@ -85,6 +85,9 @@ export const txTarget = (tx: Pick<Tx, 'kind' | 'delegate_to' | 'undelegated_from
         : tx.to
 /** Made by the chain itself (rewards, unbonded stake paid out), not by a user. */
 export const isSystemKind = (kind: string) => kind === 'SystemReward' || kind === 'StakeRelease'
+/** Left out of transaction lists: one in every block. A stake release is
+ *  rare and is someone's coins coming back, so lists show it. */
+export const isBlockReward = (kind: string) => kind === 'SystemReward'
 
 export function errorText(err: unknown, notFound = 'Not found.'): string {
   if (err instanceof ApiError) {
